@@ -144,6 +144,9 @@ void worker(const isolation::Job& job, json doc, const json& rules) {
     } catch (const std::exception& error) {
         doc["state"] = fs::exists(job.directory / "cancel") ? "stopped" : "failed";
         doc["message"] = error.what();
+        if (const auto* unavailable = dynamic_cast<const isolation::Unavailable*>(&error);
+            unavailable && !unavailable->fix.empty())
+            doc["fix"] = unavailable->fix;
         event(doc, "session", doc["state"].get<string>());
     }
     save(file, doc);
@@ -379,7 +382,11 @@ int main(int argc, char** argv) {
         return result.is_object() && (result.value("state", "") == "conflict" || result.value("state", "") == "interrupted") &&
                argc >= 2 && std::string(argv[1]) == "decide" ? 1 : 0;
     } catch (const std::exception& error) {
-        std::cout << json{{"error", error.what()}}.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+        json reply{{"error", error.what()}};
+        if (const auto* unavailable = dynamic_cast<const isolation::Unavailable*>(&error);
+            unavailable && !unavailable->fix.empty())
+            reply["fix"] = unavailable->fix;
+        std::cout << reply.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
         return 1;
     }
 }

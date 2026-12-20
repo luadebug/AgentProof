@@ -1,4 +1,5 @@
 #include "agent.hpp"
+#include "state.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -16,7 +17,7 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 using namespace std::chrono_literals;
 namespace {
-fs::path bin() { return fs::read_symlink("/proc/self/exe").parent_path(); }
+fs::path bin() { return state::program().parent_path(); }
 
 [[noreturn]] void exec(Args args) {
     if (close_range(3, ~0U, 0)) _exit(125);
@@ -102,7 +103,7 @@ json terminal(const Args& args) {
         if (null < 0) _exit(125);
         for (int fd = 0; fd < 3; ++fd) if (dup2(null, fd) < 0) _exit(125);
         Args cmd{program, "--config-file", "/dev/null", "--title", "AgentProof | omp", "-o", "terminal.osc52='Disabled'",
-                 "-e", fs::read_symlink("/proc/self/exe")};
+                 "-e", state::program()};
         cmd.insert(cmd.end(), args.begin(), args.end());
         exec(std::move(cmd));
     }

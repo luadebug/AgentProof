@@ -1,5 +1,6 @@
 #include "state.hpp"
 #include "agent.hpp"
+#include "tools.hpp"
 #include "tree.hpp"
 #include <algorithm>
 #include <chrono>
@@ -14,6 +15,7 @@
 
 namespace state {
 namespace {
+const fs::path started = fs::read_symlink("/proc/self/exe");
 std::string hex(const unsigned char* data, size_t size) {
     constexpr char digits[] = "0123456789abcdef";
     std::string text;
@@ -24,6 +26,8 @@ std::string hex(const unsigned char* data, size_t size) {
     return text;
 }
 } // namespace
+
+const fs::path& program() { return started; }
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -84,7 +88,7 @@ Lock::~Lock() { close(fd); }
 json policy(const fs::path& home) {
     json result{{"edit", "employee"}, {"delete", "employee"}, {"device", "deny"},
                 {"git", "deny"}, {"inference", "employee"}, {"backend", "native"},
-                {"git_history", true}, {"exclude", json::array()},
+                {"git_history", true}, {"exclude", json::array()}, {"tools", json::array()},
                 {"cpu_percent", 200u}, {"memory_mib", 4096u}, {"tasks", 256u},
                 {"workspace_mib", 2048u}, {"idle_seconds", 600u}, {"runtime_seconds", 3600u},
                 {"retention_seconds", 7u * 24 * 3600}};
@@ -117,6 +121,19 @@ json policy(const fs::path& home) {
                     if (std::find(effective.begin(), effective.end(), value) == effective.end())
                         effective.push_back(value);
                 }
+            } else if (operation == "tools") {
+                require(rule.is_array(), "Expected an array of tool directories");
+                json kept = json::array();
+                for (const auto& value : rule) {
+                    require(value.is_string() && tools::valid(value.get<std::string>()),
+                            "Invalid tool directory: " + value.dump());
+                    // Only the administrator lends tools; the employee's own policy can drop them.
+                    const auto& source = file == home / "policy.json" ? effective : rule;
+                    if (std::find(source.begin(), source.end(), value) != source.end() &&
+                        std::find(kept.begin(), kept.end(), value) == kept.end())
+                        kept.push_back(value);
+                }
+                effective = std::move(kept);
             } else {
                 auto level = std::find(levels.begin(), levels.end(), rule.get<std::string>());
                 require(level != levels.end(), "Unsupported policy rule");

@@ -73,6 +73,7 @@ public:
                 else *old = profile;
                 return Json{{"id", profile.at("id")}};
             }
+            if (name == "launch" && !refusal.first.empty()) throw Refusal(refusal.first, refusal.second);
             if (name == "launch" || name == "resume") {
                 if (name == "launch") sessions = Json::array({agentSession("starting")});
                 return Json{{"id", sessionId}, {"launched", true}};
@@ -110,6 +111,7 @@ public:
 
     Json events = Json::array();
     Json inventory = Json::array();
+    std::pair<std::string, std::string> refusal; // the reason and the fix `launch` answers with, if set
     Json connections = {{"managed", false}, {"profiles", Json::array({gpu})}};
 
 private:
@@ -229,6 +231,7 @@ TEST_F(DesktopTest, TestTabStartsDeletionInDisposableProject) {
     open(Json::array());
     showOverview();
     By::text("Запустить тест").perform(click());
+    await("Одноразовый проект"); // the page renders on the window's next tick
     By::text("Одноразовый проект").check(visible());
     By::text("Проверить удаление").perform(click());
     await("В изоляции");
@@ -356,6 +359,33 @@ TEST_F(DesktopTest, PausedSessionResumesOrFinishes) {
     await("Завершить и проверить");
     By::text("Завершить и проверить").perform(click());
     awaitCommand({"finish", sessionId});
+}
+
+TEST_F(DesktopTest, UnavailableIsolationShowsTheReasonAndTheFix) {
+    const std::string reason = "Disposable VM unavailable: user may not open /dev/kvm; sign out and back in after the fix";
+    const std::string fix = "sudo usermod -aG kvm user";
+    open(Json::array());
+    endpoint->refusal = {reason, fix};
+    openAgentTab();
+    By::name("#project").perform(type("/home/user/release"));
+    By::text("Открыть терминал").perform(click());
+    awaitCommand({"launch", "/home/user/release", "gpu"});
+    By::name("#failure").check(visible());
+    saveScreenshot("unavailable-launch");
+
+    // A resumed session that meets the same host stays paused and carries the same fix.
+    auto paused = agentSession("paused");
+    paused["message"] = reason;
+    paused["fix"] = fix;
+    // Navigate first: a changed session list rebuilds the navigation, which must not happen under a click.
+    By::text("Сеансы").perform(click());
+    idle();
+    endpoint->setSessions(Json::array({paused}));
+    By::text("Обновить").perform(click()); // rather than wait for the next idle poll
+    await("Подробнее");
+    By::text("Подробнее").perform(click());
+    await("Продолжить");
+    saveScreenshot("unavailable-paused");
 }
 
 TEST_F(DesktopTest, EventLogShowsAgentEvents) {

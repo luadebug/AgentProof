@@ -3,6 +3,8 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import pwd
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,7 @@ import unittest
 BIN = Path(sys.argv.pop(1)).resolve()
 
 
-def mask_dependency(path):
+def mask_dependency(path, stand_in=None):
     # Only this controller and its descendants see the missing dependency.
     libc = ctypes.CDLL(None, use_errno=True)
     uid, gid = os.getuid(), os.getgid()
@@ -23,7 +25,10 @@ def mask_dependency(path):
     Path('/proc/self/gid_map').write_text(f'{gid} {gid} 1')
     if libc.mount(None, b'/', None, 0x40000 | 0x4000, None):  # MS_PRIVATE | MS_REC
         raise OSError(ctypes.get_errno(), 'private mounts')
-    if libc.mount(b'tmpfs', os.fsencode(path), b'tmpfs', 0, b'size=1m'):
+    if stand_in is not None:
+        if libc.mount(os.fsencode(stand_in), os.fsencode(path), None, 0x1000, None):  # MS_BIND
+            raise OSError(ctypes.get_errno(), 'replace dependency')
+    elif libc.mount(b'tmpfs', os.fsencode(path), b'tmpfs', 0, b'size=1m'):
         raise OSError(ctypes.get_errno(), 'mask dependency')
 
 
@@ -39,17 +44,22 @@ class ResourceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.project = Path(tmp.name) / 'project'
+        self.tmp = Path(tmp.name)
+        self.project = self.tmp / 'project'
         self.project.mkdir()
         (self.project / 'source.txt').write_text('fixture')
-        self.env = dict(os.environ, XDG_STATE_HOME=str(Path(tmp.name) / 'state'),
+        self.env = dict(os.environ, XDG_STATE_HOME=str(self.tmp / 'state'),
                         DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent')
 
-    def cli(self, *args, setup=None):
-        result = subprocess.run([BIN, *args], env=self.env, preexec_fn=setup,
-                                capture_output=True, text=True, timeout=15)
-        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-        return json.loads(result.stdout)
+    def cli(self, *args, setup=None, ok=True, prefix=()):
+        result = subprocess.run([*prefix, BIN, *map(str, args)], env=self.env, preexec_fn=setup,
+                                capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
+        return json.loads(result.stdout.rstrip('\n').rpartition('\n')[2])
+
+    def policy(self, rules):
+        (self.tmp / 'state/agentproof').mkdir(parents=True, exist_ok=True)
+        (self.tmp / 'state/agentproof/policy.json').write_text(json.dumps(rules))
 
     def test_limits_cover_the_process_tree_but_not_the_controller(self):
         policy = self.cli('policy')
@@ -95,6 +105,40 @@ class ResourceTests(unittest.TestCase):
                 self.assertIn('cgroup', result['message'])
                 self.assertFalse(any(e['session'] == result['id'] and e['outcome'] == 'protected'
                                      for e in self.cli('events')))
+
+    def test_unavailable_vm_names_the_reason_and_the_fix(self):
+        # A stand-in nobody may open replaces /dev/kvm for this controller only.
+        denied = self.tmp / 'kvm'
+        denied.touch(mode=0)
+        no_kvm = lambda: mask_dependency('/dev/kvm', denied)
+        fix = f'sudo usermod -aG kvm {pwd.getpwuid(os.getuid()).pw_name}'
+        self.policy({'backend': 'vm'})
+        refused = self.cli('create', self.project, '-', '/usr/bin/true', setup=no_kvm, ok=False)
+        self.assertTrue(refused['error'].startswith('Disposable VM unavailable: '), refused)
+        self.assertIn('/dev/kvm', refused['error'])
+        self.assertEqual(refused['fix'], fix)
+        self.assertEqual(self.cli('list'), [])
+        # A session created before the policy moved to the VM tier stops at launch with the same answer.
+        self.policy({})
+        session = self.cli('create', self.project, '-', '/usr/bin/true')
+        self.policy({'backend': 'vm'})
+        paused = self.cli('attach', session['id'], setup=no_kvm)
+        self.assertEqual((paused['state'], paused['fix']), ('paused', fix))
+        self.assertIn('/dev/kvm', paused['message'])
+        self.assertFalse(any(e['session'] == session['id'] and e['outcome'] == 'protected'
+                             for e in self.cli('events')))
+
+    def test_blocked_user_namespaces_are_explained_before_anything_is_copied(self):
+        # Inside this wrapper the kernel refuses every further user namespace.
+        blocked = (shutil.which('bwrap'), '--unshare-user', '--disable-userns', '--dev-bind', '/', '/')
+        refused = self.cli('create', self.project, '-', '/usr/bin/true', prefix=blocked, ok=False)
+        self.assertTrue(refused['error'].startswith('Sandbox unavailable: '), refused)
+        self.assertIn('user namespaces', refused['error'])
+        self.assertIn('Creating new namespace failed', refused['error'])
+        self.assertEqual(self.cli('list'), [])
+        failed = self.cli('run', self.project, '/usr/bin/true', prefix=blocked)
+        self.assertEqual(failed['state'], 'failed')
+        self.assertIn('user namespaces', failed['message'])
 
 
 if __name__ == '__main__':

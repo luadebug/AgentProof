@@ -24,7 +24,9 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
 | Resource exhaustion (fork bombs, memory, CPU) | Each session runs in a systemd user scope with CPU, memory (no swap) and task limits. The limits are verified in the cgroup before the agent starts; if they cannot be applied, nothing runs. | `resources.py` |
 | Disk filling | The project copy and the agent's home share one quota; writes beyond it fail with EDQUOT. An offline program's `/work` is a memory-backed file system of the same size (ENOSPC). | `test_workspace_quota_stops_runaway_writes`, `sessions.py: test_offline_workspace_size_and_runtime_limits` |
 | Abandoned or endless sessions | An idle session pauses; a session past its running time goes to review (offline programs fail). Private data of unattended sessions is deleted after the retention period. | `test_idle_session_pauses_and_active_session_does_not`, `test_runtime_limit_sends_the_session_to_review`, `sessions.py: test_retention_expiry_deletes_session_data` |
-| Kernel exploits | Optional: `"backend": "vm"` runs the agent in a QEMU/KVM guest with its own kernel and no network device. Without KVM the session fails; there is no fallback. | `test_vm_backend_runs_the_agent_in_a_separate_kernel`, `endpoint/vm/test_vm.py` |
+| Kernel exploits | Optional: `"backend": "vm"` runs the agent in a QEMU/KVM guest with its own kernel and no network device. Each virtiofs share is served by its own unprivileged `virtiofsd` in bwrap that sees only that directory. | `test_vm_backend_runs_the_agent_in_a_separate_kernel`, `endpoint/vm/test_vm.py` |
+| Silent weaker isolation | Before anything is copied, the endpoint checks Landlock, unprivileged user namespaces and, for the VM tier, KVM, QEMU, virtiofsd and the kernel image. A missing piece refuses the session with the reason and a fix command; nothing falls back to a weaker tier. | `resources.py: test_unavailable_vm_names_the_reason_and_the_fix`, `test_blocked_user_namespaces_are_explained_before_anything_is_copied`, `test_vm.py: KernelModules` |
+| Host tools as an escape route | Only the administrator's policy lends tool directories. They are mounted read-only, and a directory that holds the home directory, the project, session data, Git metadata or a credential file refuses the session. | `test_administrator_tools_are_on_path_and_read_only`, `test_tools_that_would_expose_secrets_or_the_home_directory_are_refused` |
 | Credentials of the host (`~/.ssh`, `~/.aws`, `~/.omp`, keyrings) | The sandbox has a private, empty home; the host home is not mounted. | `test_credentials_and_private_keys_are_unreadable` |
 | Sensitive data sent to the model | The broker rejects requests that contain private keys or known token formats (403 `credential_blocked`). | `broker.py: test_credential_material_never_leaves` |
 | Network exfiltration | Private network namespace with loopback only. Seccomp refuses netlink, packet and other socket families; DNS does not resolve. | `test_network_is_limited_to_loopback` |
@@ -52,3 +54,15 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
   confidential code.
 - Linux only. Landlock ABI 5 (kernel 6.10) or newer and a systemd user manager with the `cpu`,
   `memory` and `pids` controllers are required; without them sessions refuse to start.
+
+## What each tier does not protect against
+
+| Tier | Boundary | Not covered |
+| --- | --- | --- |
+| Native (default) | Namespaces, seccomp and Landlock on the laptop's kernel | A kernel vulnerability reachable through the allowed system calls. CPU side channels between the agent and other programs on the laptop. |
+| VM | A KVM guest kernel; QEMU and each `virtiofsd` confined by bwrap | Vulnerabilities in KVM, QEMU or virtiofsd that also defeat their bwrap confinement. CPU side channels between guest and host, which share the processor. |
+| Both | - | A compromised laptop, host account or administrator. Project files and lent tools that the agent reads, which reach the model. |
+
+Both tiers run on the employee's laptop and share its hardware. AgentProof has no remote tier. When
+the threat model requires that the agent never runs on the laptop, run the agent and AgentProof on a
+separate, disposable machine and move code to it by Git.

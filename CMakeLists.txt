@@ -21,7 +21,7 @@ find_program(ZSTD NAMES zstd REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
 add_executable(agentproof-guard endpoint/guard.cpp)
 target_link_libraries(agentproof-guard PRIVATE PkgConfig::SECCOMP)
 add_executable(agentproof-endpoint endpoint/session.cpp endpoint/state.cpp endpoint/linux.cpp endpoint/tree.cpp
-    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp)
+    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp endpoint/tools.cpp)
 target_link_libraries(agentproof-endpoint PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::FUSE3)
 target_compile_definitions(agentproof-endpoint PRIVATE BWRAP="${BWRAP}" ZSTD="${ZSTD}")
 # The guest's first process: it needs nothing from the guest until /usr is mounted.

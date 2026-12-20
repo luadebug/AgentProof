@@ -11,6 +11,9 @@ using json = nlohmann::json;
 using Args = std::vector<std::string>;
 
 void require(bool ok, const std::string& message);
+// This executable, resolved at startup. Read later, /proc/self/exe can name a path relative to an
+// unreachable mount once the process has entered a private mount namespace.
+const fs::path& program();
 std::string random_id();
 std::string digest(const std::string& bytes);
 std::string now();

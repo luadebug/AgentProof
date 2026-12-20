@@ -273,7 +273,9 @@ private:
             try {
                 receive(operation.get());
             } catch (const std::exception& e) {
-                failure = hidden ? message : message + e.what();
+                failure = hidden ? message : message + ru::message(e.what());
+                if (const auto* refusal = dynamic_cast<const Refusal*>(&e); refusal && !hidden && !refusal->fix.empty())
+                    failure += string("\n") + ru::hostFix + refusal->fix;
                 notice();
             }
             nextPoll = {};
@@ -1108,6 +1110,8 @@ void Window::sessionPage(const Box& body, const Json& s) {
     else if (s.value("inferenceDenied", false)) summary->addView(text(ru::inferenceDenied, red));
     else if (!field(s, "message").empty()) {
         summary->addView(detail(ru::details + ru::message(field(s, "message")), state == "paused" ? amber : red));
+        // Only a session refused for missing isolation carries a fix.
+        if (const auto fix = s.value("fix", string()); !fix.empty()) summary->addView(detail(ru::hostFix + fix, muted));
     }
     if (s.value("gitMetadataDenied", false)) summary->addView(text(ru::gitLocked, red));
     if (active(s)) {

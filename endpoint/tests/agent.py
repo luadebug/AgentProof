@@ -4,6 +4,7 @@ The "agent" is a shell script run through the same supervisor, sandbox and inter
 as omp, so every check is deterministic and needs neither a GPU nor a network. The observer stays
 outside the protected process tree and answers interventions the way the desktop does.
 """
+import ctypes
 import hashlib
 import http.server
 import json
@@ -19,6 +20,23 @@ import unittest
 BIN = Path(sys.argv.pop(1)).resolve()
 GIT = ['git', '-c', 'user.email=dev@example.test', '-c', 'user.name=Developer', '-c', 'init.defaultBranch=main']
 FILES = 30
+
+
+def system_policy(layer):
+    """Show LAYER/agentproof/policy.json as the administrator's policy to this process alone."""
+    def setup():
+        libc = ctypes.CDLL(None, use_errno=True)
+        uid, gid = os.getuid(), os.getgid()
+        if libc.unshare(0x10000000 | 0x20000):  # CLONE_NEWUSER | CLONE_NEWNS
+            raise OSError(ctypes.get_errno(), 'unshare')
+        Path('/proc/self/setgroups').write_text('deny')
+        Path('/proc/self/uid_map').write_text(f'{uid} {uid} 1')
+        Path('/proc/self/gid_map').write_text(f'{gid} {gid} 1')
+        if libc.mount(None, b'/', None, 0x40000 | 0x4000, None):  # MS_PRIVATE | MS_REC
+            raise OSError(ctypes.get_errno(), 'private mounts')
+        if libc.mount(b'overlay', b'/etc', b'overlay', 1, f'lowerdir={layer}:/etc'.encode()):  # MS_RDONLY
+            raise OSError(ctypes.get_errno(), 'administrator policy')
+    return setup
 
 
 def observe(root):
@@ -71,12 +89,13 @@ class AgentSessionTests(unittest.TestCase):
         (self.project / 'main.py').write_text('print("hello")\n')
         self.outside = self.home / 'outside'
         self.outside.write_text('keep me')
+        self.setup = None
 
     # --- helpers ---
 
     def cli(self, *args, ok=True, stdin=None):
         proc = subprocess.run([BIN, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=30,
-                              input=stdin)
+                              input=stdin, preexec_fn=self.setup)
         self.assertEqual(proc.returncode == 0, ok, (proc.stdout[:600], proc.stderr[:600]))
         return json.loads(proc.stdout)
 
@@ -90,7 +109,7 @@ class AgentSessionTests(unittest.TestCase):
 
     def attach(self, session):
         proc = subprocess.Popen([BIN, 'attach', session['id']], env=self.env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=self.setup)
         self.addCleanup(self.reap, proc)
         return proc
 
@@ -137,6 +156,28 @@ class AgentSessionTests(unittest.TestCase):
 
     def history(self, session, action):
         return [e for e in self.cli('events') if e['session'] == session['id'] and e['action'] == action]
+
+    def administrator(self, rules):
+        layer = self.home / 'etc'
+        (layer / 'agentproof').mkdir(parents=True, exist_ok=True)
+        (layer / 'agentproof/policy.json').write_text(json.dumps(rules))
+        self.setup = system_policy(layer)
+
+    def toolbox(self):
+        """~/bin with a script, and a link from it into a package installed elsewhere."""
+        self.env['HOME'] = str(self.home)
+        tools = self.home / 'bin'
+        tools.mkdir()
+        (tools / 'hello').write_text('#!/bin/sh\necho tool-ran\n')
+        package = self.home / 'vendor/node_modules/greeter'
+        (package / 'bin').mkdir(parents=True)
+        # Like an npm shim, it finds its package through its real path, not the link.
+        (package / 'bin/greet').write_text('#!/bin/sh\ncat "$(dirname "$(readlink -f "$0")")/../message.txt"\n')
+        (package / 'message.txt').write_text('greeted\n')
+        for script in (tools / 'hello', package / 'bin/greet'):
+            script.chmod(0o755)
+        (tools / 'greet').symlink_to(package / 'bin/greet')
+        return tools
 
     def policy(self, rules):
         """The employee's own policy file; it can only tighten the administrator's."""
@@ -351,21 +392,71 @@ class AgentSessionTests(unittest.TestCase):
     @unittest.skipUnless(os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
     def test_vm_backend_runs_the_agent_in_a_separate_kernel(self):
         (self.project / '.env').write_text('API_KEY=topsecret')
+        self.toolbox()
+        self.administrator({'tools': ['~/bin']})
         self.policy({'backend': 'vm', 'workspace_mib': 1})
         doc, prompts, output = self.session('''
             grep -q 'rdinit=/init' /proc/cmdline && echo guest-kernel
+            hello && greet
             test ! -e /dev/kvm && echo no-kvm
             cat .env || echo env-blocked
             head -c 4000000 /dev/zero > big || echo quota-hit
             rm -f big
             echo edited > main.py
         ''')
-        for marker in ('guest-kernel', 'no-kvm', 'env-blocked', 'quota-hit'):
+        for marker in ('guest-kernel', 'tool-ran', 'greeted', 'no-kvm', 'env-blocked', 'quota-hit'):
             self.assertIn(marker, output)
         self.assertNotIn('topsecret', output)
         self.assertEqual(doc['backend'], 'vm')
         self.assertEqual({c['path'] for c in doc['changes']}, {'main.py'})
         self.assertEqual((self.project / 'main.py').read_text(), 'print("hello")\n')
+
+    # --- host tools ---
+
+    def test_administrator_tools_are_on_path_and_read_only(self):
+        tools = self.toolbox()
+        self.administrator({'tools': ['~/bin', '/opt/not-installed-here']})
+        self.assertEqual(self.cli('policy')['tools'], ['~/bin', '/opt/not-installed-here'])
+        doc, _, output = self.session(f'''
+            test "$(command -v hello)" = '{tools}/hello' && hello
+            greet
+            touch '{tools}/written' 2>/dev/null || echo tools-read-only
+            test ! -e '{self.outside}' && echo outside-hidden
+            hello > made.txt
+        ''')
+        for marker in ('tool-ran', 'greeted', 'tools-read-only', 'outside-hidden'):
+            self.assertIn(marker, output)
+        self.assertEqual({c['path'] for c in doc['changes']}, {'made.txt'})
+        self.assertFalse((tools / 'written').exists())
+        # The non-interactive sandbox lends the same tools.
+        offline = self.cli('start', self.project, '/usr/bin/sh', '-c', 'hello > out.txt && greet > greeting.txt')
+        deadline = time.monotonic() + 25
+        while offline['state'] in ('starting', 'running') and time.monotonic() < deadline:
+            time.sleep(0.05)
+            offline = self.cli('show', offline['id'])
+        self.assertEqual(offline['state'], 'review', offline.get('message'))
+        self.assertEqual({c['path'] for c in offline['changes']}, {'out.txt', 'greeting.txt'})
+        # The employee's own policy can drop tools but never add them.
+        self.policy({'tools': ['/opt/other']})
+        self.assertEqual(self.cli('policy')['tools'], [])
+        _, _, output = self.session('command -v hello || echo no-tools')
+        self.assertIn('no-tools', output)
+
+    def test_tools_that_would_expose_secrets_or_the_home_directory_are_refused(self):
+        tools = self.toolbox()
+        self.administrator({'tools': ['~/bin']})
+        for name, reason in (('.env', '.env'), ('.git', '.git')):
+            with self.subTest(name=name):
+                (tools / name).write_text('API_KEY=topsecret')
+                refused = self.cli('create', self.project, '-', '/usr/bin/true', ok=False)
+                self.assertIn(reason, refused['error'])
+                (tools / name).unlink()
+        self.administrator({'tools': [str(self.home)]})
+        self.assertIn('home directory', self.cli('create', self.project, '-', '/usr/bin/true', ok=False)['error'])
+        self.administrator({'tools': ['~']})
+        self.assertIn('Invalid tool directory', self.cli('policy', ok=False)['error'])
+        self.administrator({'tools': ['~/bin']})
+        self.assertEqual(self.cli('list'), [])
 
     # --- network, disk, escape, processes ---
 

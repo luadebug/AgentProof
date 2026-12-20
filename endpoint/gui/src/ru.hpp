@@ -171,6 +171,7 @@ inline constexpr char reviewer[] = "Решение: UID ";
 inline constexpr char employee[] = "Сотрудник: UID ";
 inline constexpr char uncertain[] = "Перенос не завершён. Проверьте оригиналы и журнал. Ниже указаны только подтверждённые изменения.";
 inline constexpr char details[] = "Подробности: ";
+inline constexpr char hostFix[] = "Как исправить (нужны права администратора): ";
 inline constexpr char dirs[] = "Папки: ";
 inline constexpr char files[] = "Файлы: ";
 inline constexpr char compare[] = "Сравнить";
@@ -297,6 +298,16 @@ inline std::string message(std::string_view text) {
     if (text == "Session time limit") return "Время сеанса истекло.";
     if (text.starts_with("cgroup v2 resource limits unavailable"))
         return "Лимиты ресурсов недоступны, агент не запущен.";
+    if (text == "Landlock ABI 5 or later required")
+        return "Ядро не поддерживает Landlock ABI 5 (нужен Linux 6.10 или новее), агент не запущен.";
+    constexpr std::string_view sandbox = "Sandbox unavailable: ", machine = "Disposable VM unavailable: ";
+    if (text.starts_with(sandbox))
+        return "Изоляция недоступна, агент не запущен. Причина: " + std::string(text.substr(sandbox.size()));
+    if (text.starts_with(machine))
+        return "Виртуальная машина недоступна, агент не запущен. Причина: " +
+               std::string(text.substr(machine.size()));
+    if (text.starts_with("Tool directory "))
+        return "Каталог инструментов из политики отклонён: " + std::string(text);
     if (text.starts_with("Controller unavailable"))
         return "Контроллер сеанса недоступен. Проверьте незавершённые операции перед новым запуском.";
     return std::string(text);

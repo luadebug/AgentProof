@@ -1,6 +1,8 @@
 #include "supervisor.hpp"
 #include "agent.hpp"
+#include "linux.hpp"
 #include "resources.hpp"
+#include "tools.hpp"
 #include "tree.hpp"
 #include "workspace.hpp"
 
@@ -10,7 +12,6 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
-#include <linux/landlock.h>
 #include <optional>
 #include <poll.h>
 #include <sched.h>
@@ -18,7 +19,6 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <termios.h>
@@ -31,7 +31,7 @@ using namespace state;
 using std::string;
 using namespace std::chrono_literals;
 
-fs::path bin() { return fs::read_symlink("/proc/self/exe").parent_path(); }
+fs::path bin() { return program().parent_path(); }
 
 void check(bool ok, const char* operation) {
     if (!ok) throw std::system_error(errno, std::generic_category(), operation);
@@ -73,10 +73,10 @@ string terminal() {
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == string::npos ? term : "xterm-256color";
 }
 
-std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) {
+std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed, const tools::Mounts& kit) {
     std::vector<string> args{BWRAP, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv",
-        "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
+        "--setenv", "PATH", kit.search_path(), "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
         "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", terminal(), "--setenv", "COLORTERM", "truecolor",
         // No Git transport, not even file://; the network namespace holds only loopback.
         "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_TERMINAL_PROMPT", "0",
@@ -91,6 +91,7 @@ std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) 
         "--ro-bind", bin() / "system.md", "/system.md", "--ro-bind", dir / "launch.json", "/launch.json",
         "--ro-bind", doc.at("executable").get<string>(), "/agent"};
     if (fs::exists("/lib64")) args.insert(args.end(), {"--ro-bind", "/lib64", "/lib64"});
+    for (const auto& tool : kit.mounts) args.insert(args.end(), {"--ro-bind", tool, tool});
     if (!doc.at("profile").get<string>().empty())
         args.insert(args.end(), {"--bind", dir / "api", "/run/inference.sock"});
     if (resumed) args.insert(args.end(), {"--setenv", "AGENTPROOF_RESUME", "1"});
@@ -99,11 +100,12 @@ std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) 
 }
 
 // The disposable virtual machine: the same private copy, home and guard, behind a separate kernel.
-std::vector<string> machine(const fs::path& dir, const json& doc, const json& rules, bool resumed) {
+std::vector<string> machine(const fs::path& dir, const json& doc, const json& rules, bool resumed,
+                            const tools::Mounts& kit) {
     auto number = [&](const char* key) { return std::to_string(rules.at(key).get<std::uint64_t>()); };
     return {"/usr/bin/python3", "-I", bin() / "vm/run.py", dir, doc.at("executable").get<string>(),
             resumed ? "1" : "0", number("tasks"), number("memory_mib"), number("cpu_percent"),
-            number("workspace_mib"), BWRAP, ZSTD, terminal()};
+            number("workspace_mib"), BWRAP, ZSTD, terminal(), kit.describe().dump()};
 }
 
 // Seconds since the employee or the agent last used the terminal: reads and writes stamp the tty.
@@ -162,6 +164,9 @@ json create(const fs::path& home, const Args& args) {
     } else {
         executable = agent::executable("omp");
     }
+    // Refuse before anything is copied: the host must run the tier, and the tools must be safe to lend.
+    isolation::preflight(rules);
+    tools::resolve(rules, root, home);
     const auto id = random_id();
     const auto dir = home / id;
     require(fs::create_directory(dir), "Failed to create private session");
@@ -231,7 +236,7 @@ json attach(const fs::path& home, const fs::path& dir) {
     const auto runtime_limit = std::chrono::duration<double>(rules.at("runtime_seconds").get<std::uint64_t>());
     const auto spent = std::chrono::duration<double>(doc.value("runtime", 0.0));
 
-    string outcome, message;
+    string outcome, message, fix;
     if (spent >= runtime_limit) {
         outcome = "review";
         message = "Session time limit reached";
@@ -243,8 +248,8 @@ json attach(const fs::path& home, const fs::path& dir) {
         pid_t child = -1;
         int channel[2] = {-1, -1};
         if (outcome.empty()) try {
-            if (syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 5)
-                throw std::runtime_error("Landlock ABI 5 or later required");
+            isolation::preflight(rules);
+            const auto kit = tools::resolve(rules, doc.at("project").get<string>(), home);
             resources::require_available();
             if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
             private_namespace();
@@ -255,7 +260,8 @@ json attach(const fs::path& home, const fs::path& dir) {
             fs::create_directory(dir / "home-mnt");
             private_home.emplace(dir / "home", dir / "home-mnt", quota);
             check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) == 0, "Guard handshake");
-            const auto args = rules.at("backend") == "vm" ? machine(dir, doc, rules, resumed) : sandbox(dir, doc, resumed);
+            const auto args = rules.at("backend") == "vm" ? machine(dir, doc, rules, resumed, kit)
+                                                          : sandbox(dir, doc, resumed, kit);
             // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
             child = resources::spawn(args, channel[1], 3, rules);
             close(channel[1]);
@@ -266,6 +272,7 @@ json attach(const fs::path& home, const fs::path& dir) {
             channel[0] = -1;
             outcome = "paused";
             message = error.what();
+            if (const auto* unavailable = dynamic_cast<const isolation::Unavailable*>(&error)) fix = unavailable->fix;
         }
         bool started = false;
         const auto launched = std::chrono::steady_clock::now();
@@ -291,6 +298,7 @@ json attach(const fs::path& home, const fs::path& dir) {
                     began = std::chrono::steady_clock::now();
                     doc["state"] = "running";
                     doc["message"] = "";
+                    doc.erase("fix");
                     doc["connection"] = connection ? "connected" : "disconnected";
                     event(doc, "launch", "protected");
                     if (resumed) event(doc, "session", "resumed");
@@ -394,6 +402,8 @@ json attach(const fs::path& home, const fs::path& dir) {
         } else {
             doc["state"] = "paused";
             doc["message"] = message;
+            if (fix.empty()) doc.erase("fix");
+            else doc["fix"] = fix;
             if (doc["connection"] == "connected") event(doc, "inference", "disconnected");
             doc["connection"] = "disconnected";
             event(doc, "session", "paused");

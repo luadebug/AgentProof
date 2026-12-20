@@ -1,5 +1,6 @@
-// First process of the disposable guest. It loads the 9p modules, mounts the host's
-// /usr and the session shares, then hands over to guest.py. Any failure powers off.
+// First process of the disposable guest. It loads the virtiofs modules the host kernel
+// does not build in, mounts the host's /usr and the session shares, then hands over to
+// guest.py. Any failure powers off.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
@@ -21,10 +22,8 @@ static void need(int ok, const char* what) {
     if (!ok) fail(what);
 }
 
-static void share(const char* tag, const char* target, unsigned long flags, const char* cache) {
-    char options[128];
-    snprintf(options, sizeof options, "trans=virtio,version=9p2000.L,msize=524288,cache=%s", cache);
-    need(mount(tag, target, "9p", flags | MS_NOSUID | MS_NODEV, options) == 0, target);
+static void share(const char* tag, const char* target, unsigned long flags) {
+    need(mount(tag, target, "virtiofs", flags | MS_NOSUID | MS_NODEV, NULL) == 0, target);
 }
 
 int main(void) {
@@ -42,16 +41,14 @@ int main(void) {
         need(syscall(SYS_finit_module, fd, "", 0) == 0, path);
         close(fd);
     }
-    // The read-only host /usr is cached aggressively. Writes to the project copy go straight
-    // through, so a quota or I/O error reaches the writer instead of vanishing in write-back;
-    // the price is no shared writable mmap there.
-    share("usr", "/usr", MS_RDONLY, "loose");
+    // Each share has its own daemon on the host. Writes go through to the host, so a quota
+    // or I/O error reaches the writer, and shared writable mmap works on every share.
+    share("usr", "/usr", MS_RDONLY);
     // The guard, launcher and agent executable.
-    share("boot", "/boot", MS_RDONLY, "loose");
-    share("work", "/work", 0, "none");
-    // The agent's own state: omp keeps SQLite databases in WAL mode, which needs shared mmap.
-    // Write-back errors surface at fsync, which SQLite checks.
-    share("home", "/home/agent", 0, "mmap");
+    share("boot", "/boot", MS_RDONLY);
+    share("work", "/work", 0);
+    // The agent's own state, for example omp's SQLite databases.
+    share("home", "/home/agent", 0);
     need(mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777") == 0, "/tmp");
     need(mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=1m,mode=0755") == 0, "/run");
     char* argv[] = {"python3", "-I", "/boot/guest.py", NULL};

@@ -264,7 +264,7 @@ session fails and no agent code runs.
 | CPU (`cpu_percent`) | 200% (two cores) | cgroup | cgroup | cgroup, and `ceil(cpu_percent / 100)` virtual CPUs |
 | Memory (`memory_mib`) | 4 GiB, no swap | cgroup | cgroup | cgroup; the guest gets `memory_mib - min(1024, memory_mib / 4)` MiB, the rest covers QEMU |
 | Processes (`tasks`) | 256 | cgroup | cgroup | cgroup for QEMU, `RLIMIT_NPROC` inside the guest |
-| Writable space (`workspace_mib`) | 2 GiB | size of the memory-backed `/work` | quota shared by the project copy and the agent's home | the same quota, through 9p |
+| Writable space (`workspace_mib`) | 2 GiB | size of the memory-backed `/work` | quota shared by the project copy and the agent's home | the same quota, through virtiofs |
 | Idle time (`idle_seconds`) | 10 min | - | no file or terminal activity: the session pauses | the same |
 | Running time (`runtime_seconds`) | 60 min | the program is stopped and the run fails | the session goes to review | the same |
 | Retention (`retention_seconds`) | 7 days | private data deleted | private data deleted | the same |
@@ -280,20 +280,68 @@ starts a session.
 
 Set `"backend": "vm"` in a policy to run the agent in a QEMU/KVM machine with its own kernel. A kernel
 exploit inside the agent then reaches the guest, not the laptop. The machine boots in about 2 seconds
-and uses the host kernel image and the host `/usr`, read-only over 9p. It has no network device; the
-model bridge uses a virtio-serial port. QEMU itself runs in bwrap with `-sandbox on` and no
-capabilities.
+and uses the host kernel image and the host `/usr`, read-only. It has no network device; the model
+bridge uses a virtio-serial port. QEMU runs in bwrap with `-sandbox on` and no capabilities.
 
-Requirements: read and write access to `/dev/kvm` (usually the `kvm` group), `/usr/bin/qemu-system-x86_64`
-from the distribution (for example `qemu-base` on Arch; conda-forge packages only user-mode QEMU, so
-Pixi cannot provide it), and the 9p modules `netfs`, `9pnet`, `9pnet_virtio` and `9p` for the running kernel under
-`/usr/lib/modules`. If any is missing, the session fails with the reason. AgentProof never falls back
-to the native sandbox. Host files owned by root appear as owned by `nobody` (65534) in the guest.
+The guest reaches its files through virtiofs. Each share (`/usr`, the project copy, the agent's home,
+each tool directory) has its own unprivileged `virtiofsd` in its own bwrap, which sees only that
+directory. Read-only shares keep their owners, so `/usr/bin/bash` belongs to root in the guest. The
+project copy and the home belong to the agent. Writes are not cached in the guest, so a full quota or
+an I/O error fails the write that caused it. Shared writable `mmap` works everywhere, including SQLite
+databases in WAL mode in `/work`.
 
-The project copy (`/work`) is written through, so a full quota fails the write that caused it.
-Shared writable `mmap` is therefore unavailable there; SQLite databases in WAL mode belong in the
-agent's home or `/tmp`. The agent's home (`/home/agent`) supports it, because omp keeps its own
-SQLite databases there; write-back errors in the home surface at `fsync`.
+Requirements, all from the distribution, because conda-forge packages neither QEMU system emulation
+nor virtiofsd:
+
+- read and write access to `/dev/kvm` (usually the `kvm` group);
+- `/usr/bin/qemu-system-x86_64` (`qemu-base` on Arch, `qemu-system-x86` on Debian and Ubuntu,
+  `qemu-kvm` on Fedora);
+- `virtiofsd` (`virtiofsd` on Arch, Debian, Ubuntu and Fedora);
+- a readable kernel image for the running kernel, and virtiofs support in it (built in, or the
+  `virtiofs` module under `/usr/lib/modules`).
+
+### When isolation is unavailable
+
+AgentProof never falls back to a weaker tier. Before anything is copied or started, it checks that
+the laptop can provide the policy's tier. `create` refuses without creating a session. `start` and
+`run` end in `failed`, and resuming a paused session leaves it paused. The message names the missing
+piece. When AgentProof knows the fix, the answer carries it as `fix`, and the window shows it under
+**Как исправить**:
+
+| Missing | Message | Fix |
+| --- | --- | --- |
+| Landlock ABI 5 | `Landlock ABI 5 or later required` | none; Linux 6.10 or later is needed |
+| Unprivileged user namespaces | `Sandbox unavailable: this system blocks unprivileged user namespaces (bubblewrap: ...)` | on Ubuntu 24.04 and later, an AppArmor profile that allows them for bwrap and the endpoint only; elsewhere, the `sysctl` that blocks them |
+| Access to `/dev/kvm` | `Disposable VM unavailable: USER may not open /dev/kvm; ...` | `sudo usermod -aG kvm USER`, then sign out and back in |
+| The KVM module | `Disposable VM unavailable: /dev/kvm does not exist: ...` | `sudo modprobe kvm_intel` or `kvm_amd`; without hardware virtualization, enable it in the firmware |
+| QEMU or virtiofsd | `Disposable VM unavailable: QEMU is not installed ...` or `virtiofsd is not installed` | the install command for the distribution in `/etc/os-release` |
+| A readable kernel image | `Disposable VM unavailable: ... is readable only by root` | `sudo chmod 0644` for the image |
+| virtiofs in the kernel | `Disposable VM unavailable: the host kernel has no virtiofs support` | none |
+
+Run `/usr/bin/python3 -I build/pixi/bin/vm/run.py --check` to see the VM tier's check on its own.
+
+### Host tools
+
+The sandbox has the host's `/usr` and nothing from the employee's home. An administrator can lend
+tool directories, for example where `npm`, `pipx` or `cargo` install commands, with the `tools` key in
+`/etc/agentproof/policy.json`:
+
+```json
+{"tools": ["~/.local/bin", "~/.npm-global/bin", "/opt/company/bin"]}
+```
+
+`~/` means the employee's home. The listed directories come first on the agent's `PATH`, in order, and
+appear read-only at the same paths in both tiers. A link in a tool directory into a Node package
+(`.../node_modules/NAME/...`) lends that whole package, read-only. Any other link lends the directory
+that holds its target. A directory that does not exist is skipped. A session refuses to start if
+a tool directory:
+
+- is the home directory or contains it, overlaps the project or AgentProof's state, or is a system
+  path the sandbox builds itself (`/usr`, `/etc`, `/tmp` and similar);
+- contains a credential file or Git metadata, by the same names the project copy withholds.
+
+The employee's `policy.json` can remove tool directories but cannot add any. Lent tools can be read
+by the agent and, through it, by the model.
 
 ### What the agent receives
 
@@ -376,7 +424,7 @@ The reviewer needs no Linux endpoint. Run `python3 endpoint/tests/evidence.py -v
  
 - Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
 - State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. Keep this outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
-- `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
+- `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
 - `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
 - The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares, Windows and macOS are not supported by this build.

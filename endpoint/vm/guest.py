@@ -18,6 +18,7 @@ import termios
 import threading
 
 RB_POWER_OFF = 0x4321FEDC
+MS_RDONLY, MS_NOSUID, MS_NODEV = 0x1, 0x2, 0x4
 SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
 
 
@@ -186,7 +187,7 @@ def agent(config, console, ctl):
         resource.setrlimit(resource.RLIMIT_NPROC, (config['tasks'], config['tasks']))
         os.setresuid(config['uid'], config['uid'], config['uid'])
         os.chdir('/work')
-        env = {'PATH': '/usr/bin:/bin', 'HOME': '/home/agent', 'USER': 'agent', 'LANG': 'C.UTF-8',
+        env = {'PATH': config['path'], 'HOME': '/home/agent', 'USER': 'agent', 'LANG': 'C.UTF-8',
                'TERM': config['term'], 'COLORTERM': 'truecolor',
                # No Git transport, not even file://; the guest has no network device.
                'GIT_ALLOW_PROTOCOL': '', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
@@ -198,10 +199,20 @@ def agent(config, console, ctl):
         os._exit(126)
 
 
+def tools(paths):
+    """The administrator's tool directories, read-only at their host paths."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    for index, path in enumerate(paths):
+        os.makedirs(path, mode=0o755, exist_ok=True)
+        if libc.mount(f'tool{index}'.encode(), path.encode(), b'virtiofs', MS_RDONLY | MS_NOSUID | MS_NODEV, None):
+            raise OSError(ctypes.get_errno(), f'mount {path}')
+
+
 def main():
     config = json.loads(Path('/boot/config.json').read_text())
     socket.sethostname('agentproof-vm')
     loopback()
+    tools(config['tools'])
     ctl = port('agentproof.ctl')
     console = os.open('/dev/hvc0', os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
     fcntl.ioctl(console, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['cols'], 0, 0))
