@@ -3,6 +3,7 @@
 #include "state.hpp"
 #include "tools.hpp"
 #include "tree.hpp"
+#include "workspace.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -214,27 +215,15 @@ void preflight(const nlohmann::json& rules) {
     throw Unavailable("Disposable VM unavailable: the host check failed (" + reply + ")", "");
 }
 
-Snapshot run(const Job& job, const std::function<void()>& ready) {
-    preflight(job.rules);
+nlohmann::json run(const Job& job, const std::function<void()>& ready) {
     const auto kit = tools::resolve(job.rules, job.original, job.directory.parent_path());
     const auto guard = state::program().parent_path() / "agentproof-guard";
     fs::current_path(job.directory);
-    fs::create_directory("lower");
     fs::create_directory("memory");
     fs::create_directory("staged");
     const auto lower = job.directory / "lower";
     const auto work = job.directory / "memory/work";
     const auto staged = job.directory / "staged";
-    // Credentials and administrator exclusions are fingerprinted but never copied.
-    auto baseline = tree::snapshot(job.original, lower, false, &job.rules);
-    const auto& entries = baseline.at("entries");
-    for (const auto& [name, entry] : entries.items()) {
-        if (!name.ends_with("/HEAD")) continue;
-        auto folder = fs::path(name).parent_path();
-        if (folder.filename() != ".git" && entries.contains((folder / "refs").native()) &&
-            entries.contains((folder / "objects").native()))
-            throw std::runtime_error("Nested bare Git repository is not a project");
-    }
     private_mounts(job.rules);
     fs::create_directory("memory/upper");
     fs::create_directory("memory/scratch");
@@ -244,10 +233,18 @@ Snapshot run(const Job& job, const std::function<void()>& ready) {
                          "lowerdir=lower,upperdir=memory/upper,workdir=memory/scratch,userxattr") == 0;
     if (!overlay) tree::snapshot(lower, work);
     if (fs::exists("cancel")) throw std::runtime_error("Session stopped");
-    execute(command(job, guard, work, kit), job.rules, ready);
+    if (job.rules.at("exclude").empty()) {
+        execute(command(job, guard, work, kit), job.rules, ready);
+    } else {
+        const auto mountpoint = job.directory / "mnt";
+        fs::create_directory(mountpoint);
+        auto quota = std::make_shared<workspace::Quota>(job.rules.at("workspace_mib").get<std::uint64_t>() << 20);
+        workspace::Filesystem filtered(work, mountpoint, job.rules, quota);
+        execute(command(job, guard, mountpoint, kit), job.rules, ready);
+    }
     // bwrap reaps the PID namespace before returning. No agent holds a writable
     // handle to the staged files reviewed by the host.
     tree::snapshot(work, staged, overlay);
-    return {std::move(baseline), tree::snapshot(staged, {})};
+    return tree::snapshot(staged, {});
 }
 }

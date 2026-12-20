@@ -21,7 +21,8 @@ find_program(ZSTD NAMES zstd REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
 add_executable(agentproof-guard endpoint/guard.cpp)
 target_link_libraries(agentproof-guard PRIVATE PkgConfig::SECCOMP)
 add_executable(agentproof-endpoint endpoint/session.cpp endpoint/state.cpp endpoint/linux.cpp endpoint/tree.cpp
-    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp endpoint/tools.cpp)
+    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp endpoint/tools.cpp
+    endpoint/configs.cpp)
 target_link_libraries(agentproof-endpoint PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::FUSE3)
 target_compile_definitions(agentproof-endpoint PRIVATE BWRAP="${BWRAP}" ZSTD="${ZSTD}")
 # The guest's first process: it needs nothing from the guest until /usr is mounted.
@@ -32,7 +33,7 @@ set_target_properties(agentproof-vm-init PROPERTIES OUTPUT_NAME init RUNTIME_OUT
 add_dependencies(agentproof-endpoint agentproof-guard agentproof-vm-init)
 # Helpers the endpoint runs or binds into the sandbox; they live beside the binaries.
 foreach(helper endpoint/broker.py endpoint/bridge.py endpoint/inventory.py integrations/omp/launch.py
-        integrations/omp/system.md)
+        integrations/omp/system.md endpoint/configs.py endpoint/control_scan.py endpoint/quarantine.py)
     get_filename_component(name ${helper} NAME)
     configure_file(${helper} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${name} COPYONLY)
 endforeach()
@@ -51,6 +52,10 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    foreach(suite control_scan configs)
+        add_test(NAME ${suite} COMMAND /usr/bin/python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/${suite}.py -v)
+        set_tests_properties(${suite} PROPERTIES TIMEOUT 60)
+    endforeach()
     add_test(NAME protected-sessions COMMAND Python3::Interpreter
         ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/sessions.py $<TARGET_FILE:agentproof-endpoint> -v)
     add_test(NAME evidence COMMAND Python3::Interpreter

@@ -8,35 +8,24 @@
 
 namespace desktop::ru {
 inline constexpr char title[] = "AgentProof Endpoint Protection";
-inline constexpr char product[] = "Endpoint Protection";
 inline constexpr char overview[] = "Обзор";
 inline constexpr char sessions[] = "Сеансы";
-inline constexpr char launch[] = "Запуск задачи";
+inline constexpr char launch[] = "Запуск";
 inline constexpr char history[] = "Журнал событий";
 inline constexpr char active[] = "Защита активна";
-inline constexpr char noLink[] = "Нет связи со службой";
 inline constexpr char platform[] = "Linux  ·  x86_64";
-inline constexpr char protectedTitle[] = "Защита сеансов";
-inline constexpr char protectedHelp[] = "В защищённых сеансах агенты работают с копиями проектов. Вы решаете, какие изменения перенести в оригинал.";
+inline constexpr char protectedHelp[] = "В сеансах AgentProof агенты работают с копиями проектов.";
 inline constexpr char attentionTitle[] = "Требуется ваше решение";
-inline constexpr char attentionHelp[] = "Агенты ждут вашего решения. Оригиналы не изменены. Сеансов: ";
 inline constexpr char offlineTitle[] = "Состояние защиты не подтверждено";
-inline constexpr char welcome[] = "Добро пожаловать в AgentProof";
-inline constexpr char welcomeIntro[] = "Поручите задачу агенту. Он будет работать с копией проекта. В оригинал попадут только те изменения, которые вы одобрите.";
-inline constexpr char reviewNow[] = "Проверить изменения";
-inline constexpr char newTask[] = "Запустить агента";
 inline constexpr char firstRun[] = "Запустить тест";
-inline constexpr char statRunning[] = "В изоляции";
-inline constexpr char statPending[] = "Ждут решения";
-inline constexpr char statTotal[] = "Всего сеансов";
-inline constexpr char statBlocked[] = "Заблокировано";
-inline constexpr char firstTask[] = "Начните с тестового проекта";
-inline constexpr char firstHelp[] = "Проверьте, что произойдёт при попытке удалить 1\u00A0000\u00A0файлов. Ваши данные и модель не нужны.";
-inline constexpr char ownTask[] = "Работа со своим проектом";
-inline constexpr char ownHelp[] = "Откройте omp в отдельном терминале или запустите свою программу в изоляции.";
+inline constexpr char outside[] = "Агентов без защиты: ";
+inline constexpr char prohibitedRunning[] = "Запрещён политикой, но запущен";
+inline constexpr char recent[] = "Последние сеансы";
+inline constexpr char allSessions[] = "Все сеансы";
+inline constexpr char sessionEvents[] = "События сеанса";
+inline constexpr char respond[] = "Ответить";
 inline constexpr char components[] = "Компоненты защиты";
 inline constexpr char isolation[] = "Изоляция проекта";
-inline constexpr char isolationOn[] = "Включена";
 inline constexpr char editRule[] = "Создание и правка файлов";
 inline constexpr char deleteRule[] = "Удаление, замена и очистка";
 inline constexpr char deviceRule[] = "Прямой доступ к дискам";
@@ -45,22 +34,79 @@ inline constexpr char inferenceRule[] = "Запросы к модели";
 inline constexpr char policyHelp[] = "Правила задаёт администратор. Запрещённые операции и изменения, требующие его решения, нельзя разрешить в этом окне.";
 inline constexpr char version[] = "Версия политики: ";
 inline constexpr char scope[] = "Защита действует только в сеансах AgentProof и их дочерних процессах. Она не распространяется на другие программы и удалённые серверы.";
+inline constexpr char threats[] = "Угрозы";
+inline constexpr char found[] = "Найдено";
+inline constexpr char vault[] = "Карантин";
+inline constexpr char configDemo[] = "Тест опасных настроек агента";
+inline constexpr char configHelp[] = "Проверка MCP, инструментов, навыков, хуков и инструкций в отдельном проекте. Команды из файлов не выполняются.";
+inline constexpr char configBlocked[] = "Запуск заблокирован";
+inline constexpr char configDevice[] = "Настройки агентов на устройстве";
+inline constexpr char configScope[] = "Исключение оставляет оригинал на месте. Карантин изменяет проект: файл или запись можно восстановить.";
+inline constexpr char configHost[] = "Эти настройки могут использовать агенты вне AgentProof. Они не блокируют защищённый запуск.";
+inline constexpr char exclude[] = "Исключить из сеанса";
+inline constexpr char trust[] = "Доверять этой версии";
+inline constexpr char quarantine[] = "В карантин";
+inline constexpr char restore[] = "Восстановить";
+inline constexpr char erase[] = "Удалить навсегда";
+inline constexpr char approval[] = "Запросить разрешение";
+inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для /etc/agentproof/approved-configs.json.";
+inline constexpr char danger[] = "Опасно";
+inline constexpr char unreviewed[] = "Не проверено";
+inline constexpr char inspect[] = "Разобрать";
+inline constexpr char baseline[] = "Доверено при первой проверке";
+inline constexpr char cancelLaunch[] = "Отменить запуск";
+inline constexpr char continueLaunch[] = "Продолжить запуск";
+inline constexpr char configChange[] = "Файл управления агентом";
+inline constexpr char configDiff[] = "Сначала откройте сравнение.";
+inline constexpr char configDemoDone[] = "Проверка завершена. Тестовые настройки не запускались.";
+inline constexpr char configClear[] = "Нерешённых вопросов нет.";
+inline constexpr char configRecurrence[] = "Снова появился после карантина";
+inline constexpr char configUnreviewed[] = "Проверьте содержимое. Если оно изменится, AgentProof снова запросит ваше решение.";
+inline constexpr char configContent[] = "Открыть файл";
+inline constexpr char configPersistent[] = "Исключения сохранятся до изменения файлов.";
+inline constexpr char configDangerCopy[] = "Разрешение действует только на рабочую копию. Для переноса в оригинал требуется разрешение администратора.";
+inline constexpr char confirmQuarantine[] = "Переместить оригинал в карантин?";
+inline constexpr char confirmEntry[] = "Удалить запись из настроек? Исходный файл сохранится в карантине.";
+inline constexpr char confirmSkill[] = "Переместить каталог навыка вместе со скриптами в карантин?";
+inline constexpr char confirmErase[] = "Удалить резервную копию навсегда? Восстановить её будет нельзя.";
+inline constexpr char confirmRestore[] = "Вернуть настройку? Агент снова сможет её использовать.";
+inline constexpr char configWait[] = "Проверяем настройки агентов…";
+inline constexpr char configRefresh[] = "Обновите проверку после выдачи разрешения.";
+inline constexpr char configFailure[] = "Проверка настроек не завершена. ";
+inline constexpr char configWarning[] = "Настройки агента требуют проверки";
+inline constexpr char configQuarantined[] = "В карантине";
+inline constexpr char configReview[] = "Просмотр файла";
+inline constexpr char configActions[] = "Осталось решений: ";
+inline constexpr char configLine[] = "Строка ";
+inline constexpr char configUnavailable[] = "Содержимое нельзя проверить безопасно. Исправьте файл вручную и повторите проверку.";
+
+inline std::string family(std::string_view name) {
+    if (name == "mcp") return "MCP-сервер";
+    if (name == "hook") return "Хук";
+    if (name == "tool") return "Инструмент";
+    if (name == "instructions") return "Инструкции";
+    if (name == "skill") return "Навык";
+    if (name == "subagent") return "Субагент";
+    if (name == "extension") return "Расширение";
+    if (name == "memory") return "Память агента";
+    return std::string(name);
+}
 inline constexpr char inventory[] = "Агенты на устройстве";
-inline constexpr char inventoryHelp[] = "Обнаруженные процессы на момент обновления. Запрет по политике относится к запуску через AgentProof. Программы вне защищённых сеансов не блокируются.";
+inline constexpr char inventoryHelp[] = "Вне сеансов AgentProof видит запущенные процессы, но не блокирует их.";
 inline constexpr char noAgents[] = "Запущенные агенты не обнаружены.";
 inline constexpr char protectedAgent[] = "Защищён";
 inline constexpr char unprotectedAgent[] = "Без защиты";
 inline constexpr char prohibitedAgent[] = "Запрещён";
-inline constexpr char agentName[] = "ПРОГРАММА";
+inline constexpr char agentName[] = "Процесс";
 inline constexpr char agentPid[] = "PID";
-inline constexpr char agentStatus[] = "СОСТОЯНИЕ";
+inline constexpr char agentStatus[] = "Защита";
 inline constexpr char tabAgent[] = "Запустить агента";
 inline constexpr char tabProgram[] = "Своя программа";
-inline constexpr char tabTest[] = "Тест на 1\u00A0000 файлов";
+inline constexpr char tabTest[] = "Тесты";
 inline constexpr char agentTitle[] = "Защищённый сеанс omp";
-inline constexpr char agentHelp[] = "Задавайте задания в отдельном терминале. Агент работает с личной копией проекта. Запросы к модели могут содержать код и другие данные проекта, которые прочитал агент. Ключи, секреты и исключённые администратором пути в копию не попадают.";
+inline constexpr char agentHelp[] = "Агент работает с копией проекта. Он может отправлять код и данные проекта на сервер модели.";
 inline constexpr char terminal[] = "Открыть терминал";
-inline constexpr char notChat[] = "AgentProof не передаёт задания агенту и не показывает переписку с ним. Работа с omp идёт только в терминале.";
+inline constexpr char notChat[] = "Задания для omp вводите в отдельном терминале.";
 inline constexpr char projectRequired[] = "Выберите папку проекта или укажите полный путь к ней.";
 inline constexpr char profileRequired[] = "Выберите подключение к модели.";
 inline constexpr char connection[] = "Подключение к модели";
@@ -247,6 +293,7 @@ inline std::string rule(std::string_view code) {
 inline std::string intervention(std::string_view code) {
     if (code == "delete") return "удалить файлы";
     if (code == "rewrite") return "перезаписать много файлов";
+    if (code == "instructions") return "изменить настройки агента";
     return unknown + std::string(code);
 }
 
@@ -254,6 +301,7 @@ inline constexpr char firstFile[] = "Первый файл";
 
 // What one decision covers; the numbers are the endpoint's burst rules (endpoint/workspace.cpp).
 inline std::string series(std::string_view kind) {
+    if (kind == "instructions") return configDangerCopy;
     if (kind == "delete")
         return "Программы вроде rm -rf удаляют файлы по одному, поэтому агент остановлен на первом. Решение "
                "действует на всю серию удалений, пока между ними нет паузы в 2\u00A0секунды.";
@@ -266,6 +314,16 @@ inline std::string series(std::string_view kind) {
 inline constexpr char noChanges[] = "Изменений нет";
 
 inline std::string event(std::string_view code) {
+    if (code == "config_finding") return configWarning;
+    if (code == "danger") return danger;
+    if (code == "unreviewed") return unreviewed;
+    if (code == "baseline") return baseline;
+    if (code == "exclude") return "Исключено из сеанса";
+    if (code == "trust") return "Версия одобрена";
+    if (code == "quarantine") return configQuarantined;
+    if (code == "restore") return "Восстановлено";
+    if (code == "delete") return "Удалено из карантина";
+    if (code == "instructions") return configChange;
     if (code == "git_push") return gitPush;
     if (code == "git_metadata") return gitMetadata;
     if (code == "inference") return connection;

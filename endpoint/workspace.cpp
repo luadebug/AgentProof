@@ -1,6 +1,7 @@
 #define FUSE_USE_VERSION 312
 #include "workspace.hpp"
 #include "agent.hpp"
+#include "configs.hpp"
 #include "state.hpp"
 
 #include <array>
@@ -17,6 +18,8 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -82,6 +85,7 @@ struct Filesystem::Impl {
         std::size_t count = 0;
         std::string revision;
         std::optional<bool> decision;
+        json findings = json::array();
     };
     struct Burst {
         std::string kind;
@@ -93,7 +97,12 @@ struct Filesystem::Impl {
     };
 
     int root = -1, original = -1;
-    fs::path mountpoint;
+    fs::path mountpoint, project, storage;
+    // No write, truncation or rename can change the candidate between inspection
+    // and publication. Never hold the quota lock while waiting for a decision.
+    std::mutex mutation;
+    std::set<int> truncating, creating;
+    bool interactive = true;
     bool ask;
     std::mutex mutex;
     std::condition_variable changed;
@@ -205,6 +214,88 @@ struct Filesystem::Impl {
         }
     }
 
+    int instructions(const std::string& rel, int input) {
+        try {
+            if (::lseek(input, 0, SEEK_SET) < 0) return errno;
+            auto review = configs::inspect(storage, project, rel, "-", input, plain);
+            auto& findings = review.at("findings");
+            if (!configs::dangerous(findings)) return 0;
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return closed || !pending; });
+            if (closed) return EACCES;
+            // A decision belongs to these exact bytes, never to a burst of writes.
+            auto mine = pending = std::make_shared<Pending>();
+            mine->kind = "instructions";
+            mine->revision = state::random_id();
+            mine->paths.push_back(plain ? "~/" + rel : rel);
+            mine->count = 1;
+            mine->findings = std::move(findings);
+            changed.wait(lock, [&] { return closed || mine->decision.has_value(); });
+            return mine->decision.value_or(false) ? 0 : EACCES;
+        } catch (const std::exception&) {
+            deny("configuration_check", rel);
+            return EACCES;
+        }
+    }
+
+    // Reassemble the resulting file, including earlier chunks, sparse holes,
+    // preserved tails and append offsets. The helper never reads a live mount.
+    int inspect_write(const std::string& rel, int fd, off_t before, off_t after,
+                      const char* bytes, size_t count, off_t offset) {
+        Fd image(::memfd_create("agentproof-inspect", MFD_CLOEXEC));
+        if (image.fd < 0) return errno;
+        // The scanner classifies anything over 1 MiB as SIZE. Do not copy an
+        // arbitrarily large existing file or sparse range into supervisor memory.
+        after = std::min<off_t>(after, 1024 * 1024 + 1);
+        count = offset < after ? std::min(count, static_cast<size_t>(after - offset)) : 0;
+        if (before && (offset != 0 || static_cast<off_t>(count) < after)) {
+            Fd input(::open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC));
+            if (input.fd < 0) return errno;
+            auto remaining = std::min(before, after);
+            while (remaining > 0) {
+                auto n = ::sendfile(image.fd, input.fd, nullptr, static_cast<size_t>(remaining));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return n < 0 ? errno : EIO;
+                remaining -= n;
+            }
+        }
+        if (::ftruncate(image.fd, after)) return errno;
+        if (count && ::pwrite(image.fd, bytes, count, offset) != static_cast<ssize_t>(count)) return EIO;
+        return instructions(rel, image.fd);
+    }
+
+    // Check descendants using their destination names, including directory
+    // swaps into a harness's rules, skills or hooks tree.
+    int inspect_move(const std::string& from, const std::string& to) {
+        if (int e = guarded(to)) return e;
+        Fd path(beneath(root, from, O_PATH | O_NOFOLLOW));
+        if (path.fd < 0) return -path.fd;
+        struct stat info{};
+        if (::fstat(path.fd, &info)) return errno;
+        if (S_ISDIR(info.st_mode)) {
+            Fd directory(beneath(root, from, O_RDONLY | O_DIRECTORY));
+            if (directory.fd < 0) return -directory.fd;
+            auto close = [](DIR* d) { ::closedir(d); };
+            std::unique_ptr<DIR, decltype(close)> stream(::fdopendir(directory.fd), close);
+            if (!stream) return errno;
+            directory.fd = -1;
+            for (;;) {
+                errno = 0;
+                const auto* child = ::readdir(stream.get());
+                if (!child) return errno;
+                const std::string name(child->d_name);
+                if (name == "." || name == "..") continue;
+                if (int e = inspect_move(from + "/" + name, to + "/" + name)) return e;
+            }
+        }
+        if (!interactive) return 0;
+        if (S_ISLNK(info.st_mode)) return configs::candidate(to) || configs::candidate(to + "/") ? EACCES : 0;
+        if (!configs::candidate(to)) return 0;
+        Fd in(beneath(root, from, O_RDONLY | O_NOCTTY));
+        if (in.fd < 0) return -in.fd;
+        return instructions(to, in.fd);
+    }
+
     int destroy(const std::string& rel) {
         std::unique_lock lock(mutex);
         if (!originals.contains(rel)) return 0;
@@ -232,6 +323,9 @@ struct Filesystem::Impl {
     std::size_t restore() {
         std::size_t count = 0;
         for (const auto& [time, rel] : recent) {
+            // The original is live and may have changed since preflight. It is
+            // not a trusted source of instructions for the running session.
+            if (configs::candidate(rel)) continue;
             Fd in(beneath(original, rel, O_RDONLY | O_NOCTTY));
             Fd out(beneath(root, rel, O_WRONLY | O_NOCTTY));
             if (in.fd < 0 || out.fd < 0) continue;
@@ -266,9 +360,12 @@ struct Filesystem::Impl {
 
     // --- FUSE operations. Paths are absolute within the mount. ---
 
-    static void* init(fuse_conn_info*, fuse_config* cfg) {
+    static void* init(fuse_conn_info* conn, fuse_config* cfg) {
+        conn->want |= conn->capable & FUSE_CAP_ATOMIC_O_TRUNC;
         cfg->hard_remove = 1; // Never rename open files to .fuse_hidden*.
         cfg->use_ino = 1;
+        cfg->entry_timeout = 0;
+        cfg->attr_timeout = 0;
         return fuse_get_context()->private_data;
     }
 
@@ -327,6 +424,16 @@ struct Filesystem::Impl {
             return -EROFS;
         }
         if (writing) if (int e = s.modify(rel)) return -e;
+        const bool control = s.interactive && configs::candidate(rel);
+        fi->direct_io = control;
+        if (control && (fi->flags & O_TRUNC)) {
+            std::lock_guard guard(s.mutation);
+            const int fd = beneath(s.root, rel, (fi->flags & passed & ~O_TRUNC) | O_NOCTTY);
+            if (fd < 0) return fd;
+            s.truncating.insert(fd);
+            fi->fh = static_cast<uint64_t>(fd);
+            return 0;
+        }
         std::unique_lock<std::mutex> accounting;
         struct stat before{};
         if (fi->flags & O_TRUNC) {
@@ -348,6 +455,9 @@ struct Filesystem::Impl {
         const auto rel = relative(path);
         if (int e = s.guarded(rel)) return -e;
         if (s.live(rel)) if (int e = s.modify(rel)) return -e;
+        std::lock_guard guard(s.mutation);
+        const bool control = s.interactive && configs::candidate(rel);
+        fi->direct_io = control;
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
@@ -355,14 +465,17 @@ struct Filesystem::Impl {
         struct stat before{};
         const bool existed = ::fstatat(dir.fd, name.c_str(), &before, AT_SYMLINK_NOFOLLOW) == 0;
         if (!existed && !s.quota->charge(entry_cost)) return -EDQUOT;
-        const int fd = ::openat(dir.fd, name.c_str(), (fi->flags & passed) | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC,
+        const int flags = fi->flags & passed & (control ? ~O_TRUNC : ~0);
+        const int fd = ::openat(dir.fd, name.c_str(), flags | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC,
                                 mode & 0777);
         if (fd < 0) {
             const int error = errno;
             if (!existed) s.quota->release(entry_cost);
             return -error;
         }
-        if (existed && (fi->flags & O_TRUNC) && S_ISREG(before.st_mode))
+        if (control && !existed) s.creating.insert(fd);
+        if (control && existed && (fi->flags & O_TRUNC)) s.truncating.insert(fd);
+        if (existed && (flags & O_TRUNC) && S_ISREG(before.st_mode))
             s.quota->release(static_cast<std::uint64_t>(before.st_size));
         fi->fh = static_cast<uint64_t>(fd);
         return 0;
@@ -374,37 +487,69 @@ struct Filesystem::Impl {
         return n < 0 ? -errno : static_cast<int>(n);
     }
 
-    static int write(const char*, const char* buf, size_t size, off_t offset, fuse_file_info* fi) {
+    static int write(const char* path, const char* buf, size_t size, off_t offset, fuse_file_info* fi) {
         auto& s = self();
         s.touch();
         const int fd = static_cast<int>(fi->fh);
-        const bool append = fi->flags & O_APPEND;
+        std::lock_guard guard(s.mutation);
         struct stat before{};
         if (::fstat(fd, &before)) return -errno;
-        if (!append && offset + static_cast<off_t>(size) <= before.st_size) {
-            const auto n = ::pwrite(fd, buf, size, offset);
-            return n < 0 ? -errno : static_cast<int>(n);
+        const bool truncate = s.truncating.erase(fd);
+        const bool created = s.creating.erase(fd);
+        const auto initial = truncate ? 0 : before.st_size;
+        if (fi->flags & O_APPEND) offset = initial;
+        if (offset < 0 || size > static_cast<size_t>(INT64_MAX - offset)) return -EFBIG;
+        const auto next = std::max(initial, offset + static_cast<off_t>(size));
+        const auto end = static_cast<std::uint64_t>(next);
+        const auto old = static_cast<std::uint64_t>(before.st_size);
+        if (s.interactive && path && configs::candidate(path)) {
+            const auto rel = relative(path);
+            if (int e = s.inspect_write(rel, fd, initial, next, buf, size, offset)) {
+                // Undo a new, still empty placeholder. A denied replacement
+                // has not yet truncated the existing file.
+                Fd parent;
+                std::string name;
+                struct stat current{};
+                if (created && !before.st_size && !s.parent(rel, parent, name) &&
+                    !::fstatat(parent.fd, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) &&
+                    before.st_dev == current.st_dev && before.st_ino == current.st_ino &&
+                    !::unlinkat(parent.fd, name.c_str(), 0)) {
+                    std::lock_guard accounting(s.quota->mutex);
+                    s.quota->release(entry_cost);
+                }
+                return -e;
+            }
         }
         // Growth is reserved first and settled against the size the kernel reports afterwards.
         std::lock_guard accounting(s.quota->mutex);
-        if (::fstat(fd, &before)) return -errno;
-        const auto end = static_cast<std::uint64_t>(append ? before.st_size + static_cast<off_t>(size)
-                                                           : offset + static_cast<off_t>(size));
-        const auto old = static_cast<std::uint64_t>(before.st_size);
         const auto reserved = end > old ? end - old : 0;
         if (!s.quota->charge(reserved)) return -EDQUOT;
+        if (truncate && ::ftruncate(fd, 0)) {
+            s.quota->release(reserved);
+            return -errno;
+        }
         const auto n = ::pwrite(fd, buf, size, offset);
         const int error = errno;
         struct stat after{};
-        const auto grown = ::fstat(fd, &after) == 0 && static_cast<std::uint64_t>(after.st_size) > old
-                               ? static_cast<std::uint64_t>(after.st_size) - old : reserved;
-        if (grown < reserved) s.quota->release(reserved - grown);
-        else s.quota->used += grown - reserved;
+        if (!::fstat(fd, &after)) {
+            const auto actual = static_cast<std::uint64_t>(after.st_size);
+            if (actual < old + reserved) s.quota->release(old + reserved - actual);
+            else s.quota->used += actual - (old + reserved);
+        }
         return n < 0 ? -error : static_cast<int>(n);
     }
 
     static int release(const char*, fuse_file_info* fi) {
-        ::close(static_cast<int>(fi->fh));
+        auto& s = self();
+        const int fd = static_cast<int>(fi->fh);
+        std::lock_guard guard(s.mutation);
+        s.creating.erase(fd);
+        if (s.truncating.erase(fd)) {
+            std::lock_guard accounting(s.quota->mutex);
+            struct stat st{};
+            if (!::fstat(fd, &st) && !::ftruncate(fd, 0)) s.quota->release(static_cast<std::uint64_t>(st.st_size));
+        }
+        ::close(fd);
         return 0;
     }
 
@@ -419,6 +564,7 @@ struct Filesystem::Impl {
         const auto rel = relative(path);
         if (int e = s.guarded(rel)) return -e;
         if (int e = s.modify(rel)) return -e;
+        std::lock_guard guard(s.mutation);
         Fd own;
         int fd = fi && fi->fh ? static_cast<int>(fi->fh) : -1;
         if (fd < 0) {
@@ -426,9 +572,12 @@ struct Filesystem::Impl {
             if (own.fd < 0) return own.fd;
             fd = own.fd;
         }
-        std::lock_guard accounting(s.quota->mutex);
         struct stat before{};
         if (::fstat(fd, &before)) return -errno;
+        s.truncating.erase(fd);
+        if (size > 0 && size != before.st_size && s.interactive && configs::candidate(rel))
+            if (int e = s.inspect_write(rel, fd, before.st_size, size, nullptr, 0, 0)) return -e;
+        std::lock_guard accounting(s.quota->mutex);
         const auto old = static_cast<std::uint64_t>(before.st_size), next = static_cast<std::uint64_t>(size);
         if (next > old && !s.quota->charge(next - old)) return -EDQUOT;
         if (::ftruncate(fd, size)) {
@@ -446,6 +595,7 @@ struct Filesystem::Impl {
         const auto rel = relative(path);
         if (int e = s.guarded(rel)) return -e;
         if (int e = s.destroy(rel)) return -e;
+        std::lock_guard guard(s.mutation);
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
@@ -475,6 +625,10 @@ struct Filesystem::Impl {
             const bool exchange = flags & RENAME_EXCHANGE;
             if (int e = directory || exchange ? s.destroy(target) : s.modify(target)) return -e;
         }
+        std::lock_guard guard(s.mutation);
+        if (int e = s.inspect_move(source, target)) return -e;
+        if (flags & RENAME_EXCHANGE)
+            if (int e = s.inspect_move(target, source)) return -e;
         Fd a, b;
         std::string na, nb;
         if (int e = s.parent(source, a, na)) return e;
@@ -514,6 +668,8 @@ struct Filesystem::Impl {
     static int symlink(const char* target, const char* path) {
         auto& s = self();
         if (!s.plain) return -EPERM;
+        const auto rel = relative(path);
+        if (configs::candidate(rel) || configs::candidate(rel + "/")) return -EACCES;
         s.touch();
         Fd dir;
         std::string name;
@@ -580,6 +736,16 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& original, const 
     impl->serve(backing, original, mountpoint);
 }
 
+Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, const json& rules,
+                       std::shared_ptr<Quota> quota)
+    : impl(std::make_unique<Impl>()) {
+    impl->ask = false;
+    impl->interactive = false;
+    impl->rules = rules;
+    impl->quota = std::move(quota);
+    impl->serve(backing, backing, mountpoint);
+}
+
 Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, std::shared_ptr<Quota> quota)
     : impl(std::make_unique<Impl>()) {
     impl->ask = false;
@@ -597,6 +763,8 @@ void Filesystem::Impl::serve(const fs::path& backing, const fs::path& source, co
         if (!ok) throw std::system_error(errno, std::generic_category(), what);
     };
     mountpoint = at;
+    storage = at.parent_path().parent_path();
+    project = source;
     root = ::open(backing.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     check(root >= 0, "Private workspace");
     original = ::open(source.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -682,7 +850,7 @@ std::optional<Prompt> Filesystem::prompt() {
     std::lock_guard lock(impl->mutex);
     if (!impl->pending || impl->pending->decision) return std::nullopt;
     const auto& p = *impl->pending;
-    return Prompt{p.kind, p.paths, p.count, p.revision};
+    return Prompt{p.kind, p.paths, p.count, p.revision, p.findings};
 }
 
 bool Filesystem::decide(const std::string& revision, bool allow) {
@@ -690,7 +858,18 @@ bool Filesystem::decide(const std::string& revision, bool allow) {
     auto& p = impl->pending;
     if (!p || p->decision || p->revision != revision) return false;
     p->decision = allow;
-    impl->burst = Impl::Burst{p->kind, allow, p->count, p->paths.front(), Clock::now(), false};
+    if (p->kind == "instructions") {
+        for (const auto& hit : p->findings) {
+            if (hit.at("level") != "danger") continue;
+            json event{{"action", "intervention"}, {"outcome", allow ? "allowed" : "denied"},
+                       {"kind", p->kind}, {"count", 1}, {"path", p->paths.front()}, {"automatic", false}};
+            for (const auto key : {"scope", "root", "entry", "family", "sha256", "rules"})
+                event[key] = hit.at(key);
+            impl->events.push_back(std::move(event));
+        }
+    } else {
+        impl->burst = Impl::Burst{p->kind, allow, p->count, p->paths.front(), Clock::now(), false};
+    }
     if (p->kind == "rewrite") {
         if (!allow) {
             const auto restored = impl->restore();

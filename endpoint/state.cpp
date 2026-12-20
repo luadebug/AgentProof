@@ -1,5 +1,6 @@
 #include "state.hpp"
 #include "agent.hpp"
+#include "configs.hpp"
 #include "tools.hpp"
 #include "tree.hpp"
 #include <algorithm>
@@ -156,6 +157,12 @@ void event(json& doc, const std::string& action, const std::string& outcome, con
 
 json visible(json doc) {
     doc.erase("history");
+    for (auto& change : doc.at("changes")) {
+        if (!change.value("control", false)) continue;
+        const auto& name = change.at("path").get_ref<const std::string&>();
+        change["previewed"] = doc.contains("previews") && doc.at("revision") == doc.at("previews").value(name, "");
+    }
+    doc.erase("previews");
     return doc;
 }
 
@@ -196,6 +203,7 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
     // Never release ref updates, configuration or hooks, including changes
     // to nested worktrees. Only a human outside the sandbox may publish.
     bool blocked = false;
+    const fs::path root = doc.at("project").get_ref<const std::string&>();
     for (auto& item : changes) {
         bool destructive = item.at("kind") == "delete" || item.at("kind") == "replace" || item.at("kind") == "truncate";
         if (git_metadata(item.at("path").get_ref<const std::string&>())) {
@@ -203,6 +211,12 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
             blocked = true;
         } else {
             item["rule"] = rules.at(destructive ? "delete" : "edit");
+            auto inspected = configs::inspect_change(dir, root, item);
+            if (!inspected.is_null()) {
+                item["control"] = true;
+                item["findings"] = std::move(inspected.at("findings"));
+                if (item["rule"] == "employee" && configs::dangerous(item.at("findings"))) item["rule"] = "admin";
+            }
         }
     }
     if (blocked) {

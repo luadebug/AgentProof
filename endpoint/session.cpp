@@ -1,4 +1,5 @@
 #include "agent.hpp"
+#include "configs.hpp"
 #include "linux.hpp"
 #include "state.hpp"
 #include "supervisor.hpp"
@@ -120,10 +121,9 @@ bool git_push(const Args& command) {
     return false;
 }
 
-void worker(const isolation::Job& job, json doc, const json& rules) {
+void worker(const isolation::Job& job, json doc, json baseline) {
     const fs::path file = job.directory / "session.json";
     try {
-        if (!job.demo.empty()) populate(job.original);
         if (git_push(job.command)) {
             doc["gitPushDenied"] = true;
             event(doc, "git_push", "denied");
@@ -134,13 +134,13 @@ void worker(const isolation::Job& job, json doc, const json& rules) {
             event(doc, "launch", "protected");
             save(file, doc);
         });
-        withheld(doc, result.baseline, rules);
+        withheld(doc, baseline, job.rules);
         if (job.demo == "delete") {
             doc["denied"] = true;
             event(doc, "original_delete", "denied", job.folder == "all" ? "." : job.folder);
         }
         require(!fs::exists(job.directory / "cancel"), "Session stopped");
-        propose(job.directory, doc, std::move(result.baseline), std::move(result.proposal), rules);
+        propose(job.directory, doc, std::move(baseline), std::move(result), job.rules);
     } catch (const std::exception& error) {
         doc["state"] = fs::exists(job.directory / "cancel") ? "stopped" : "failed";
         doc["message"] = error.what();
@@ -171,6 +171,7 @@ json start(const fs::path& home, const Args& args) {
         require(args.size() >= 3 && fs::path(args[1]).is_absolute() && fs::path(args[2]).is_absolute(),
                 "Expected start ABSOLUTE_PROJECT ABSOLUTE_EXECUTABLE [arguments]");
         job.original = project(home, args[1]);
+        configs::preflight(home, job.original, job.rules);
         require(fs::is_regular_file(args[2]) && access(args[2].c_str(), X_OK) == 0, "Executable unavailable");
         job.command.assign(args.begin() + 2, args.end());
         job.command[0] = fs::canonical(args[2]);
@@ -192,7 +193,28 @@ json start(const fs::path& home, const Args& args) {
              {"created", now()}, {"owner", getuid()}, {"policy", rules["version"]}, {"state", "starting"},
              {"committed", json::array()}, {"pending", json::array()}, {"uncertain", ""}, {"denied", false},
              {"message", ""}, {"revision", ""}, {"changes", json::array()}, {"history", json::array()}};
+    doc["backend"] = rules.at("backend");
     event(doc, "session", "starting");
+    json baseline;
+    try {
+        isolation::preflight(job.rules);
+        require(job.rules.at("backend") == "native", "Virtual machine policy requires an interactive session");
+        if (demo) populate(job.original);
+        baseline = configs::snapshot(home, job.original, job.directory / "lower", job.rules);
+        doc["excluded"] = job.rules.at("exclude");
+    } catch (const configs::Blocked&) {
+        fs::remove_all(job.directory);
+        throw;
+    } catch (const std::exception& error) {
+        discard_data(job.directory);
+        doc["state"] = "failed";
+        doc["message"] = error.what();
+        if (const auto* unavailable = dynamic_cast<const isolation::Unavailable*>(&error);
+            unavailable && !unavailable->fix.empty()) doc["fix"] = unavailable->fix;
+        event(doc, "session", "failed");
+        save(job.directory / "session.json", doc);
+        return visible(std::move(doc));
+    }
     save(job.directory / "session.json", doc);
     pid_t pid = fork();
     require(pid >= 0, "Cannot start session worker");
@@ -204,7 +226,7 @@ json start(const fs::path& home, const Args& args) {
         if (lock.fd != 3 && dup2(lock.fd, 3) < 0) _exit(1);
         if (close_range(4, ~0U, 0)) _exit(1);
         try {
-            worker(job, doc, rules);
+            worker(job, std::move(doc), std::move(baseline));
             fs::remove_all(job.directory / "lower");
             if (load(job.directory / "session.json")["state"] != "review") discard_data(job.directory);
         } catch (...) {
@@ -228,10 +250,26 @@ json review(const fs::path& dir, const Args& args) {
         for (const auto& c : changes) if (c.at("path") == path) return c;
         throw std::runtime_error("Unknown change");
     };
+    auto sealed = [&] {
+        auto seal = load(dir / "seal.json");
+        require(doc.at("revision") == digest(seal.dump()) && seal.at("session") == args[1] &&
+                seal.at("owner") == getuid() && seal.at("project") == root.string() &&
+                seal.at("changes") == changes && seal.at("policy") == doc.at("policy"),
+                "Review no longer matches the sealed proposal");
+        return seal;
+    };
     if (args[0] == "preview") {
         require(args.size() == 3, "Expected one change path");
-        find_item(args[2]);
-        return tree::preview(root, dir / "staged", args[2]);
+        const auto& change = find_item(args[2]);
+        auto result = tree::preview(root, dir / "staged", args[2]);
+        if (change.value("control", false)) {
+            const auto seal = sealed();
+            require(tree::snapshot(root, {}) == seal.at("original") &&
+                    tree::snapshot(dir / "staged", {}) == seal.at("staged"), "Stale configuration preview");
+            doc["previews"][args[2]] = doc.at("revision");
+            save(file, doc);
+        }
+        return result;
     }
     require(doc.at("revision") == args[2], "Stale approval revision");
     const Args selected(args.begin() + 3, args.end());
@@ -241,13 +279,26 @@ json review(const fs::path& dir, const Args& args) {
         doc["history"].back()["rejected"] = changes.size();
     } else {
         Lock transaction(dir.parent_path() / "apply.lock", true);
-        const auto seal = load(dir / "seal.json");
-        require(digest(seal.dump()) == args[2] && seal.at("session") == args[1] && seal.at("owner") == getuid() &&
-                seal.at("project") == root.string() && seal.at("changes") == changes && seal.at("policy") == doc.at("policy"),
-                "Review no longer matches the sealed proposal");
+        const auto seal = sealed();
+        auto rules = policy(dir.parent_path());
+        if (doc.contains("excluded")) configs::include_exclusions(rules, doc.at("excluded"));
+        if (doc.at("demo") == "" && std::any_of(selected.begin(), selected.end(), configs::candidate)) {
+            const auto project = configs::command(dir.parent_path(), {"project", root});
+            configs::include_exclusions(rules, project.at("excluded"));
+        }
         for (const auto& path : selected) {
             require(!git_metadata(path) && !git_metadata(root), "Git metadata is protected");
-            require(find_item(path).at("rule") == "employee", "Operation requires a stronger policy decision");
+            const auto& item = find_item(path);
+            require(!agent::protected_path(path, rules) && item.at("rule") == "employee",
+                    "Operation requires a stronger policy decision");
+            auto inspected = configs::inspect_change(dir, root, item);
+            require(item.value("control", false) == !inspected.is_null(), "Changed configuration classification");
+            if (!inspected.is_null()) {
+                require(doc.contains("previews") && doc.at("previews").value(path, "") == args[2],
+                        "Preview this configuration revision before applying it");
+                require(!configs::dangerous(inspected.at("findings")), "Administrator approval required");
+                require(inspected.at("findings") == item.at("findings"), "Configuration review is stale");
+            }
         }
         doc["pending"] = selected;
         doc["state"] = "applying";
@@ -280,6 +331,7 @@ json review(const fs::path& dir, const Args& args) {
     }
     // Retain the outcome and affected paths, not a second full tree of discarded changes.
     changes.clear();
+    doc.erase("previews");
     event(doc, "session", doc["state"].get<string>(), "", true);
     save(file, doc);
     discard_data(dir);
@@ -313,12 +365,13 @@ json run(const fs::path& home, const Args& args) {
 json dispatch(const Args& args) {
     require(getuid() != 0 && getuid() == geteuid(), "Run as an ordinary user");
     require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
-                           "preview, decide, stop, events, policy, connections, configure, probe, inventory");
+                           "preview, decide, stop, events, policy, connections, configure, probe, inventory, configs");
     const auto& cmd = args.front();
     // Inference profiles and secrets belong to the broker; this process never sees credentials.
     if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
     const auto home = storage();
     if (cmd == "policy") return policy(home);
+    if (cmd == "configs") return configs::command(home, Args(args.begin() + 1, args.end()));
     if (cmd == "inventory") return agent::inventory(home);
     if (cmd == "demo" || cmd == "start") return start(home, args);
     if (cmd == "run") return run(home, args);
@@ -343,6 +396,10 @@ json dispatch(const Args& args) {
                 for (auto& e : d.at("history")) out.push_back(std::move(e));
             } else out.push_back(visible(std::move(d)));
         }
+        if (cmd == "events") {
+            auto configs_log = configs::command(home, {"events"});
+            for (auto& e : configs_log.at("events")) out.push_back(std::move(e));
+        }
         const char* key = cmd == "events" ? "time" : "created";
         std::sort(out.begin(), out.end(), [key](const json& a, const json& b) { return a.at(key) > b.at(key); });
         return out;
@@ -357,6 +414,12 @@ json dispatch(const Args& args) {
         const auto doc = observed(dir);
         require(doc.value("interactive", false) && (doc["state"] == "paused" || doc["state"] == "starting"),
                 "Session cannot be resumed");
+        {
+            Lock lock(dir / "lock");
+            require(lock.held, "This session is already open in another terminal");
+            auto rules = policy(home);
+            configs::resume(dir, load(dir / "session.json"), rules);
+        }
         agent::terminal({"attach", args[1]});
         return {{"id", args[1]}, {"launched", true}};
     }
@@ -381,6 +444,9 @@ int main(int argc, char** argv) {
         std::cout << result.dump() << '\n';
         return result.is_object() && (result.value("state", "") == "conflict" || result.value("state", "") == "interrupted") &&
                argc >= 2 && std::string(argv[1]) == "decide" ? 1 : 0;
+    } catch (const configs::Blocked& blocked) {
+        std::cout << blocked.report.dump() << '\n';
+        return 3;
     } catch (const std::exception& error) {
         json reply{{"error", error.what()}};
         if (const auto* unavailable = dynamic_cast<const isolation::Unavailable*>(&error);

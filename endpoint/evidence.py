@@ -32,6 +32,9 @@ OUTCOMES = {
     'workspace': {'proposed'},
     'review': {'selected', 'rejected'},
     'apply': {'committed'},
+    'intervention': {'allowed', 'denied'},
+    'config_finding': {'danger', 'unreviewed'},
+    **{action: {action} for action in ('trust', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')},
 }
 EXTRA = {
     'workspace.proposed': {'count', 'files'},
@@ -82,9 +85,30 @@ def check_event(event, exporting):
     if exporting:
         # Affected paths are never part of the signed schema, even for a single file.
         require(isinstance(event.pop('path', None), str), 'invalid path field')
-    require(event.keys() - FIELDS <= EXTRA.get(name, set()), 'unexpected event field')
-    require(isinstance(event['session'], str) and re.fullmatch('[0-9a-f]{32}', event['session']), 'invalid session')
-    require(isinstance(event['policy'], str) and re.fullmatch('[0-9a-f]{64}', event['policy']), 'invalid policy digest')
+    extra = EXTRA.get(name, set())
+    config = action in ('config_finding', 'trust', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')
+    if action == 'intervention':
+        extra = {'kind', 'count', 'automatic'}
+        require(event.get('kind') in ('delete', 'rewrite', 'instructions') and type(event.get('automatic')) is bool,
+                'invalid intervention')
+    if config or (action == 'intervention' and event['kind'] == 'instructions'):
+        extra = extra | {'family', 'sha256', 'rules'}
+        require(event.get('family') in ('instructions', 'memory', 'skill', 'extension', 'tool', 'hook', 'mcp', 'subagent'),
+                'invalid family')
+        require(isinstance(event.get('sha256'), str) and re.fullmatch('[0-9a-f]{64}|', event['sha256']), 'invalid hash')
+        require(isinstance(event.get('rules'), list) and all(isinstance(rule, str) and re.fullmatch('[A-Z0-9_]+', rule)
+                for rule in event['rules']), 'invalid rules')
+        if exporting:
+            event.pop('root', None)
+            event.pop('entry', None)
+        extra = extra | {'scope'}
+    if config:
+        require(event.get('scope') in ('project', 'host') and event['session'] == 'config' and
+                event['policy'] == 'config', 'invalid configuration scope')
+    else:
+        require(isinstance(event['session'], str) and re.fullmatch('[0-9a-f]{32}', event['session']), 'invalid session')
+        require(isinstance(event['policy'], str) and re.fullmatch('[0-9a-f]{64}', event['policy']), 'invalid policy digest')
+    require(event.keys() - FIELDS <= extra, 'unexpected event field')
     require(isinstance(event['endpoint'], str) and re.fullmatch(r'[\w.-]{1,255}', event['endpoint']), 'invalid endpoint')
     agent = event['agent']
     require(isinstance(agent, str) and 0 < len(agent) <= 255 and agent.isprintable() and
@@ -118,6 +142,9 @@ def summarize(payload, expected_policy, exporting):
         name = check_event(event, exporting)
         check_time(event['time'], latest)
         latest = event['time']
+        if event['session'] == 'config':
+            outcomes[name] += 1
+            continue
         require(expected_policy is None or event['policy'] == expected_policy, 'policy digest mismatch')
         session = event['session']
         identity = (event['policy'], event['employee'], event['agent'], event['endpoint'])

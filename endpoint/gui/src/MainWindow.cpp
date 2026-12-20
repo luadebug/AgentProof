@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "ConfigWatch.hpp"
+#include <AUI/Platform/AClipboard.h>
 #include "ru.hpp"
 
 #include <algorithm>
@@ -80,6 +82,28 @@ AColor stateColor(const string& code) {
     return red;
 }
 
+Box evidence(const Json& hit) {
+    const bool danger = hit.at("level") == "danger";
+    auto box = column({}, 5_dp);
+    const auto entry = hit.value("entry", "");
+    box->addView(row({detail(ru::family(field(hit, "family")) + "   ·   " + field(hit, "harness") +
+                            (entry.empty() ? "" : "   " + entry), muted),
+                      danger ? pill(ru::danger, red, redTint) : pill(ru::unreviewed, amber, amberTint)}));
+    if (hit.contains("recurrence")) box->addView(label(ru::configRecurrence, 13_dp, red, true));
+    if (!danger) box->addView(text(ru::configUnreviewed));
+    for (const auto& issue : hit.at("hits")) {
+        const auto number = issue.value("line", 0);
+        box->addView(text(field(issue, "rule") + "  " + field(issue, "reason")));
+        if (!issue.value("excerpt", "").empty()) {
+            auto code = row({label(number ? ru::configLine + ru::count(number) : "", 12_dp, muted),
+                             detail(field(issue, "excerpt"))});
+            code->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{6_dp}, LayoutSpacing{10_dp}});
+            box->addView(code);
+        }
+    }
+    return box;
+}
+
 // What an agent stopped on: the operation, the number of files and up to `limit` of the sample paths.
 void interventionDetails(const Box& box, const Json& intervention, std::size_t limit) {
     const auto count = intervention.at("count").get<std::size_t>();
@@ -95,6 +119,9 @@ void interventionDetails(const Box& box, const Json& intervention, std::size_t l
     for (std::size_t i = 0; i < shown; ++i) list->addView(detail(paths.at(i).get_ref<const string&>()));
     if (count > shown) list->addView(label(ru::more + ru::count(count - shown), 13_dp, muted));
     box->addView(list);
+    if (kind == "instructions") {
+        for (const auto& hit : intervention.at("findings")) box->addView(evidence(hit));
+    }
     box->addView(text(ru::series(kind), muted, 13_dp));
 }
 
@@ -129,15 +156,14 @@ struct Editor {
     _<ATextField> clientSecret = named(input(), "#client-secret", true);
 };
 
-enum class Page { overview, launch, connection, sessions, events, session, preview, confirm };
+enum class Page { overview, launch, connection, sessions, threats, events, session, preview, confirm };
 enum class Launch { agent, program, test };
 struct Section { Page page; const char* name; const char* icon; };
 constexpr Section sections[] = {
     {Page::overview, ru::overview, "nav-overview.svg"}, {Page::launch, ru::launch, "nav-launch.svg"},
-    {Page::sessions, ru::sessions, "nav-sessions.svg"}, {Page::events, ru::history, "nav-events.svg"},
+    {Page::sessions, ru::sessions, "nav-sessions.svg"}, {Page::threats, ru::threats, "nav-threats.svg"},
+    {Page::events, ru::history, "nav-events.svg"},
 };
-constexpr auto sideText = 0xc4cfe4_rgb;
-constexpr auto sideMuted = 0x8fa3c7_rgb;
 
 class Window final : public AWindow {
 public:
@@ -146,14 +172,13 @@ public:
         setMinSize({int(960_dp), int(620_dp)});
         setIcon(IDrawable::fromUrl(asset("logo.svg"))->rasterize({64, 64}));
         setCustomStyle({Padding{0}, BackgroundSolid{canvas}});
-        auto brand = row({icon("logo.svg", 46_dp), column({heading("AgentProof", 20_dp, white),
-                                                         label(ru::product, 12_dp, sideMuted)}, 2_dp)}, 12_dp);
-        auto sidebar = column({brand, navigation, space(), status});
-        sidebar->setCustomStyle({BackgroundSolid{navy}, FixedSize{236_dp, {}}, Expanding{0, 1},
-                                 Padding{22_dp, 14_dp}, LayoutSpacing{28_dp}});
+        auto brand = row({icon("logo.svg", 24_dp), heading("AgentProof"), space()}, 8_dp);
+        auto sidebar = column({brand, navigation, space(), label(ru::platform, 12_dp, muted)});
+        sidebar->setCustomStyle({BackgroundSolid{canvas}, FixedSize{200_dp, {}}, Expanding{0, 1},
+                                 Padding{14_dp, 10_dp}, LayoutSpacing{22_dp}, BorderRight{1_dp, line}});
         auto main = column({row({pageTitle, space(), busy, button(ru::refresh, [this] { refresh(); })}),
-                            notices, viewport}, 16_dp);
-        main->setCustomStyle({Expanding{}, Padding{22_dp, 26_dp}, LayoutSpacing{16_dp}});
+                            notices, viewport});
+        main->setCustomStyle({Expanding{}, BackgroundSolid{white}, Padding{18_dp, 24_dp}, LayoutSpacing{10_dp}});
         // Pages scroll vertically only, so text wraps to the window width.
         viewport->setCustomStyle({ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
         setContents(container<AHorizontalLayout>({sidebar, main}));
@@ -167,15 +192,38 @@ private:
     Backend backend;
     _<ATimer> timer = _new<ATimer>(100ms);
     Box navigation = column({}, 4_dp);
-    Box status = column({}, 6_dp);
     Box notices = column({}, 5_dp);
-    _<ALabel> pageTitle = heading("", 24_dp);
+    _<ALabel> pageTitle = heading("", 20_dp);
     _<ALabel> busy = label("", 13_dp, muted);
     _<AScrollArea> viewport = AScrollArea::Builder().withExpanding().build();
     Page page = Page::overview;
     Page returnPage = Page::overview;
     Launch launchTab = Launch::agent;
     Json inventory;
+    ConfigWatch watch;
+    Clock::time_point nextScan{};
+    std::future<Json> hostScan;
+    bool ignoreScan = false;
+    Json findings = Json::array();
+    Json quarantine = Json::array();
+    Json baseline = Json::array();
+    Json newHost = Json::array();
+    bool hostChecked = false;
+    bool vaultTab = false;
+    bool configOpen = false;
+    Command retryLaunch;
+    string configRoot;
+    Json pendingConfigs = Json::array();
+    Box configBody;
+    Box configFooter;
+    string configMessage;
+    string openedText;
+    std::size_t textOffset = 0;
+    std::size_t configOffset = 0;
+    bool readingConfig = false;
+    string confirmAction;
+    Json confirmHit;
+    string scanFailure;
     Json connections;
     Json models;
     string profileId;
@@ -212,6 +260,7 @@ private:
     void notice() {
         notices->removeAllViews();
         if (!offline.empty()) notices->addView(detail(offline, red));
+        if (!scanFailure.empty()) notices->addView(detail(scanFailure, red));
         if (!failure.empty()) {
             auto message = detail(failure, red);
             message->addAssName("#failure");
@@ -245,7 +294,8 @@ private:
 
     void refresh() {
         nextPoll = {};
-        if (page == Page::events) {
+        if (page == Page::overview || page == Page::threats) nextScan = {};
+        if (page == Page::events || page == Page::session) {
             request({"events"}, [this](Json value) { events = std::move(value); dirty = true; });
         } else if (page == Page::overview) {
             request({"policy"}, [this](Json value) {
@@ -284,6 +334,11 @@ private:
                 failure = hidden ? message : known ? *known : message + e.what();
                 if (const auto* refusal = dynamic_cast<const Refusal*>(&e); refusal && !hidden && !refusal->fix.empty())
                     failure += string("\n") + ru::hostFix + refusal->fix;
+                if (configOpen) {
+                    configMessage = failure;
+                    failure.clear();
+                    renderConfigs();
+                }
                 notice();
             }
             nextPoll = {};
@@ -317,10 +372,19 @@ private:
             });
             nextPoll = Clock::now() + (watching ? 1s : 5s);
         }
+        if (alert && alert->isClosed()) {
+            alert = nullptr;
+            configOpen = false;
+            configBody = configFooter = nullptr;
+        }
+        pollConfigs();
         if (navDirty) renderNav();
         if (dirty) render();
-        if (alert && alert->isClosed()) alert = nullptr;
-        if (checkAlerts && connected && !operation.valid() && !(alert && alertIntervention)) announce();
+        if (checkAlerts && connected && !operation.valid() && !(alert && (alertIntervention || configOpen))) announce();
+        if (!alert && !operation.valid() && !newHost.empty()) {
+            showConfigs(std::move(newHost), {});
+            newHost = Json::array();
+        }
     }
 
     static string interventionKey(const Json& s) {
@@ -361,7 +425,7 @@ private:
                     announced.insert(field(s, "id") + field(s, "state"));
             initialList = false;
         }
-        if (alert && !alert->isClosed()) {
+        if (alert && !configOpen && !alert->isClosed()) {
             const bool valid = connected && std::any_of(sessions.begin(), sessions.end(), [this](const auto& s) {
                 if (s.at("id") != alertId) return false;
                 if (alertIntervention) {
@@ -376,7 +440,7 @@ private:
             return s.at("state") == "review" || s.at("state") == "intervention";
         });
         navDirty = true;
-        if (page == Page::launch || page == Page::connection || page == Page::events) return;
+        if (page == Page::launch || page == Page::connection || page == Page::events || page == Page::threats) return;
         if (page == Page::session || page == Page::preview || page == Page::confirm) {
             const auto* doc = current();
             if (!connected || !doc || doc->at("state") != "review" || doc->at("revision") != review.revision) {
@@ -393,7 +457,7 @@ private:
         failure.clear();
         notice();
         dirty = navDirty = true;
-        if (page == Page::events || page == Page::launch) refresh();
+        if (page == Page::events || page == Page::launch || page == Page::overview || page == Page::threats) refresh();
     }
 
     void openSession(string id) {
@@ -414,11 +478,14 @@ private:
         }
         page = Page::session;
         dirty = navDirty = true;
+        if (!operation.valid()) refresh();
     }
 
     // `launch` and `resume` open omp in an external terminal; the session itself arrives with the next poll.
     void terminalCommand(Command command) {
-        request(std::move(command), [this](Json result) {
+        auto retry = command;
+        request(std::move(command), [this, retry = std::move(retry)](Json result) {
+            if (result.value("blocked", false)) return showConfigs(std::move(result.at("findings")), retry);
             if (!result.value("launched", false)) return fail(ru::terminalFailed);
             launchedId = field(result, "id");
             returnPage = Page::sessions;
@@ -427,7 +494,9 @@ private:
     }
 
     void sessionCommand(Command command, bool open = true) {
-        request(std::move(command), [this, open](Json result) {
+        auto retry = command.front() == "start" ? command : Command{};
+        request(std::move(command), [this, open, retry = std::move(retry)](Json result) {
+            if (result.value("blocked", false)) return showConfigs(std::move(result.at("findings")), retry);
             auto id = field(result, "id");
             if (sessions.is_null()) sessions = Json::array();
             auto old = std::find_if(sessions.begin(), sessions.end(), [&](const Json& s) { return s.at("id") == id; });
@@ -449,21 +518,21 @@ private:
         navigation->removeAllViews();
         for (const auto& s : sections) {
             const bool selected = s.page == returnPage;
-            auto item = row({icon(s.icon, 20_dp), label(s.name, 15_dp, selected ? white : sideText, selected)});
+            auto item = row({icon(s.icon, 17_dp), label(s.name, 13_dp, selected ? blue : ink, selected)});
             if (s.page == Page::sessions && connected && pendingCount) {
                 item->addView(space());
                 item->addView(pill(ru::count(pendingCount), white, 0xe07b00_rgb));
             }
-            item->setCustomStyle({Expanding{1, 0}, LayoutSpacing{12_dp}, Padding{10_dp, 12_dp}, BorderRadius{8_dp},
-                                  BackgroundSolid{selected ? navyLight : navy}, ACursor::POINTER,
-                                  PropertyListConditional{t<AViewContainer>::hover(), BackgroundSolid{navyLight}}});
+            if (s.page == Page::threats && !findings.empty()) {
+                item->addView(space());
+                item->addView(pill(ru::count(findings.size()), white, red));
+            }
+            item->setCustomStyle({Expanding{1, 0}, LayoutSpacing{9_dp}, Padding{7_dp, 9_dp}, BorderRadius{3_dp},
+                                  BackgroundSolid{selected ? blueTint : canvas}, ACursor::POINTER,
+                                  PropertyListConditional{t<AViewContainer>::hover(), BackgroundSolid{blueTint}}});
             connect(item->clicked, this, [this, target = s.page] { go(target); });
             navigation->addView(item);
         }
-        status->removeAllViews();
-        status->addView(row({dot(connected ? 0x3ccf7e_rgb : 0xff6b5f_rgb),
-                             label(connected ? ru::active : ru::noLink, 13_dp, sideText)}, 8_dp));
-        status->addView(label(ru::platform, 12_dp, sideMuted));
         navDirty = false;
     }
 
@@ -480,6 +549,7 @@ private:
         else if (page == Page::connection) connectionPage(body);
         else if (page == Page::launch) launchPage(body);
         else if (page == Page::events) eventPage(body);
+        else if (page == Page::threats) threatsPage(body);
         else if (!connected) body->addView(text(offline.empty() ? ru::loading : ru::lost, muted));
         else if (page == Page::sessions) sessionsPage(body);
         else if (const auto* session = current()) {
@@ -512,143 +582,108 @@ private:
         go(Page::launch);
     }
 
-    void overviewPage(const Box& body) {
-        auto count = [this](auto test) {
-            return static_cast<std::size_t>(std::count_if(sessions.begin(), sessions.end(), test));
-        };
-        const auto running = count([](const Json& s) { return s.at("state") == "running"; });
-        const auto blocked = count([](const Json& s) {
-            return s.value("gitPushDenied", false) || s.value("inferenceDenied", false);
-        });
-        const char* shield = "status-ok.svg";
-        string title = ru::protectedTitle, help = ru::protectedHelp;
-        _<AButton> action;
-        if (!connected) {
-            shield = "status-error.svg";
-            title = ru::offlineTitle;
-            help = offline.empty() ? ru::loading : offline;
-        } else if (pendingCount) {
-            shield = "status-warn.svg";
-            title = ru::attentionTitle;
-            help = ru::attentionHelp + ru::count(pendingCount);
-            action = button(ru::reviewNow, [this] {
-                for (const auto& s : sessions) {
-                    if (s.at("state") == "review" || s.at("state") == "intervention") {
-                        returnPage = Page::sessions;
-                        return openSession(field(s, "id"));
-                    }
-                }
-            }, Tone::primary);
-        } else if (sessions.empty()) {
-            title = ru::welcome;
-            help = ru::welcomeIntro;
-        } else {
-            action = button(ru::newTask, [this] { launchWith(Launch::agent); }, Tone::primary);
-        }
-        auto hero = row({icon(shield, 78_dp), column({heading(title, 23_dp, white), text(help, 0xc4d0e8_rgb, 15_dp)}, 8_dp)});
-        if (action) hero->addView(action);
-        hero->setCustomStyle({Expanding{1, 0}, LayoutSpacing{22_dp}, Padding{24_dp, 26_dp}, BorderRadius{12_dp},
-                              BackgroundSolid{navy}});
-        body->addView(hero);
-
-        if (connected && sessions.empty()) {
-            body->addView(row({card({heading(ru::firstTask), text(ru::firstHelp, muted), space(),
-                                     row({button(ru::firstRun, [this] { launchWith(Launch::test); }, Tone::primary), space()})}),
-                               card({heading(ru::ownTask), text(ru::ownHelp, muted), space(),
-                                     row({button(ru::tabAgent, [this] { launchWith(Launch::agent); }), space()})})}, 16_dp));
-        } else if (connected) {
-            auto stat = [](const char* name, std::size_t n, AColor color) {
-                return card({heading(ru::count(n), 26_dp, n ? color : ink), label(name, 13_dp, muted)});
-            };
-            body->addView(row({stat(ru::statRunning, running, blue), stat(ru::statPending, pendingCount, amber),
-                               stat(ru::statTotal, sessions.size(), ink), stat(ru::statBlocked, blocked, red)}, 14_dp));
-        }
-        inventoryCard(body);
-
-        body->addView(heading(ru::components));
-        if (policy.is_null()) {
-            body->addView(text(ru::loading, muted));
-            return;
-        }
-        auto tile = [](const char* glyph, const char* name, _<ALabel> state) {
-            auto mark = container<AStackedLayout>({icon(glyph, 24_dp)});
-            mark->setCustomStyle({FixedSize{44_dp}, BackgroundSolid{blueTint}, BorderRadius{10_dp}});
-            auto box = row({mark, column({label(name, 14_dp, ink, true), row({state, space()})}, 6_dp)}, 14_dp);
-            box->setCustomStyle({Expanding{1, 0}, LayoutSpacing{14_dp}, Padding{14_dp, 16_dp},
-                                 BackgroundSolid{white}, BorderRadius{10_dp}, Border{1_dp, line}});
-            return box;
-        };
-        auto rule = [&](const char* glyph, const char* name, const char* key) {
-            const auto& code = field(policy, key);
-            return tile(glyph, name, code == "deny" ? pill(ru::rule(code), green, greenTint) :
-                                     code == "admin" ? pill(ru::rule(code), amber, amberTint) :
-                                                       pill(ru::rule(code), blue, blueTint));
-        };
-        body->addView(row({tile("isolation.svg", ru::isolation, pill(ru::isolationOn, green, greenTint)),
-                           rule("edit.svg", ru::editRule, "edit")}, 14_dp));
-        body->addView(row({rule("delete.svg", ru::deleteRule, "delete"), rule("device.svg", ru::deviceRule, "device")}, 14_dp));
-        body->addView(row({rule("git.svg", ru::gitRule, "git"), rule("inference.svg", ru::inferenceRule, "inference")}, 14_dp));
-        body->addView(column({text(ru::policyHelp, muted, 13_dp), text(ru::scope, muted, 13_dp),
-                              detail(ru::version + field(policy, "version"), muted)}, 6_dp));
+    static Box tableRow(Views cells) {
+        auto entry = row(std::move(cells));
+        entry->setCustomStyle({Expanding{1, 0}, LayoutSpacing{12_dp}, Padding{8_dp, 0}, BorderTop{1_dp, line}});
+        return entry;
     }
 
-    // One line per detected agent process. The status describes AgentProof sessions only: nothing here blocks
-    // a program that runs outside them.
-    void inventoryCard(const Box& body) {
-        static constexpr std::pair<const char*, const char*> statuses[] = {
-            {"protected", ru::protectedAgent}, {"unprotected", ru::unprotectedAgent}, {"prohibited", ru::prohibitedAgent}};
-        auto badge = [](const string& status, const string& caption) {
-            return status == "protected" ? pill(caption, green, greenTint) :
-                   status == "prohibited" ? pill(caption, red, redTint) : pill(caption, amber, amberTint);
+    void overviewPage(const Box& body) {
+        const auto outside = std::count_if(inventory.begin(), inventory.end(), [](const Json& agent) {
+            return agent.at("status") != "protected";
+        });
+        const auto title = !connected ? string(ru::offlineTitle) : inventory.is_null() ? string(ru::loading) :
+                           outside ? ru::outside + ru::count(outside) : string(ru::active);
+        body->addView(row({dot(!connected ? red : outside ? amber : green), heading(title),
+                           text(ru::protectedHelp, muted)}, 12_dp));
+        auto pending = section(ru::attentionTitle);
+        for (std::size_t i = 0; i < std::min<std::size_t>(3, findings.size()); ++i)
+            pending->addView(findingRow(findings.at(i)));
+        if (findings.size() > 3)
+            pending->addView(row({button(ru::threats + string("  ") + ru::count(findings.size()),
+                [this] { vaultTab = false; go(Page::threats); }, Tone::link), space()}));
+        if (connected && pendingCount) {
+            for (const auto& s : sessions) {
+                if (s.at("state") != "intervention" && s.at("state") != "review") continue;
+                pending->addView(tableRow({pill(statusText(s), amber, amberTint), detail(projectLabel(s)),
+                    button(ru::respond, [this, id = field(s, "id")] {
+                        returnPage = Page::sessions;
+                        openSession(id);
+                    }, Tone::link)}));
+            }
+        }
+        if (pending->getViews().size() > 1) body->addView(pending);
+        if (connected && sessions.empty()) {
+            body->addView(row({button(ru::tabAgent, [this] { launchWith(Launch::agent); }, Tone::primary),
+                               button(ru::firstRun, [this] { launchWith(Launch::test); }), space()}));
+        } else if (connected) {
+            auto recent = column({row({heading(ru::recent), space(),
+                button(ru::allSessions, [this] { go(Page::sessions); }, Tone::link)})}, 0);
+            for (std::size_t i = 0; i < std::min<std::size_t>(3, sessions.size()); ++i)
+                recent->addView(sessionRow(sessions.at(i)));
+            body->addView(recent);
+        }
+        inventoryTable(body);
+        if (policy.is_null()) return;
+        auto rules = section(ru::components);
+        const auto add = [&](const char* title, const string& value) {
+            rules->addView(tableRow({cell(label(title, 13_dp), 270_dp), label(value, 13_dp), space()}));
         };
-        auto header = row({heading(ru::inventory), space()}, 8_dp);
-        auto box = card({header});
+        add(ru::isolation, policy.value("backend", "native") == "vm" ? "Виртуальная машина" : "Песочница Linux");
+        add(ru::editRule, ru::rule(field(policy, "edit")));
+        add(ru::deleteRule, ru::rule(field(policy, "delete")));
+        add(ru::deviceRule, ru::rule(field(policy, "device")));
+        add(ru::gitRule, ru::rule(field(policy, "git")));
+        add(ru::inferenceRule, ru::rule(field(policy, "inference")));
+        body->addView(rules);
+        body->addView(column({text(ru::policyHelp, muted), detail(ru::version + field(policy, "version"), muted)}, 5_dp));
+    }
+
+    void inventoryTable(const Box& body) {
+        auto box = section(ru::inventory);
         body->addView(box);
-        if (inventory.is_null()) {
-            box->addView(text(ru::loading, muted, 13_dp));
+        if (inventory.is_null()) return;
+        if (inventory.empty()) {
+            box->addView(tableRow({label(ru::noAgents, 13_dp, muted), space()}));
             return;
         }
-        for (auto [code, caption] : statuses) {
-            const auto n = std::count_if(inventory.begin(), inventory.end(), [code](const Json& a) {
-                return a.at("status") == code;
-            });
-            if (n) header->addView(badge(code, caption + string("  ") + ru::count(n)));
-        }
-        if (inventory.empty()) box->addView(label(ru::noAgents, 13_dp, muted));
         pager(box, pageOffset, inventory.size());
+        box->addView(tableRow({cell(label(ru::agentName, 12_dp, muted), 100_dp),
+            cell(label(ru::agentPid, 12_dp, muted), 80_dp), cell(label(ru::agentStatus, 12_dp, muted), 150_dp),
+            label("Подробности", 12_dp, muted), space()}));
         for (auto i = pageOffset; i < std::min(pageOffset + pageSize, inventory.size()); ++i) {
             const auto& agent = inventory.at(i);
             const auto& status = field(agent, "status");
-            const auto* caption = status == "protected" ? ru::protectedAgent :
-                                  status == "prohibited" ? ru::prohibitedAgent : ru::unprotectedAgent;
-            auto entry = row({cell(label(field(agent, "name"), 14_dp, ink, true), 170_dp),
-                              cell(label(string(ru::agentPid) + " " + agent.at("pid").dump(), 13_dp, muted), 110_dp),
-                              row({badge(status, caption), space()})}, 16_dp);
-            entry->setCustomStyle({Expanding{1, 0}, LayoutSpacing{16_dp}, Padding{6_dp, 0}, BorderTop{1_dp, line}});
-            box->addView(entry);
+            const bool protectedAgent = status == "protected";
+            const bool prohibited = status == "prohibited";
+            const auto color = protectedAgent ? green : prohibited ? red : amber;
+            box->addView(tableRow({cell(label(field(agent, "name"), 13_dp), 100_dp),
+                cell(label(agent.at("pid").dump(), 13_dp, muted), 80_dp),
+                cell(row({dot(color), label(protectedAgent ? ru::protectedAgent : prohibited ?
+                     ru::prohibitedAgent : ru::unprotectedAgent, 13_dp)}), 150_dp),
+                label(prohibited ? ru::prohibitedRunning : protectedAgent ? "В сеансе AgentProof" : "Вне AgentProof",
+                      13_dp, prohibited ? red : muted), space()}));
         }
         box->addView(text(ru::inventoryHelp, muted, 12_dp));
+    }
+
+    Box sessionRow(const Json& s) {
+        const auto& state = field(s, "state");
+        return tableRow({detail(projectLabel(s)), cell(row({dot(stateColor(state)), label(statusText(s), 13_dp)}), 180_dp),
+            label(timestamp(field(s, "created")), 12_dp, muted),
+            button(state == "review" || state == "intervention" ? ru::check : ru::open, [this, id = field(s, "id")] {
+                returnPage = Page::sessions;
+                openSession(id);
+            }, Tone::link)});
     }
 
     void sessionsPage(const Box& body) {
         if (sessions.empty()) body->addView(text(ru::noSessions, muted));
         pager(body, pageOffset, sessions.size());
-        for (auto i = pageOffset; i < std::min(sessions.size(), pageOffset + pageSize); ++i) {
-            const auto& s = sessions.at(i);
-            const auto& state = field(s, "state");
-            const bool waiting = state == "review" || state == "intervention";
-            auto item = row({column({row({heading(statusText(s), 15_dp, stateColor(state)), space(),
-                                          label(timestamp(field(s, "created")), 12_dp, muted)}),
-                                     detail(projectLabel(s), muted)}, 5_dp),
-                             button(waiting ? ru::check : ru::open, [this, id = field(s, "id")] {
-                                 returnPage = Page::sessions;
-                                 openSession(id);
-                             },
-                                    waiting ? Tone::primary : Tone::normal)});
-            item->setCustomStyle({Expanding{1, 0}, LayoutSpacing{18_dp}, Padding{14_dp, 18_dp}, BackgroundSolid{white},
-                                  BorderRadius{10_dp}, Border{1_dp, waiting ? 0xf0b25e_rgb : line}});
-            body->addView(item);
-        }
+        auto table = column({}, 0);
+        for (auto i = pageOffset; i < std::min(sessions.size(), pageOffset + pageSize); ++i)
+            table->addView(sessionRow(sessions.at(i)));
+        body->addView(table);
     }
 
     Box picker(const _<ATextField>& field, bool directory) {
@@ -678,15 +713,22 @@ private:
                     sessionCommand({"demo", operation, "all"});
                 }, Tone::primary), space()})});
             };
-            body->addView(card({heading(ru::fixture), text(ru::fixtureHelp, muted)}, blueTint));
+            body->addView(column({heading(ru::configDemo), text(ru::configHelp, muted),
+                row({button(ru::firstRun, [this] {
+                    request({"configs", "demo"}, [this](Json result) {
+                        auto project = field(result, "project");
+                        showConfigs(std::move(result.at("findings")), {"start", project, "/usr/bin/true"});
+                    });
+                }, Tone::primary), space()})}));
+            body->addView(column({heading(ru::fixture), text(ru::fixtureHelp, muted)}));
             body->addView(row({run(ru::deleteHelp, ru::testDelete, "delete"), run(ru::editHelp, ru::testEdit, "edit")}, 16_dp));
             return;
         }
         auto project = input();
         auto args = _new<ATextArea>();
         auto editor = AScrollArea::Builder().withContents(args).build();
-        editor->setCustomStyle({FixedSize{{}, 110_dp}, Expanding{1, 0}, Padding{7_dp}, BorderRadius{6_dp},
-                                Border{1_dp, 0xc6d0df_rgb}, BackgroundSolid{white}});
+        editor->setCustomStyle({FixedSize{{}, 110_dp}, Expanding{1, 0}, Padding{7_dp}, BorderRadius{3_dp},
+                                Border{1_dp, 0xbdc3c7_rgb}, BackgroundSolid{white}});
         auto executable = input();
         auto run = button(ru::run, [this, project, executable, args] {
             Command command{"start", project->getText().toStdString(), executable->getText().toStdString()};
@@ -721,7 +763,6 @@ private:
         }
         pager(body, pageOffset, events.size());
         auto table = column({}, 0);
-        table->setCustomStyle({Expanding{1, 0}, BackgroundSolid{white}, BorderRadius{10_dp}, Border{1_dp, line}});
         auto header = row({cell(label(ru::colTime, 12_dp, muted, true), 175_dp), label(ru::colEvent, 12_dp, muted, true),
                            space(), cell(label(ru::colOutcome, 12_dp, muted, true), 190_dp)}, 16_dp);
         header->setCustomStyle({Expanding{1, 0}, LayoutSpacing{16_dp}, Padding{12_dp, 18_dp}, BorderBottom{1_dp, line}});
@@ -738,6 +779,7 @@ private:
             const bool neutral = outcome == "rejected" || outcome == "stopped" || unchanged;
             const string result = unchanged ? string(ru::noChanges) : ru::event(outcome);
             auto who = field(e, "agent") + "   /   " + field(e, "session").substr(0, 8);
+            if (e.contains("family")) who += "   /   " + ru::family(field(e, "family"));
             if (e.contains("employee")) {
                 who += string("   /   ") + ru::employee + e.at("employee").dump();
                 if (!e.at("reviewer").is_null()) who += string("   /   ") + ru::reviewer + e.at("reviewer").dump();
@@ -747,8 +789,12 @@ private:
             if (!path.empty()) what->addView(detail(path == "." ? string(ru::wholeProject) : path));
             if (e.contains("count")) what->addView(label(ru::affected + ru::count(e.at("count").get<std::size_t>()), 13_dp));
             what->addView(text(who, muted, 12_dp));
-            auto state = denied ? pill(result, red, redTint) : partial ? pill(result, amber, amberTint) :
-                         neutral ? pill(result, muted, canvas) : pill(result, green, greenTint);
+            if (e.contains("sha256")) {
+                string ids;
+                for (const auto& id : e.at("rules")) ids += id.get<string>() + " ";
+                what->addView(detail(ids + field(e, "sha256"), muted));
+            }
+            auto state = label(result, 13_dp, denied ? red : partial ? amber : neutral ? muted : ink);
             auto entry = row({cell(label(timestamp(field(e, "time")), 13_dp, muted), 175_dp), what,
                              cell(row({state, space()}), 190_dp)}, 16_dp);
             entry->setCustomStyle({Expanding{1, 0}, LayoutSpacing{16_dp}, Padding{12_dp, 18_dp},
@@ -758,6 +804,15 @@ private:
         body->addView(table);
     }
 
+    void pollConfigs();
+    void updateConfigs(Json result);
+    Box findingRow(const Json& hit);
+    void threatsPage(const Box& body);
+    void showConfigs(Json hits, Command command);
+    void renderConfigs();
+    void configAction(string action, const Json& hit);
+    void confirmConfig(string action, const Json& hit);
+    void configDialog(const char* title);
     void agentPage(const Box& body);
     void openEditor(const Json& profile);
     void connectionPage(const Box& body);
@@ -773,6 +828,281 @@ private:
     void changeGroup(const Box& body, const Json& changes, const string& kind, const _<AButton>& apply);
     void pathList(const Box& body, const char* title, const Json& paths, std::size_t& offset);
 };
+
+void Window::updateConfigs(Json result) {
+    findings = std::move(result.at("findings"));
+    quarantine = std::move(result.at("quarantine"));
+    baseline = std::move(result.at("baseline"));
+    navDirty = true;
+    if (page == Page::overview || page == Page::threats) dirty = true;
+}
+
+void Window::pollConfigs() {
+    const auto now = Clock::now();
+    if (watch.changed()) nextScan = now + 300ms;
+    if (hostScan.valid() && hostScan.wait_for(0ms) == std::future_status::ready) {
+        try {
+            auto result = hostScan.get();
+            if (ignoreScan) {
+                nextScan = {};
+            } else {
+                if (!watch.install(result.at("watched"))) nextScan = now + 5s;
+                for (const auto& hit : result.at("findings")) {
+                    if (hit.at("scope") == "host" && std::find(result.at("new").begin(), result.at("new").end(),
+                                                              hit.at("id")) != result.at("new").end())
+                        newHost.push_back(hit);
+                }
+                hostChecked = true;
+                scanFailure.clear();
+                updateConfigs(std::move(result));
+                notice();
+            }
+        } catch (const std::exception& error) {
+            scanFailure = string(ru::configFailure) + error.what();
+            nextScan = now + 30s;
+            notice();
+        }
+        ignoreScan = false;
+    }
+    if (now >= nextScan && !hostScan.valid() && !configOpen) {
+        nextScan = Clock::time_point::max();
+        hostScan = std::async(std::launch::async, backend, Command{"configs", "host"}, string{});
+    }
+}
+
+Box Window::findingRow(const Json& hit) {
+    const bool danger = hit.at("level") == "danger";
+    auto state = danger ? pill(ru::danger, red, redTint) : pill(ru::unreviewed, amber, amberTint);
+    auto name = ru::family(field(hit, "family")) + " · " + field(hit, "harness");
+    if (hit.contains("recurrence")) name += " · " + string(ru::configRecurrence);
+    return tableRow({cell(state, 110_dp), column({text(name), detail(field(hit, "path"), muted)}, 3_dp),
+                     button(ru::inspect, [this, path = field(hit, "path")] {
+                         Json hits = Json::array();
+                         for (const auto& h : findings) if (h.at("path") == path) hits.push_back(h);
+                         if (!hits.empty()) showConfigs(std::move(hits), {});
+                     }, Tone::link)});
+}
+
+void Window::threatsPage(const Box& body) {
+    body->addView(row({button(ru::found, [this] { vaultTab = false; go(Page::threats); },
+                              vaultTab ? Tone::tab : Tone::active),
+                       button(ru::vault, [this] { vaultTab = true; go(Page::threats); },
+                              vaultTab ? Tone::active : Tone::tab), space()}));
+    if (!hostChecked && scanFailure.empty()) body->addView(text(ru::configWait, muted));
+    auto table = column({}, 0);
+    body->addView(table);
+    if (vaultTab) {
+        if (quarantine.empty()) table->addView(text("Карантин пуст.", muted));
+        pager(table, pageOffset, quarantine.size());
+        for (auto i = pageOffset; i < std::min(pageOffset + pageSize, quarantine.size()); ++i) {
+            const auto& item = quarantine.at(i);
+            auto info = column({detail(field(item, "original")), detail(field(item, "entry"), muted),
+                                label(timestamp(field(item, "time")), 12_dp, muted)}, 4_dp);
+            table->addView(tableRow({info, button(ru::restore, [this, item] { confirmConfig("restore", item); }),
+                button(ru::erase, [this, item] { confirmConfig("delete", item); }, Tone::danger)}));
+        }
+        return;
+    }
+    if (hostChecked && findings.empty() && scanFailure.empty()) table->addView(text(ru::configClear, muted));
+    pager(table, pageOffset, findings.size());
+    for (auto i = pageOffset; i < std::min(pageOffset + pageSize, findings.size()); ++i)
+        table->addView(findingRow(findings.at(i)));
+    if (!baseline.empty()) {
+        body->addView(heading(ru::baseline));
+        for (const auto& item : baseline) body->addView(detail(field(item, "path") + "  " + field(item, "sha256"), muted));
+    }
+}
+
+void Window::configDialog(const char* title) {
+    configOpen = true;
+    alertIntervention = false;
+    configOffset = textOffset = 0;
+    configMessage.clear();
+    openedText.clear();
+    readingConfig = false;
+    configBody = column({}, 12_dp);
+    configFooter = column({}, 6_dp);
+    auto band = banner(title, red);
+    // As in the main viewport, the spacer keeps short content at the top of the scroll area.
+    auto contents = column({configBody, space()}, 0);
+    contents->setCustomStyle({Expanding{1, 1}});
+    auto scroll = AScrollArea::Builder().withContents(contents).withExpanding().build();
+    scroll->setCustomStyle({Expanding{}, MinSize{720_dp, 402_dp},
+                            ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
+    configBody->setCustomStyle({Expanding{1, 0}, Padding{10_dp, 22_dp}, LayoutSpacing{12_dp}});
+    configFooter->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{12_dp, 22_dp}, LayoutSpacing{6_dp}});
+    auto content = column({band, scroll, configFooter}, 0);
+    // As in present(), a fixed width makes long lines wrap instead of widening the window.
+    content->setCustomStyle({FixedSize{760_dp, {}}, Expanding{0, 1}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{white},
+                             Border{1_dp, line}});
+    alert = _new<AWindow>(AWindow::Init{
+        .title = ru::threats, .width = 760_dp, .height = 610_dp,
+        .parent = AWindow::Init::Parent{.window = *this, .modal = true},
+        .decoration = AWindow::Init::DecorationDefault{.buttons = {.minimize = false, .maximize = false}},
+        .resizable = false,
+    });
+    alert->setMinSize({int(760_dp), int(580_dp)});
+    alert->setContents(content);
+    renderConfigs();
+    alert->show();
+    alert->setPosition(getWindowPosition() + (getSize() - alert->getSize()) / 2);
+}
+
+void Window::showConfigs(Json hits, Command command) {
+    retryLaunch = std::move(command);
+    pendingConfigs = std::move(hits);
+    confirmAction.clear();
+    const bool project = !pendingConfigs.empty() && pendingConfigs.front().at("scope") == "project";
+    configRoot = project ? field(pendingConfigs.front(), "root") : "";
+    if (!retryLaunch.empty()) {
+        std::erase_if(findings.get_ref<Json::array_t&>(), [this](const Json& f) {
+            return f.at("scope") == "project" && f.at("root") == configRoot;
+        });
+        for (const auto& f : pendingConfigs) findings.push_back(f);
+        navDirty = true;
+    }
+    configDialog(!retryLaunch.empty() ? ru::configBlocked : project ? ru::configWarning : ru::configDevice);
+}
+
+void Window::confirmConfig(string action, const Json& hit) {
+    confirmAction = std::move(action);
+    confirmHit = hit;
+    if (configOpen) return renderConfigs();
+    pendingConfigs = Json::array();
+    retryLaunch.clear();
+    configDialog(ru::vault);
+}
+
+void Window::configAction(string action, const Json& hit) {
+    if (operation.valid()) return;
+    configMessage.clear();
+    ignoreScan = hostScan.valid();
+    configBody->setEnabled(false);
+    configFooter->setEnabled(false);
+    request({"configs", action, field(hit, "id")}, [this, action](Json result) {
+        if (action == "view") {
+            if (!configOpen) return;
+            openedText = std::move(result.at("text").get_ref<string&>());
+            readingConfig = true;
+            textOffset = 0;
+        } else {
+            updateConfigs(std::move(result));
+            if (!configOpen) return;
+            confirmAction.clear();
+            if (action == "restore" || action == "delete") return alert->close();
+            Json remaining = Json::array();
+            for (const auto& item : findings) {
+                if ((!retryLaunch.empty() && item.at("root") == configRoot && item.at("scope") == "project") ||
+                    std::any_of(pendingConfigs.begin(), pendingConfigs.end(), [&](const Json& previous) {
+                        return item.at("path") == previous.at("path");
+                    })) remaining.push_back(item);
+            }
+            pendingConfigs = std::move(remaining);
+            if (pendingConfigs.empty() && retryLaunch.empty()) return alert->close();
+        }
+        renderConfigs();
+    }, {}, ru::configFailure);
+}
+
+void Window::renderConfigs() {
+    configBody->setEnabled(true);
+    configFooter->setEnabled(true);
+    configBody->removeAllViews();
+    configFooter->removeAllViews();
+    if (!configMessage.empty()) configFooter->addView(detail(configMessage, configMessage == ru::approvalCopied ? green : red));
+    auto close = button(retryLaunch.empty() ? ru::close : ru::cancelLaunch, [this] { alert->close(); });
+    if (!confirmAction.empty()) {
+        const bool remove = confirmAction == "delete";
+        const bool restore = confirmAction == "restore";
+        const char* warning = remove ? ru::confirmErase : restore ? ru::confirmRestore :
+            confirmHit.at("family") == "skill" ? ru::confirmSkill :
+            !field(confirmHit, "entry").empty() ? ru::confirmEntry : ru::confirmQuarantine;
+        configBody->addView(text(warning, ink, 15_dp));
+        configBody->addView(detail(field(confirmHit, "path")));
+        configBody->addView(detail(field(confirmHit, "entry"), muted));
+        configBody->addView(detail("SHA-256  " + field(confirmHit, "sha256"), muted));
+        auto cancel = button(ru::back, [this] {
+            if (pendingConfigs.empty()) return alert->close();
+            confirmAction.clear();
+            configMessage.clear();
+            renderConfigs();
+        });
+        configFooter->addView(row({space(), cancel, button(remove ? ru::erase : restore ? ru::restore : ru::quarantine,
+            [this] { configAction(confirmAction, confirmHit); }, remove ? Tone::danger : Tone::primary)}));
+        return;
+    }
+    if (readingConfig) {
+        constexpr std::size_t chunk = 2048;
+        auto end = std::min(openedText.size(), textOffset + chunk);
+        while (end < openedText.size() && (openedText[end] & 0xc0) == 0x80) ++end;
+        configBody->addView(detail(openedText.substr(textOffset, end - textOffset)));
+        auto prev = button(ru::previous, [this] {
+            textOffset -= std::min<std::size_t>(2048, textOffset);
+            while (textOffset && (openedText[textOffset] & 0xc0) == 0x80) --textOffset;
+            renderConfigs();
+        });
+        prev->setEnabled(textOffset != 0);
+        auto next = button(ru::next, [this, end] { textOffset = end; renderConfigs(); });
+        next->setEnabled(end < openedText.size());
+        configFooter->addView(row({prev, next, space(), button(ru::back, [this] {
+            openedText.clear();
+            readingConfig = false;
+            renderConfigs();
+        })}));
+        return;
+    }
+    const bool launch = !retryLaunch.empty();
+    if (pendingConfigs.empty()) configBody->addView(text(ru::configClear));
+    else configBody->addView(text(configRoot.empty() ? ru::configHost : ru::configScope, muted));
+    if (configOffset >= pendingConfigs.size()) configOffset = 0;
+    string lastPath;
+    for (auto i = configOffset; i < std::min(configOffset + pageSize, pendingConfigs.size()); ++i) {
+        const auto& hit = pendingConfigs.at(i);
+        const auto& path = field(hit, "path");
+        if (lastPath != path) configBody->addView(tableRow({detail(path, ink, true)}));
+        lastPath = path;
+        configBody->addView(evidence(hit));
+        if (field(hit, "sha256").empty()) {
+            configBody->addView(text(ru::configUnavailable, red));
+            continue;
+        }
+        auto actions = row({}, 7_dp);
+        if (hit.at("level") == "unreviewed") {
+            actions->addView(button(ru::configContent, [this, hit] { configAction("view", hit); }));
+            actions->addView(button(ru::trust, [this, hit] { configAction("trust", hit); }));
+        }
+        if (hit.at("scope") == "project")
+            actions->addView(button(ru::exclude, [this, hit] { configAction("exclude", hit); }));
+        actions->addView(button(ru::quarantine, [this, hit] { confirmConfig("quarantine", hit); }));
+        if (hit.at("level") == "danger")
+            actions->addView(button(ru::approval, [this, hit] {
+                AClipboard::copyToClipboard(AString(hit.at("approval").dump()));
+                configMessage = ru::approvalCopied;
+                renderConfigs();
+            }, Tone::link));
+        actions->addView(space());
+        configBody->addView(actions);
+    }
+    if (pendingConfigs.size() > pageSize) {
+        auto prev = button(ru::previous, [this] { configOffset -= pageSize; renderConfigs(); });
+        auto next = button(ru::next, [this] { configOffset += pageSize; renderConfigs(); });
+        prev->setEnabled(configOffset != 0);
+        next->setEnabled(configOffset + pageSize < pendingConfigs.size());
+        configFooter->addView(row({prev, next, space()}));
+    }
+    auto footer = row({label(ru::configActions + ru::count(pendingConfigs.size()), 13_dp), space(), close});
+    if (launch) {
+        auto run = button(ru::continueLaunch, [this] {
+            alert->close();
+            if (retryLaunch.front() == "start") sessionCommand(retryLaunch);
+            else terminalCommand(retryLaunch);
+        }, Tone::primary);
+        run->setEnabled(pendingConfigs.empty());
+        footer->addView(run);
+    }
+    configFooter->addView(footer);
+    if (!configRoot.empty()) configFooter->addView(text(ru::configPersistent, muted, 12_dp));
+}
 
 void Window::agentPage(const Box& body) {
     auto box = card({heading(ru::agentTitle), text(ru::agentHelp, muted), label(ru::project, 14_dp, ink, true),
@@ -984,14 +1314,13 @@ void Window::connectionPage(const Box& body) {
 
 void Window::present(const char* title, AColor color, const Box& info, const Box& actions) {
     info->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}});
-    auto band = row({icon("logo.svg", 34_dp), heading(title, 19_dp, white)});
-    band->setCustomStyle({Expanding{1, 0}, LayoutSpacing{14_dp}, Padding{14_dp, 22_dp}, BackgroundSolid{color}});
+    auto band = banner(title, color);
     auto main = column({info, actions}, 16_dp);
     main->setCustomStyle({Expanding{}, LayoutSpacing{16_dp}, Padding{18_dp, 22_dp}});
     auto content = column({band, main}, 0);
     // A fixed width makes the text wrap; the height follows the contents.
     content->setCustomStyle({FixedSize{610_dp, {}}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{white},
-                             Border{1_dp, color}});
+                             Border{1_dp, line}});
     alert = _new<AWindow>(AWindow::Init{
         .title = ru::alertTitle,
         .width = 610_dp,
@@ -1081,7 +1410,7 @@ void Window::showAlert(const Json& s, bool proposal) {
         }, Tone::primary));
     }
     // At most five change groups and three notes: the window grows to fit them.
-    present(title, canSelect ? navy : red, info, actions);
+    present(title, canSelect ? blue : red, info, actions);
 }
 
 void Window::pathList(const Box& body, const char* title, const Json& paths, std::size_t& offset) {
@@ -1095,11 +1424,13 @@ void Window::pathList(const Box& body, const char* title, const Json& paths, std
 
 void Window::sessionPage(const Box& body, const Json& s) {
     const auto& state = field(s, "state");
-    auto back = button(ru::back, [this] { go(returnPage); });
-    auto summary = card({row({back, heading(statusText(s), 18_dp, stateColor(state)), space(),
-                              label(timestamp(field(s, "created")), 12_dp, muted)}),
-                         detail(projectLabel(s)),
-                         detail(ru::session + review.id, muted)});
+    auto back = button(ru::back, [this] { go(returnPage); }, Tone::link);
+    auto summary = column({row({back, detail(projectLabel(s)), dot(stateColor(state)), heading(statusText(s))}),
+                           tableRow({label(ru::session, 13_dp, muted), detail(review.id),
+                                     label(timestamp(field(s, "created")), 13_dp, muted)})});
+    if (s.contains("policy")) summary->addView(row({
+        label(ru::version + field(s, "policy").substr(0, 12), 13_dp, muted), space(),
+        label(s.value("backend", "native") == "vm" ? "Виртуальная машина" : "Песочница Linux", 13_dp)}));
     body->addView(summary);
     if (s.at("denied")) summary->addView(text(ru::denial, green));
     else if (s.at("demo") == "delete" && !active(s)) summary->addView(text(ru::notVerified, amber));
@@ -1109,8 +1440,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
         // A live session reports its connection; a starting one has none yet, a finished one none left.
         if (state == "running" || state == "intervention" || state == "paused") {
             const bool online = s.value("connection", "") == "connected";
-            model->addView(pill(online ? ru::modelOnline : ru::modelOffline, online ? green : amber,
-                                online ? greenTint : amberTint));
+            model->addView(label(online ? ru::modelOnline : ru::modelOffline, 13_dp, online ? green : amber));
         }
         summary->addView(model);
     }
@@ -1158,7 +1488,22 @@ void Window::sessionPage(const Box& body, const Json& s) {
     if (state == "applied" || !s.at("committed").empty()) {
         pathList(body, ru::committed, s.at("committed"), review.committedOffset);
     }
-    if (state != "review") return;
+    if (state != "review") {
+        auto log = section(ru::sessionEvents);
+        std::size_t shown = 0;
+        for (const auto& e : events) {
+            if (e.at("session") != review.id) continue;
+            const auto& outcome = field(e, "outcome");
+            auto what = ru::event(field(e, "action"));
+            if (e.contains("path") && e.at("path") != ".") what += "  " + field(e, "path");
+            if (e.contains("count")) what += "  " + ru::count(e.at("count").get<std::size_t>());
+            log->addView(tableRow({label(field(e, "time").substr(11, 8) + " UTC", 12_dp, muted),
+                                   detail(what), label(ru::event(outcome), 13_dp, outcome == "denied" ? red : ink)}));
+            if (++shown == 8) break;
+        }
+        if (shown) body->addView(log);
+        return;
+    }
 
     const auto& changes = s.at("changes");
     const auto deleted = std::count_if(changes.begin(), changes.end(), [](const auto& c) {
@@ -1215,7 +1560,8 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
         const auto& rule = field(c, "rule");
         auto check = _new<ACheckBox>();
         check->checked() = review.selected.contains(path);
-        check->setEnabled(rule == "employee");
+        const bool unread = c.value("control", false) && !c.value("previewed", false);
+        check->setEnabled(rule == "employee" && !unread);
         connect(check->checked().changed, this, [this, path, apply](bool value) {
             if (value) review.selected.insert(path);
             else review.selected.erase(path);
@@ -1224,6 +1570,10 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
         });
         auto compare = button(ru::compare, [this, path, index] {
             request({"preview", review.id, path}, [this, index](Json result) {
+                for (auto& doc : sessions) {
+                    if (doc.at("id") == review.id && doc.at("revision") == review.revision)
+                        doc.at("changes").at(index)["previewed"] = true;
+                }
                 review.previewIndex = index;
                 review.previewOffset = 0;
                 review.preview = std::move(result);
@@ -1232,6 +1582,12 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
             });
         });
         auto info = column({detail(path)}, 3_dp);
+        if (c.value("control", false)) {
+            info->addView(label(ru::configChange, 13_dp, amber, true));
+            if (unread && rule == "employee") info->addView(label(ru::configDiff, 12_dp, muted));
+            if (c.contains("findings")) for (const auto& hit : c.at("findings"))
+                if (hit.at("level") == "danger") info->addView(evidence(hit));
+        }
         string metadata;
         if (c.at("type") == "directory") metadata = ru::directory;
         else {

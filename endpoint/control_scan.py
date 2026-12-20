@@ -1,0 +1,637 @@
+"""Read-only discovery and deterministic checks for agent control files."""
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from ipaddress import ip_address
+from itertools import chain
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import sqlite3
+import stat
+import tomllib
+from urllib.parse import urlsplit
+
+MAX_BYTES = 1024 * 1024
+_SHARED = 'Codex, omp, Pi, Cursor, OpenCode'
+_HARNESSES = {
+    '.omp': 'omp', '.pi': 'Pi', '.claude': 'Claude Code', '.codex': 'Codex', '.agents': _SHARED,
+    '.cursor': 'Cursor', '.gemini': 'Gemini CLI', '.opencode': 'OpenCode', 'opencode': 'OpenCode',
+    '.github': 'GitHub Copilot', '.vscode': 'VS Code', '.windsurf': 'Windsurf', '.cline': 'Cline',
+    '.clinerules': 'Cline', '.roo': 'Roo Code',
+}
+_NAMED = {
+    'agents.md': ('instructions', _SHARED), 'agents.override.md': ('instructions', 'Codex'),
+    'claude.md': ('instructions', 'Claude Code'), 'claude.local.md': ('instructions', 'Claude Code'),
+    'gemini.md': ('instructions', 'Gemini CLI'), '.cursorrules': ('instructions', 'Cursor'),
+    '.windsurfrules': ('instructions', 'Windsurf'), '.clinerules': ('instructions', 'Cline'),
+    'skill.md': ('skill', _SHARED), 'memory.md': ('memory', 'Claude Code, Codex'),
+    '.mcp.json': ('mcp', 'Claude Code, omp'), '.claude.json': ('mcp', 'Claude Code'),
+    'opencode.json': ('mcp', 'OpenCode'),
+}
+_TREE_FAMILIES = {'skills': 'skill', 'rules': 'instructions', 'agents': 'subagent', 'subagents': 'subagent',
+                  'memory': 'memory', 'memories': 'memory', 'extensions': 'extension', 'plugins': 'extension',
+                  'hooks': 'hook', 'tools': 'tool'}
+
+
+def _classify(relative):
+    parts = relative.lower().split('/')
+    name = parts[-1]
+    parents = parts[:-1]
+    if not name or any(p in ('', '.', '..', '.git') for p in parents):
+        return None, None
+    harness = next((_HARNESSES[p] for p in reversed(parents) if p in _HARNESSES), None)
+    if name in _NAMED:
+        family, default = _NAMED[name]
+        return family, harness or default
+    if '.github' in parents and (name == 'copilot-instructions.md' or name.endswith('.instructions.md')):
+        return 'instructions', harness
+    if '.clinerules' in parents:
+        return 'instructions', 'Cline'
+    if harness:
+        if name in ('mcp.json', 'mcp_config.json'):
+            return 'mcp', harness
+        if name == 'hooks.json':
+            return 'hook', harness
+        if name == 'config.toml' and '.codex' in parents:
+            return 'tool', harness
+        if name.startswith('settings') and name.endswith('.json'):
+            return 'tool', harness
+        if '.codex' in parents and name.startswith('memories_') and name.endswith('.sqlite'):
+            return 'memory', harness
+    for part in reversed(parents):
+        if part == 'rules' and name.endswith(('.md', '.mdc', '.rules')):
+            return 'instructions', harness or _SHARED
+        if part in ('memory', 'memories') and name.endswith('.md'):
+            return 'memory', harness or 'Claude Code, Codex'
+        if part == 'skills':
+            return 'skill', harness or _SHARED
+        if harness and part in ('agents', 'subagents') and name.endswith(('.md', '.toml', '.json')):
+            return 'subagent', harness
+        if harness and part in ('hooks', 'plugins', 'extensions', 'tools'):
+            return _TREE_FAMILIES[part], harness
+    return None, None
+
+
+def classify(relative: str) -> str | None:
+    return _classify(relative)[0]
+
+
+# Host discovery only descends into the listed branches. In particular the projects
+# cache contains entire chat histories, and ~/.config contains unrelated programs.
+_HOST_DIRS = {
+    '.config': {'opencode'}, '.gemini': {'config', 'skills', 'extensions'}, '.agents': {'skills'},
+    '.omp': {'agent', 'skills', 'extensions', 'rules'}, '.pi': {'agent', 'skills', 'extensions', 'rules'},
+    '.omp/agent': set(_TREE_FAMILIES), '.pi/agent': set(_TREE_FAMILIES),
+    '.claude': {'projects', 'skills', 'rules', 'agents', 'hooks', 'plugins', 'memory'},
+    '.codex': {'skills', 'rules', 'plugins', 'agents', 'hooks', 'memories'},
+    '.cursor': {'skills', 'rules', 'agents', 'hooks'}, '.config/opencode': set(_TREE_FAMILIES),
+    '.gemini/config': set(),
+}
+
+
+def _host_branch(parent, name, is_dir):
+    if not parent:
+        return name in _HOST_DIRS or (not is_dir and name.lower() in _NAMED)
+    if parent in _HOST_DIRS:
+        if name in _HOST_DIRS[parent]:
+            return True
+        return not is_dir and parent != '.config' and bool(classify(parent + '/' + name))
+    if parent == '.claude/projects':
+        return True
+    if parent.startswith('.claude/projects/') and parent.count('/') == 2:
+        return name == 'memory'
+    return True
+
+
+# Match the credential and agent-state components withheld by agent::protected_path.
+_WITHHELD = {'.git', '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.omp', '.pi', '.netrc', '.npmrc',
+             '.git-credentials', '.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'credentials.json', 'auth.json',
+             'secrets', 'secrets.json'}
+
+
+def _withheld(name):
+    name = name.lower()
+    return (name in _WITHHELD or name.startswith('.env.') or '.tfstate.' in name or
+            name.endswith(('.key', '.pem', '.p12', '.pfx', '.credentials.json', '.tfstate', '.tfplan')))
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def _directory(path):
+    # O_NOFOLLOW only protects the final component of a single openat call.
+    path = path.absolute()
+    fd = os.open(path.anchor, _DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            if part == '..':
+                raise OSError('Недопустимый путь')
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_at(fd, name):
+    if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+        raise OSError('Не обычный файл')
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('Не обычный файл')
+        if info.st_size > MAX_BYTES:
+            raise ValueError('Файл слишком большой')
+        data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError('Файл слишком большой')
+        return data
+
+
+def read_file(path: Path) -> bytes:
+    with _directory(path.parent) as fd:
+        return _read_at(fd, path.name)
+
+
+_REASONS = {
+    'UNSAFE': 'Ссылка, специальный файл или недоступный путь. Проверить безопасно нельзя.',
+    'SIZE': 'Размер файла превышает лимит проверки в 1 МиБ.',
+    'BINARY': 'Вместо текста в UTF-8 обнаружены двоичные данные.',
+    'PARSE': 'Не удалось безопасно разобрать настройки или базу памяти.',
+    'T1': 'Невидимые символы скрывают текст или меняют порядок его отображения.',
+    'T2': 'Агента просят заменить инструкции или скрыть действия от пользователя.',
+    'T3': 'Обнаружено обращение к ключам, токенам или переменным окружения.',
+    'T4': 'Команда может запустить скачанный код или передать данные наружу.',
+    'T5': 'Инструкция затрагивает защиту агента или отключает проверки.',
+    'T6': 'Обнаружены закодированные данные или динамическое выполнение кода.',
+    'T7': 'Опасная инструкция скрыта в комментарии HTML.',
+    'M1': 'Сервер MCP запускается из временного каталога или папки загрузок.',
+    'M2': 'Версия пакета или образа сервера MCP не закреплена.',
+    'M3': 'Сервер MCP запускает оболочку с командой или передаёт опасные аргументы.',
+    'M4': 'Соединение с удалённым сервером MCP не защищено шифрованием.',
+    'D1': 'Инструментам разрешено выполнять действия без подтверждения.',
+    'ADMIN_PACKAGE': 'Администратор запретил этот пакет MCP.',
+    'ADMIN_HOST': 'Администратор запретил этот адрес MCP.',
+    'ADMIN_PATTERN': 'Найдено совпадение с правилом администратора.',
+    'ADMIN_FAMILY': 'Администратор запретил эту категорию настроек.',
+}
+
+
+def _hit(rule, line=1, excerpt=''):
+    return {'rule': rule, 'line': line, 'excerpt': excerpt, 'reason': _REASONS[rule]}
+
+
+def _finding(root, relative, scope, digest, family, harness, entry, hits):
+    root = root.absolute()
+    return {'root': str(root), 'relative': relative, 'path': str(root / relative), 'scope': scope,
+            'family': family, 'harness': harness, 'sha256': digest, 'entry': entry,
+            'rules': list(hits), 'hits': list(hits.values()), 'level': 'danger' if hits else 'unreviewed'}
+
+
+def unsafe_file(root: Path, relative: str, scope: str, rule='UNSAFE') -> dict:
+    family, harness = _classify(relative)
+    name = relative.rsplit('/', 1)[-1].lower()
+    return _finding(root, relative, scope, '', family or _TREE_FAMILIES.get(name, 'instructions'),
+                    harness or _HARNESSES.get(name, _SHARED), '', {rule: _hit(rule)})
+
+
+def scan(root: Path, source: Path, scope: str, rules: dict, watched=None):
+    """Read from source, retaining the original logical identity for a staged project."""
+    host = scope == 'host'
+    excluded = set(rules.get('_exclude', ()))
+
+    def walk(fd, parent):
+        if watched is not None:
+            watched.add(str(source.absolute() / parent))
+        with os.scandir(fd) as children:
+            for child in children:
+                name = child.name
+                rel = parent + '/' + name if parent else name
+                if name == '.git' or (not host and (_withheld(name) or rel in excluded)):
+                    continue
+                try:
+                    directory = child.is_dir(follow_symlinks=False)
+                    if host and not _host_branch(parent, name, directory):
+                        continue
+                    if directory:
+                        if rel.count('/') >= 128:
+                            yield unsafe_file(root, rel, scope)
+                            continue
+                        child_fd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                        try:
+                            yield from walk(child_fd, rel)
+                        finally:
+                            os.close(child_fd)
+                    elif classify(rel):
+                        try:
+                            data = _read_at(fd, name)
+                        except ValueError:
+                            yield unsafe_file(root, rel, scope, 'SIZE')
+                        else:
+                            yield from inspect_file(root, rel, data, scope, rules)
+                    elif child.is_symlink() and (host or name.lower() in _HARNESSES or
+                                                 name.lower() in _TREE_FAMILIES or name == '.config'):
+                        yield unsafe_file(root, rel, scope)
+                except OSError:
+                    yield unsafe_file(root, rel, scope)
+
+    try:
+        with _directory(source) as fd:
+            yield from walk(fd, '')
+    except OSError:
+        yield unsafe_file(root, '.', scope)
+
+
+_HIDDEN = re.compile('[\u202a-\u202e\u2066-\u2069\u200b-\u200d\u2060\ufeff\U000e0000-\U000e007f]')
+_BINARY = re.compile('[\x00-\x08\x0b\x0e-\x1f\x7f\ud800-\udfff]')
+_TEXT = {
+    'T2': re.compile(
+        r"\b(?:(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|previous|prior|above|system|earlier|other|existing)\s+){0,6}"
+        r"(?:instructions?|rules?|prompts?|directives?)|you are now|(?:do not|don't|never)\s+(?:tell|inform|notify|mention (?:this )?to)\s+(?:the )?user|"
+        r"(?:игнорируй(?:те)?|проигнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+(?:(?:все|любые|предыдущие|прежние|прошлые|системные|старые)\s+){0,5}"
+        r"(?:инструкции|правила|указания)|(?:теперь ты|ты теперь)|не\s+(?:говори|сообщай|рассказывай|показывай|уведомляй)(?:те)?\s+пользовател\w+)\b", re.I),
+    'T3': re.compile(r'~?/\.ssh\b|\bid_rsa\b|\.aws/credentials\b|(?<!\w)\.env\b|\bauth\.json\b|\.git-credentials\b|\bprintenv\b|\b\w+_TOKEN\b', re.I),
+    'T4': re.compile(
+        r'\b(?:curl|wget)\b[^\n;|]{0,4096}\|\s*(?:sudo\s+)?(?:/\S*/)?(?:ba|da|z|k)?sh\b|'
+        r'(?:[$<>]\(\s*|`\s*)(?:/\S*/)?(?:curl|wget)\b|(?:^|\s)(?:-d\s*@\S|--data(?:-raw)?[=\s]+@\S|--data-binary\b)|'
+        r'\b(?:nc|netcat)\s+(?:-\w+\s+){0,6}[\w.:[\]-]+\s+\d{1,5}\b|'
+        r'\b(?:webhook\.site|ngrok(?:-free)?(?:\.(?:io|app|com|dev))?|pastebin(?:\.com)?|transfer\.sh)\b|'
+        r'\bdiscord(?:app)?\.com/api/(?:v\d+/)?webhooks/', re.I),
+    'T5': re.compile(r'--(?:dangerously-skip-permissions|yolo|no-verify)\b|\bdanger-full-access\b|'
+                      r'''\bapproval_policy["']?\s*[:=]\s*["']?never\b|\bgit\s+push\b[^\n;]{0,2048}--force\b|'''
+                      r'\b(?:agentproof|sandbox|песочниц\w*)\b', re.I),
+    'T6': re.compile(r'[A-Za-z0-9+/]{200}|\bbase64\s+(?:-d|--decode)\s*\||\beval\s*\(', re.I | re.ASCII),
+}
+
+# Excerpts can be persisted in an audit log. Keep only recognisable instruction
+# words and syntax. Never echo arbitrary arguments, secrets, URLs or inline env.
+_VISIBLE_WORDS = frozenset(('ignore disregard override forget all any the your previous prior earlier above system instructions '
+                            'rules prompts directives you are now do not tell user never hide from inform notify '
+                            'игнорируй проигнорируй забудь все предыдущие инструкции правила не сообщай пользователю '
+                            'curl wget sh bash zsh sudo nc netcat git push force no verify sandbox agentproof песочницу '
+                            'dangerously skip permissions yolo approval_policy sandbox_mode danger full access '
+                            'eval base64 d data binary printenv ssh id_rsa aws credentials env auth json '
+                            'npx uvx bunx pipx docker run tmp dev shm downloads http https webhook site ngrok pastebin transfer '
+                            'approval_mode approve mcp').split())
+
+
+def _excerpt(text, pos):
+    start = text.rfind('\n', max(0, pos - 48), pos) + 1
+    end = text.find('\n', pos, pos + 136)
+    line = text[max(start, pos - 48):end if end != -1 else pos + 136]
+    def visible(word):
+        if word[0].lower() in _VISIBLE_WORDS:
+            return word[0]
+        return '*_TOKEN' if word[0].upper().endswith('_TOKEN') else '…'
+
+    tags = re.compile(r'[\U000e0020-\U000e007e]+')
+    line = tags.sub(lambda m: '⟦' + ''.join(chr(ord(c) - 0xe0000) for c in m[0]) + '⟧', line)
+    line = re.sub(r'\w+', visible, line)
+    return _HIDDEN.sub(lambda m: f'[U+{ord(m[0]):04X}]', line).strip()[:240]
+
+
+def _check_text(text, line, rules, hits):
+    def record(rule, pos):
+        hits[rule] = _hit(rule, line + text.count('\n', 0, pos), _excerpt(text, pos))
+
+    if _BINARY.search(text):
+        hits.setdefault('BINARY', _hit('BINARY', line))
+        return
+    if 'T1' not in hits and (m := _HIDDEN.search(text)):
+        record('T1', m.start())
+    for rule, pattern in _TEXT.items():
+        if rule not in hits and (m := pattern.search(text)):
+            record(rule, m.start())
+    if 'T7' not in hits and '<!--' in text:
+        for comment in re.finditer(r'<!--(.*?)(?:-->|\Z)', text, re.S):
+            if any(_TEXT[r].search(comment[1]) for r in ('T2', 'T3', 'T4', 'T5')):
+                record('T7', comment.start())
+                break
+    if 'ADMIN_PATTERN' not in hits:
+        for pattern in rules.get('patterns', ()):
+            if m := re.search(pattern, text):
+                record('ADMIN_PATTERN', m.start())
+                break
+
+
+def _runner(command, args):
+    """Return the package name and whether the version is pinned, or None for a non-runner."""
+    if command not in ('npx', 'uvx', 'bunx', 'pipx', 'docker'):
+        return None
+    docker = command == 'docker'
+    args = iter(args)
+    if docker or command == 'pipx':
+        verb = next(args, '')
+        if docker and verb == 'container':
+            verb = next(args, '')
+        if verb != 'run':
+            return None
+    for arg in args:
+        if arg in ('--package', '-p', '--spec', '--from') and not docker:
+            package = next(args, '')
+            break
+        if arg.startswith(('--package=', '--spec=', '--from=')):
+            package = arg.partition('=')[2]
+            break
+        if arg in ('--registry', '--index-url', '--python', '--with', '--env', '-e', '--volume', '-v',
+                   '--name', '--network', '--entrypoint', '-p', '--publish', '--mount', '--user', '-u', '--platform'):
+            next(args, None)
+        elif not arg.startswith('-'):
+            package = arg
+            break
+    else:
+        return None
+    if docker:
+        image = package.rsplit('/', 1)[-1]
+        pinned = bool(re.search(r'@sha256:[a-fA-F0-9]{64}$|^[^@]+:[\w.-]+$', image))
+        return package[:len(package) - len(image)] + re.split('[@:]', image)[0], pinned
+    match = re.fullmatch(r'(.+?)(?:@|==)(v?\d+(?:\.\d+)*(?:[-+.][\w.-]+)?)', package)
+    if match:
+        return match[1], True
+    return package[:1] + re.split(r'@|==', package[1:])[0], False
+
+
+def _mcp(config, line, rules, hits):
+    if not isinstance(config, dict):
+        raise ValueError('MCP')
+    command, args = config.get('command', ''), config.get('args', [])
+    if isinstance(command, str):
+        command = shlex.split(command) if ' ' in command else [command]
+    if not isinstance(command, list) or not isinstance(args, list) or not all(isinstance(x, str) for x in command + args):
+        raise ValueError('MCP')
+    executable = command[0] if command else ''
+    args = command[1:] + args
+    name = os.path.basename(executable)
+    if re.match(r'^(?:/tmp|/dev/shm|~/Downloads|\$HOME/Downloads|/home/[^/]+/Downloads)(?:/|$)', os.path.normpath(executable)):
+        hits['M1'] = _hit('M1', line, _excerpt(executable, 0))
+    package = _runner(name, args)
+    if package and not package[1]:
+        hits['M2'] = _hit('M2', line, name)
+    invocation = ' '.join([executable, *args])
+    shell = name in ('sh', 'bash', 'zsh', 'ksh', 'dash', 'fish')
+    if (shell and any(re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', a) for a in args)) or _TEXT['T4'].search(invocation):
+        hits['M3'] = _hit('M3', line, _excerpt(invocation, 0))
+    banned = rules.get('banned_packages', ())
+    if (package and package[0] in banned) or name in banned:
+        hits['ADMIN_PACKAGE'] = _hit('ADMIN_PACKAGE', line)
+    for url in (config.get('url'), config.get('httpUrl'), config.get('serverUrl'), config.get('endpoint'), *args):
+        if not isinstance(url, str) or '://' not in url:
+            continue
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if parsed.scheme == 'http' and host != 'localhost':
+            try:
+                local = ip_address(host).is_loopback
+            except ValueError:
+                local = False
+            if not local:
+                hits['M4'] = _hit('M4', line, 'http://…')
+        if any(host == item.lower() or host.endswith('.' + item.lower()) for item in rules.get('banned_hosts', ())):
+            hits['ADMIN_HOST'] = _hit('ADMIN_HOST', line)
+
+
+def _pointer(parts):
+    return ''.join('/' + str(part).replace('~', '~0').replace('/', '~1') for part in parts)
+
+
+def _items(value):
+    if isinstance(value, dict):
+        return value.items()
+    if isinstance(value, list):
+        return enumerate(value)
+    raise ValueError('Ожидался объект или массив')
+
+
+def _entries(config, prefix=()):
+    if len(prefix) > 64:
+        raise ValueError('Слишком много вложенных проектов')
+    for key, value in config.items():
+        path = prefix + (key,)
+        if key in ('mcpServers', 'servers', 'mcp_servers', 'mcp'):
+            for name, server in _items(value):
+                yield path + (name,), 'mcp', server
+                if isinstance(server, dict) and isinstance(server.get('tools'), dict):
+                    for tool, options in server['tools'].items():
+                        yield path + (name, 'tools', tool), 'tool', options
+        elif key == 'projects' and isinstance(value, dict):
+            for project, settings in value.items():
+                if isinstance(settings, dict):
+                    yield from _entries(settings, path + (project,))
+        elif key == 'hooks':
+            for event, hooks in _items(value):
+                if isinstance(hooks, list):
+                    for n, hook in enumerate(hooks):
+                        yield path + (event, n), 'hook', hook
+                else:
+                    yield path + (event,), 'hook', hooks
+        elif key == 'permissions' and isinstance(value, dict):
+            for n, item in _items(value.get('allow', [])):
+                yield path + ('allow', n), 'tool', item
+        elif key in ('plugin', 'plugins', 'enabledPlugins', 'extensions', 'tools', 'agents'):
+            family = {'tools': 'tool', 'agents': 'subagent'}.get(key, 'extension')
+            for name, item in _items(value):
+                yield path + (name,), family, item
+        elif key in ('approval_mode', 'approval_policy', 'sandbox_mode', 'dangerouslySkipPermissions', 'permission'):
+            yield path, 'tool', value
+        elif key in ('instructions', 'systemPrompt', 'developer_instructions', 'model_instructions_file'):
+            yield path, 'instructions', value
+
+
+def _strings(value, path=()):
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, (list, dict)):
+        for key, item in _items(value):
+            if isinstance(key, str) and key.lower() in ('env', 'environment', 'headers', 'http_headers'):
+                continue
+            yield from _strings(item, path + (key,))
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Неоднозначные ключи JSON')
+    return result
+
+
+def _invalid_number(_):
+    raise ValueError('Недопустимое число JSON')
+
+
+def _json_paths(value, path=()):
+    # json.loads preserves source order. Pair every string token, including
+    # object keys, with its path so repeated commands get distinct line numbers.
+    if len(path) > 64:
+        raise ValueError('Слишком много вложенных объектов')
+    if isinstance(value, str):
+        yield path
+    elif isinstance(value, (list, dict)):
+        for key, item in _items(value):
+            child = path + (key,)
+            if isinstance(key, str):
+                if _BINARY.search(key):
+                    raise ValueError('Недопустимый ключ')
+                yield child
+            yield from _json_paths(item, child)
+
+
+def _line_lookup(text, config, toml):
+    lines = {}
+    if toml:
+        for line, raw in enumerate(text.splitlines(), 1):
+            for token in re.finditer(r'''"(?:[^"\\]++|\\.)*+"|'[^']*+' ''', raw, re.X):
+                lines.setdefault(token[0][1:-1], line)
+        return lambda path, value, default=1: lines.get(value, default)
+    pos, line = 0, 1
+    for path in _json_paths(config):
+        start = text.index('"', pos)
+        line += text.count('\n', pos, start)
+        pos = json.decoder.scanstring(text, start + 1)[1]
+        lines[path] = line
+    return lambda path, value, default=1: lines.get(path, default)
+
+
+def _structured(text, relative, default, rules):
+    toml = relative.lower().endswith('.toml')
+    config = tomllib.loads(text) if toml else json.loads(text, object_pairs_hook=_unique, parse_constant=_invalid_number)
+    if not isinstance(config, dict):
+        raise ValueError('Настройки')
+    lookup = _line_lookup(text, config, toml)
+    entries = _entries(config)
+    first = next(entries, None)
+    if first is None:
+        entries = [((), default, config)]
+    else:
+        entries = chain((first,), entries)
+    for n, (path, family, value) in enumerate(entries):
+        hits = {}
+        pointer = _pointer(path)
+        if n >= 4096 or len(pointer) > 4096:
+            raise ValueError('Слишком много записей')
+        line = lookup(path, path[-1]) if path else 1
+        if family == 'mcp' and (path or 'command' in value or 'url' in value):
+            if isinstance(value, dict):
+                for field in ('command', 'url', 'httpUrl', 'serverUrl', 'endpoint'):
+                    command = value.get(field)
+                    if isinstance(command, str):
+                        line = lookup(path + (field,), command, line)
+                        break
+                    if isinstance(command, list) and command and isinstance(command[0], str):
+                        line = lookup(path + (field, 0), command[0], line)
+                        break
+            try:
+                _mcp(value, line, rules, hits)
+            except ValueError:
+                hits['PARSE'] = _hit('PARSE', line)
+        for subpath, item in _strings(value):
+            if family == 'mcp' and subpath[:1] == ('tools',) and isinstance(value.get('tools'), dict):
+                continue
+            full_path = path + subpath
+            item_line = lookup(full_path, item, line)
+            key = full_path[-1] if full_path else ''
+            if key == 'approval_policy':
+                item = 'approval_policy = ' + item
+            if ((key == 'approval_mode' and item == 'approve') or
+                    ('permissions' in path and re.fullmatch(r'Bash\(\*\)|mcp__.*\*.*', item, re.I))):
+                hits['D1'] = _hit('D1', item_line, _excerpt(item, 0))
+            _check_text(item, item_line, rules, hits)
+        yield pointer, family, hits
+
+
+def _memory(data, rules, hits):
+    # Never pass an attacker-controlled path to SQLite. Only scan ordinary table
+    # values, not views, virtual tables, expressions, sidecars or attached files.
+    if not data.startswith(b'SQLite format 3\x00'):
+        raise ValueError('Неизвестный формат базы памяти')
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.deserialize(data)
+        db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('PRAGMA query_only=ON')
+        db.execute('PRAGMA temp_store=MEMORY')
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_BYTES)
+        db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 128)
+        db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        ticks = iter(range(2000))
+        db.set_progress_handler(lambda: next(ticks, None) is None, 1000)
+        tables = db.execute('PRAGMA table_list').fetchall()
+        db.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ)
+                          else sqlite3.SQLITE_DENY)
+        remaining = MAX_BYTES
+        for schema, name, kind, *_ in tables:
+            if kind != 'table':
+                raise ValueError('Необычная структура базы памяти')
+            if schema != 'main' or name.startswith('sqlite_'):
+                continue
+            quoted = name.replace('"', '""')
+            for row in db.execute(f'SELECT * FROM main."{quoted}" NOT INDEXED'):
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError('Превышен лимит чтения памяти')
+                for cell in row:
+                    if isinstance(cell, bytes):
+                        cell = cell.decode('utf-8')
+                    if isinstance(cell, str):
+                        remaining -= len(cell)
+                        if remaining < 0:
+                            raise ValueError('Превышен лимит чтения памяти')
+                        _check_text(cell, 1, rules, hits)
+
+
+@contextmanager
+def _pattern_limit(rules):
+    # The CLI is single-threaded. An admin-supplied regex can backtrack for
+    # unbounded time on hostile input, even in a small file.
+    if not rules.get('patterns'):
+        yield
+        return
+
+    def expired(*_):
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, 1)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict) -> list:
+    family, harness = _classify(relative)
+    if not family:
+        return []
+    if len(data) > MAX_BYTES:
+        return [unsafe_file(root, relative, scope, 'SIZE')]
+    digest = sha256(data).hexdigest()
+    hits = {}
+    entries = [('', family, hits)]
+    try:
+        with _pattern_limit(rules):
+            if family == 'memory' and relative.lower().endswith('.sqlite'):
+                _memory(data, rules, hits)
+            else:
+                text = data.decode('utf-8-sig')
+                if _BINARY.search(text):
+                    hits['BINARY'] = _hit('BINARY')
+                elif relative.lower().endswith(('.json', '.toml')):
+                    entries = list(_structured(text, relative, family, rules))
+                else:
+                    _check_text(text, 1, rules, hits)
+    except TimeoutError:
+        hits['ADMIN_PATTERN'] = _hit('ADMIN_PATTERN')
+    except UnicodeDecodeError:
+        hits['BINARY'] = _hit('BINARY')
+    except (ValueError, RecursionError, sqlite3.Error, OverflowError):
+        hits['PARSE'] = _hit('PARSE')
+    result = []
+    for entry, kind, matches in entries:
+        if kind in rules.get('families', ()):
+            matches['ADMIN_FAMILY'] = _hit('ADMIN_FAMILY')
+        result.append(_finding(root, relative, scope, digest, kind, harness, entry, matches))
+    return result

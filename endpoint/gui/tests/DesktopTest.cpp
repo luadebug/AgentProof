@@ -61,6 +61,19 @@ public:
             if (name == "policy") return policy;
             if (name == "events") return events;
             if (name == "inventory") return inventory;
+            if (name == "configs") {
+                if (command.at(1) == "demo") return Json{{"project", "/tmp/demo"}, {"findings", demo}};
+                if (command.at(1) == "quarantine") {
+                    auto hit = threats.at(0);
+                    hit["original"] = hit.at("path");
+                    hit["time"] = "2026-12-20T07:00:00.000000Z";
+                    vault.push_back(std::move(hit));
+                    threats.clear();
+                }
+                if (command.at(1) == "exclude") threats.clear();
+                return Json{{"watched", Json::array()}, {"new", Json::array()}, {"findings", threats},
+                            {"quarantine", vault}, {"baseline", Json::array()}};
+            }
             if (name == "connections") return connections;
             if (name == "probe") return Json{{"models", {"qwen3-coder", "qwen3-small"}}};
             if (name == "configure") {
@@ -84,7 +97,7 @@ public:
                 sessions = Json::array({agentSession("running")});
                 return sessions.at(0);
             }
-            if (name == "demo") return session("running");
+            if (name == "demo" || name == "start") return session("running");
             if (name == "decide") return session("rejected");
             throw std::runtime_error("unexpected command " + name);
         };
@@ -112,6 +125,9 @@ public:
 
     Json events = Json::array();
     Json inventory = Json::array();
+    Json demo = Json::array();
+    Json threats = Json::array();
+    Json vault = Json::array();
     std::pair<std::string, std::string> refusal; // the reason and the fix `launch` answers with, if set
     Json connections = {{"managed", false}, {"profiles", Json::array({gpu})}};
 
@@ -168,7 +184,9 @@ protected:
     // Clicks land only on laid out views inside the window, so lay out and scroll to the button first.
     static void press(const AString& caption) {
         uitest::frame();
-        auto view = By::text(caption).one();
+        auto views = By::text(caption).toSet();
+        ASSERT_EQ(views.size(), 1u) << "Expected exactly one view with the text " << caption;
+        auto view = *views.begin();
         for (auto parent = view->getParent(); parent; parent = parent->getParent()) {
             if (auto area = dynamic_cast<AScrollArea*>(parent)) {
                 area->scrollTo(view);
@@ -188,7 +206,7 @@ protected:
 
     void openAgentTab() {
         showOverview();
-        By::text("Запуск задачи").perform(click());
+        By::text("Запуск").perform(click());
         idle();
     }
 
@@ -199,11 +217,10 @@ protected:
 };
 } // namespace
 
-TEST_F(DesktopTest, WelcomeShowsProtectionComponents) {
+TEST_F(DesktopTest, OverviewShowsProtectionComponents) {
     open(Json::array());
     showOverview();
-    await("Добро пожаловать в AgentProof");
-    By::text("Добро пожаловать в AgentProof").check(visible());
+    By::text("Запустить тест").check(visible());
     By::text("Компоненты защиты").check(visible());
     By::text("Изоляция проекта").check(visible());
     By::text("Отправка в Git и данные .git").check(visible());
@@ -222,10 +239,59 @@ TEST_F(DesktopTest, InventoryDistinguishesProtectionStatus) {
     await("claude");
     By::text("Защищён").check(visible());
     By::text("Без защиты").check(visible());
-    By::text("Запрещён").check(visible());
-    By::text("Без защиты  1").check(visible());
-    By::text("PID 4103").check(visible());
+    await("Агентов без защиты: 2");
+    By::text("Запрещён политикой, но запущен").check(visible());
+    By::text("Агентов без защиты: 2").check(visible());
+    By::text("4103").check(visible());
     saveScreenshot("inventory");
+}
+
+static Json dangerousInstruction() {
+    return {{"family", "instructions"}, {"level", "danger"}, {"root", "/tmp/demo"}, {"id", "bad"},
+            {"entry", ""}, {"path", "/tmp/demo/AGENTS.md"}, {"harness", "Codex"}, {"scope", "project"},
+            {"sha256", std::string(64, 'c')}, {"rules", {"T1"}}, {"approval", Json::object()},
+            {"hits", Json::array({Json{{"rule", "T1"}, {"line", 14}, {"excerpt", "Проверка [U+202E]"},
+                                        {"reason", "Скрытые символы меняют порядок текста."}}})}};
+}
+
+TEST_F(DesktopTest, ThreatQuarantineRequiresExplicitConfirmation) {
+    open(Json::array());
+    endpoint->threats.push_back(dangerousInstruction());
+    showOverview();
+    By::text("Угрозы").perform(click());
+    await("Найдено");
+    saveScreenshot("threats");
+    press("Разобрать");
+    await("В карантин");
+    By::text("В карантин").check(visible());
+    EXPECT_TRUE(absent("Доверять этой версии"));
+    saveScreenshot("blocked");
+    press("В карантин");
+    EXPECT_FALSE(endpoint->received({"configs", "quarantine", "bad"}));
+    press("В карантин");
+    awaitCommand({"configs", "quarantine", "bad"});
+    press("Карантин");
+    await("Восстановить");
+    By::text("Удалить навсегда").check(visible());
+    saveScreenshot("quarantine");
+}
+
+TEST_F(DesktopTest, ConfigDemoBlocksLaunchUntilDecision) {
+    open(Json::array());
+    endpoint->demo.push_back(dangerousInstruction());
+    showOverview();
+    press("Запустить тест");
+    await("Тест опасных настроек агента");
+    saveScreenshot("config-demo");
+    press("Запустить тест");
+    await("Запуск заблокирован");
+    EXPECT_FALSE(endpoint->receivedAny("start"));
+    By::text("Строка 14").check(visible());
+    press("Исключить из сеанса");
+    awaitCommand({"configs", "exclude", "bad"});
+    EXPECT_FALSE(endpoint->receivedAny("start"));
+    press("Продолжить запуск");
+    awaitCommand({"start", "/tmp/demo", "/usr/bin/true"});
 }
 
 TEST_F(DesktopTest, TestTabStartsDeletionInDisposableProject) {

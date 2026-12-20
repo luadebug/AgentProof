@@ -7,6 +7,7 @@
 namespace agent {
 using Args = std::vector<std::string>;
 std::filesystem::path executable(const std::string& name);
+nlohmann::json helper(const std::string& script, const Args& args, int input = -1);
 nlohmann::json broker(const Args& args);
 nlohmann::json inventory(const std::filesystem::path& storage);
 nlohmann::json terminal(const Args& args);

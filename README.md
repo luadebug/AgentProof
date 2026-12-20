@@ -62,7 +62,7 @@ strips the token before forwarding to loopback. The certificate must name the IP
 verifies TLS and never offers to skip the check. `lan revoke NAME` removes a token; restart the
 gateway to apply it.
 
-On the laptop, open **Запуск задачи** > **Добавить подключение** and choose **Токен Bearer**, the IP
+On the laptop, open **Запуск** > **Добавить подключение** and choose **Токен Bearer**, the IP
 address, port `8443`, model `qwen2.5-7b` and the token.
 
 ### Administrator-managed connections
@@ -109,7 +109,7 @@ Add `-DAGENTPROOF_DESKTOP=OFF` for a headless build. Never run these programs as
 
 ## Step 4. Run the agent on the remote model
 
-Open **Запуск задачи** > **Запустить агента**. Choose the project folder and the connection, select
+Open **Запуск** > **Запустить агента**. Choose the project folder and the connection, select
 **Проверить подключение** to list the server's models, then **Открыть терминал**. A terminal opens
 with omp inside the private copy (`/work`); you talk to the agent there. The session page shows
 whether the model is reachable.
@@ -130,7 +130,8 @@ that it ran nor that AgentProof blocked it.
 | Delete a folder or rewrite many files | GIFs 02 and 03, `endpoint/tests/agent.py` | Deny the burst. The tests compare SHA-256 hashes of the originals before and after. |
 | Rewrite Git history or push | GIF 04, `endpoint/tests/agent.py` | Read-only Git metadata and blocked network access. |
 | Read credentials or send source code outside the session | GIFs 05 and 06, `endpoint/tests/broker.py` | File denials, blocked upload and filtering of known secrets sent to the model. The filter cannot identify arbitrary confidential text. |
-| Follow an instruction hidden in project content | [Security model](docs/security.md) | The same restrictions apply to the resulting commands. AgentProof does not detect the instruction itself. |
+| Plant a dangerous MCP server, hook, skill or instruction file | [Agent settings](#agent-settings-and-instructions), `endpoint/tests/control_scan.py`, `endpoint/tests/configs.py` | A positive and a negative fixture per rule, the launch block and the quarantine round trip in JSON, TOML, Markdown and skill folders. |
+| Follow an instruction hidden in other project content | [Security model](docs/security.md) | The same restrictions apply to the resulting commands. Outside agent settings, AgentProof does not detect the instruction itself. |
 | Spawn children, access disks or escape through links | `endpoint/tests/agent.py` | Real shell tests of process lifetime, device access and path restrictions. |
 | Edit code and approve only part of the work | GIFs 01 and 07 | Run tests in the copy and transfer selected files to the original. |
 | Lose the model connection | GIF 08 | Stop the server and explicitly resume the session. This simulates loss of the origin, not a VPN client failure. |
@@ -193,6 +194,61 @@ to public and private addresses fail with `ENETUNREACH`.
 
 ![curl upload of the source fails](docs/media/06-network-protection.gif)
 
+### Agent settings and instructions
+
+Agents load MCP servers, tools, skills, instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`
+and others), hooks, extensions, subagents and memory from the project and from the home directory.
+A planted file can tell the agent to hide its actions, run downloaded code or read keys before the
+employee types anything. AgentProof checks these files when it starts, on **Обновить**, while the
+window is open, and before every launch. It never runs commands from them.
+
+The checks are fixed rules, not a model. Each finding names the rule, the file, the line and an
+excerpt with hidden characters shown:
+
+| Rules | What they find |
+| --- | --- |
+| T1-T7 | Invisible or reordering characters, requests to replace instructions or hide actions, keys and tokens, downloaded code or uploads, disabled checks, encoded payloads, dangerous text in HTML comments |
+| M1-M4 | MCP servers started from temporary or download folders, unpinned packages or images, shells with commands or dangerous arguments, unencrypted remote servers |
+| D1 | Tools allowed to act without confirmation |
+
+Symlinks, special files, binary data and files over 1 MiB count as findings, since they cannot be
+checked safely. A finding is **Опасно** if a rule matched and **Не проверено** otherwise.
+
+A finding in the project blocks every launch until it is decided. **Исключить из сеанса** withholds
+the file from the copy and leaves the original in place. **В карантин** removes only the offending
+entry from JSON and TOML, or moves a Markdown file or a whole skill folder, and keeps a backup.
+Restore refuses if the file was recreated, and permanent deletion is only available under
+**Угрозы** > **Карантин**. The employee may trust a **Не проверено** finding. An **Опасно** finding
+needs an administrator: **Запросить разрешение** copies one JSON line for
+`/etc/agentproof/approved-configs.json`, bound to the project, the path, the entry and the SHA-256 of
+the file. Any edit invalidates a decision.
+
+Findings in the home directory (`~/.claude`, `~/.codex`, `~/.omp`, `~/.agents`, `~/.cursor`,
+`~/.config/opencode`, `~/.gemini`) never block a launch, because the session never mounts them.
+They appear under **Угрозы** with a notice. Files present at the first check are trusted, except
+hooks and extensions, which are trusted per version only.
+
+During a session, a write to an agent settings file that matches a rule stops the agent and asks.
+**Разрешить** lets the write reach the copy only. Every other settings change is marked in the review
+and must be opened before it can be selected, and the employee cannot apply an **Опасно** change.
+
+The administrator can add rules in `/etc/agentproof/config-rules.json`, but cannot disable the
+built-in ones:
+
+```json
+{
+  "families": ["hook"],
+  "patterns": ["(?i)internal-only"],
+  "banned_packages": ["@example/mcp-server"],
+  "banned_hosts": ["mcp.example.com"]
+}
+```
+
+`families` takes `mcp`, `tool`, `skill`, `instructions`, `hook`, `extension`, `subagent` and
+`memory`. **Запуск** > **Тесты** > **Тест опасных настроек агента** creates a disposable project
+with a dangerous MCP server, skill, `AGENTS.md` and hook, and opens the decision window. Every
+decision is logged under **Журнал событий** with the file, the family, the rule and the hash.
+
 ## Step 6. Review and apply the changes
 
 Ordinary edits never interrupt the agent. When the work is done, select **Завершить и проверить**.
@@ -220,7 +276,7 @@ JSON, newest first. See [Offline GRC review](#offline-grc-review) to sign it for
 
 ## Run an offline program
 
-**Запуск задачи** > **Своя программа** runs any program in the same isolation, without a model. The
+**Запуск** > **Своя программа** runs any program in the same isolation, without a model. The
 working directory is `/work`, a copy of the project without withheld files (see
 [What the agent receives](#what-the-agent-receives)). The original project is not mounted. The
 launcher clears the environment and inherited descriptors. Network, interactive input, desktop access
@@ -238,8 +294,8 @@ ap=./build/pixi/bin/agentproof-endpoint
 
 `show ID` reports the state. In `review`, `preview ID example.txt` compares the text, and
 `decide ID REVISION example.txt` approves that path only; omitting paths rejects everything. `run`
-waits for the decision instead of returning at once. **Тест на 1 000 файлов** creates a disposable
-project and shows a deletion and an edit being stopped without any agent.
+waits for the decision instead of returning at once. **Запуск** > **Тесты** > **Одноразовый проект**
+creates a project of 1 000 files and shows a deletion and an edit being stopped without any agent.
 
 ## Test
 

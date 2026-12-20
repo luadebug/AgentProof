@@ -1,5 +1,6 @@
 #include "supervisor.hpp"
 #include "agent.hpp"
+#include "configs.hpp"
 #include "linux.hpp"
 #include "resources.hpp"
 #include "tools.hpp"
@@ -123,13 +124,14 @@ void record(json& doc, const json& events) {
         const bool decided = e.at("action") == "intervention" && !e.value("automatic", true);
         event(doc, e.at("action"), e.at("outcome"), e.at("path"), decided);
         auto& last = doc["history"].back();
-        for (const char* key : {"count", "kind", "automatic"})
+        for (const char* key : {"count", "kind", "automatic", "scope", "root", "entry", "family", "sha256", "rules"})
             if (e.contains(key)) last[key] = e.at(key);
     }
 }
 
 // Seal the private workspace as an ordinary review proposal.
-void seal(const fs::path& dir, json& doc, const json& rules) {
+void seal(const fs::path& dir, json& doc, json rules) {
+    if (doc.contains("excluded")) configs::include_exclusions(rules, doc.at("excluded"));
     fs::remove_all(dir / "staged");
     fs::create_directory(dir / "staged");
     tree::snapshot(dir / "workspace", dir / "staged");
@@ -150,8 +152,9 @@ json wait_for(const fs::path& dir, const char* signal_file) {
 
 json create(const fs::path& home, const Args& args) {
     require(args.size() >= 3, "Expected ABSOLUTE_PROJECT PROFILE_ID|- [ABSOLUTE_EXECUTABLE ARGUMENTS]");
-    const auto rules = policy(home);
+    auto rules = policy(home);
     const auto root = project(home, args[1]);
+    configs::preflight(home, root, rules);
     const bool custom = args.size() > 3;
     const string profile = args[2] == "-" ? "" : args[2];
     require(!profile.empty() || custom, "Choose an approved inference connection");
@@ -178,16 +181,7 @@ json create(const fs::path& home, const Args& args) {
             agent::validate_profile(profile, dir / "profile.json");
             model = load(dir / "profile.json").at("model");
         }
-        fs::create_directory(dir / "workspace");
-        // Credentials and administrator exclusions are fingerprinted but never copied.
-        auto baseline = tree::snapshot(root, dir / "workspace", false, &rules);
-        const auto& entries = baseline.at("entries");
-        for (const auto& [name, entry] : entries.items()) {
-            if (!name.ends_with("/HEAD")) continue;
-            auto folder = fs::path(name).parent_path();
-            require(folder.filename() == ".git" || !entries.contains((folder / "refs").native()) ||
-                    !entries.contains((folder / "objects").native()), "Nested bare Git repository is not a project");
-        }
+        auto baseline = configs::snapshot(home, root, dir / "workspace", rules);
         save(dir / "baseline.json", baseline);
         for (const char* name : {"home", "home-mnt", "mnt"}) fs::create_directory(dir / name);
         write_text(dir / "passwd", "agent:x:" + std::to_string(getuid()) + ":" + std::to_string(getgid()) +
@@ -197,6 +191,7 @@ json create(const fs::path& home, const Args& args) {
         json doc{{"id", id}, {"agent", custom ? executable.filename().string() : "omp"},
                  {"executable", executable}, {"interactive", true}, {"demo", ""}, {"project", root.string()},
                  {"profile", profile}, {"model", model}, {"connection", "disconnected"},
+                 {"backend", rules.at("backend")}, {"excluded", rules.at("exclude")},
                  {"created", now()}, {"owner", getuid()}, {"policy", rules["version"]}, {"state", "starting"},
                  {"committed", json::array()}, {"pending", json::array()}, {"uncertain", ""}, {"denied", false},
                  {"message", ""}, {"revision", ""}, {"changes", json::array()}, {"history", json::array()}};
@@ -223,7 +218,9 @@ json attach(const fs::path& home, const fs::path& dir) {
     require(doc.value("interactive", false) && (doc["state"] == "starting" || doc["state"] == "paused"),
             "Session cannot be resumed");
     const bool resumed = doc["state"] == "paused";
-    const auto rules = policy(home);
+    auto rules = policy(home);
+    configs::resume(dir, doc, rules);
+    doc["excluded"] = rules.at("exclude");
     doc["policy"] = rules["version"];
     doc["backend"] = rules["backend"];
     for (const char* name : {"finish", "cancel", "decision"}) fs::remove(dir / name);
@@ -347,19 +344,25 @@ json attach(const fs::path& home, const fs::path& dir) {
             if (fs::exists(dir / "decision")) {
                 try {
                     const auto decision = load(dir / "decision");
-                    filesystem->decide(decision.at("revision").get<string>(), decision.at("allow").get<bool>());
+                    const auto& revision = decision.at("revision").get_ref<const string&>();
+                    const bool allow = decision.at("allow").get<bool>();
+                    if (!filesystem->decide(revision, allow)) private_home->decide(revision, allow);
                 } catch (const std::exception&) {
                 }
                 fs::remove(dir / "decision");
             }
             bool dirty = false;
-            if (auto prompt = filesystem->prompt()) {
+            auto prompt = filesystem->prompt();
+            auto home_prompt = private_home->prompt();
+            if (!prompt || (home_prompt && shown == home_prompt->revision)) prompt = std::move(home_prompt);
+            if (prompt) {
                 if (shown != prompt->revision || shown_count != prompt->count) {
                     shown = prompt->revision;
                     shown_count = prompt->count;
                     doc["state"] = "intervention";
                     doc["intervention"] = {{"kind", prompt->kind}, {"paths", prompt->paths},
-                                           {"count", prompt->count}, {"revision", prompt->revision}};
+                                           {"count", prompt->count}, {"revision", prompt->revision},
+                                           {"findings", std::move(prompt->findings)}};
                     dirty = true;
                 }
             } else if (doc["state"] == "intervention") {
@@ -368,14 +371,18 @@ json attach(const fs::path& home, const fs::path& dir) {
                 doc.erase("intervention");
                 dirty = true;
             }
-            auto events = filesystem->drain();
-            if (!events.empty()) {
-                record(doc, events);
-                dirty = true;
+            for (auto* source : {&*filesystem, &*private_home}) {
+                auto events = source->drain();
+                if (!events.empty()) {
+                    record(doc, events);
+                    dirty = true;
+                }
             }
             if (dirty) save(file, doc);
         }
         if (child > 0) {
+            filesystem->close();
+            private_home->close();
             kill(child, SIGKILL);
             while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
         }
@@ -383,9 +390,10 @@ json attach(const fs::path& home, const fs::path& dir) {
         if (started)
             doc["runtime"] = std::chrono::duration<double>(spent + (std::chrono::steady_clock::now() - began)).count();
         if (channel[0] >= 0) close(channel[0]);
-        if (filesystem) {
-            filesystem->close();
-            pending_events = filesystem->drain();
+        for (auto* source : {&filesystem, &private_home}) {
+            if (!*source) continue;
+            (*source)->close();
+            for (auto& e : (*source)->drain()) pending_events.push_back(std::move(e));
         }
     }
     record(doc, pending_events);

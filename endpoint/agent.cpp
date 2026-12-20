@@ -29,21 +29,33 @@ fs::path bin() { return state::program().parent_path(); }
     _exit(126);
 }
 
-json helper(const std::string& script, const Args& args) {
+} // namespace
+
+json helper(const std::string& script, const Args& args, int input) {
+    // FUSE workers invoke this while other threads are running. Prepare everything
+    // before fork so that the child only needs async-signal-safe operations.
+    Args command{"/usr/bin/python3", "-I", bin()/script};
+    command.insert(command.end(), args.begin(), args.end());
+    std::vector<char*> argv, env;
+    for (auto& arg : command) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    for (char** e = environ; *e; ++e)
+        if (!std::string_view(*e).starts_with("LD_LIBRARY_PATH=")) env.push_back(*e);
+    env.push_back(nullptr);
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC)) throw std::runtime_error("Cannot open helper channel");
     pid_t pid = fork();
     if (pid == 0) {
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(125);
-        Args command{"/usr/bin/python3", "-I", bin()/script};
-        command.insert(command.end(), args.begin(), args.end());
-        exec(std::move(command));
+        if ((input >= 0 && dup2(input, STDIN_FILENO) < 0) ||
+            dup2(pipefd[1], STDOUT_FILENO) < 0 || close_range(3, ~0U, 0)) _exit(125);
+        execve(argv.front(), argv.data(), env.data());
+        _exit(126);
     }
     close(pipefd[1]);
     std::string reply;
     char buf[4096];
     if (pid > 0) {
-        while (reply.size() < 1024*1024) {
+        while (reply.size() < 32*1024*1024) {
             auto n = read(pipefd[0], buf, sizeof buf);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
@@ -59,6 +71,7 @@ json helper(const std::string& script, const Args& args) {
     return value;
 }
 
+namespace {
 void terminate(int pid) {
     if (pid <= 0) return;
     kill(pid, SIGKILL);

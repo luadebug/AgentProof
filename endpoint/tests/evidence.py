@@ -102,6 +102,15 @@ class EvidenceTests(unittest.TestCase):
             self.cli('export', '--private-key', self.private, '--output', self.bundle, data=data, ok=False)
         self.assertFalse(self.bundle.exists())
 
+    def test_configuration_audit_retains_hash_not_paths(self):
+        data = event('trust', 'trust', session='config', policy='config', scope='project', reviewer=1000,
+                     root='/private', path='/private/AGENTS.md', entry='/private/server',
+                     family='instructions', sha256='d' * 64, rules=[])
+        self.export([data])
+        self.assertNotIn('/private', self.bundle.read_text())
+        self.assertIn('d' * 64, self.bundle.read_text())
+        self.assertEqual(self.verify()['outcomes']['trust.trust'], 1)
+
     def test_optional_counts_and_mixed_policies(self):
         events = [event('session', 'conflict', reviewer=1000),
                   event('review', 'selected', selected=2, rejected=3, reviewer=1000),

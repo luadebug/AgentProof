@@ -80,7 +80,8 @@ Json invoke(Command args, std::string input) {
     }
     if (reply.is_discarded()) throw std::runtime_error("Invalid JSON: agentproof-endpoint");
     if (reply.contains("error")) throw Refusal(reply.at("error").get<std::string>(), reply.value("fix", ""));
-    if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !reply.contains("state"))) {
+    if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !reply.contains("state") &&
+                              !(WEXITSTATUS(status) == 3 && reply.value("blocked", false)))) {
         throw std::runtime_error("agentproof-endpoint: exit failure");
     }
     return reply;

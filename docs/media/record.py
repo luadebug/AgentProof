@@ -34,6 +34,19 @@ FPS = 6
 FAST = 8
 
 
+def solid_blue(pixels):
+    """Index of the middle of the first run of 20 or more accent-blue PIXELS, or None."""
+    run = 0
+    for i, (red, _, blue) in enumerate([*pixels, (0, 0, 0)]):
+        if blue - red > 160:
+            run += 1
+        elif run >= 20:
+            return i - run + run // 2
+        else:
+            run = 0
+    return None
+
+
 class Recorder:
     def __init__(self, name, profile, work):
         self.name, self.profile, self.work = name, profile, work
@@ -191,12 +204,16 @@ class Recorder:
     def sessions(self):
         return self.endpoint('list')
 
-    def launch_ready(self):
-        # Discovery moves the enabled blue button below the results. A separate broker
-        # probe can finish before the window has rendered that change.
-        x, y = DESKTOP[:2]
-        red, _, blue = self.screen.grab(dict(left=x + 300, top=y + 514, width=1, height=1)).pixel(0, 0)
-        return blue - red > 160
+    def primary(self, x, top):
+        """Centre y of the enabled primary button crossed by column X below TOP of the main window, or None.
+
+        Only primary buttons are solid accent blue for 20 px or more: links and checkboxes are
+        shorter, disabled buttons paler. X must miss the caption, whose white glyphs split the run."""
+        origin = self.origin(self.main)
+        height = DESKTOP[3] - top
+        column = self.screen.grab(dict(left=x - origin.x, top=top - origin.y, width=1, height=height))
+        centre = solid_blue([column.pixel(0, i) for i in range(height)])
+        return None if centre is None else top + centre
 
     def models(self):
         """Models the profile's server offers now; none while it is unreachable."""
@@ -308,14 +325,16 @@ class Recorder:
 
 def launch(r, project, prompt):
     """Start a protected omp session from the desktop and give omp its first task in the terminal."""
-    r.click(123, 167)                   # Запуск задачи
-    r.click(339, 111)                   # Запустить агента
-    r.click(535, 272)                   # Папка проекта
+    r.click(74, 118)                    # Запуск
+    r.click(297, 92)                    # Запустить агента
+    r.click(531, 225)                   # Папка проекта
     r.type(str(project), delay=0.02)
-    r.click(384, 424, pause=0.5)        # Проверить подключение
-    r.wait(r.launch_ready, 60, what='the enabled terminal button below the model list')
+    r.click(324, 371, pause=0.5)        # Проверить подключение
+    # Discovery lists the models and moves the button below them, out of its first place at y 397-427.
+    # A separate broker probe can finish before the window has rendered that change.
+    button = r.wait(lambda: r.primary(237, 432), 60, what='the enabled terminal button below the model list')
     time.sleep(1)
-    r.click(364, 514, pause=0.5)        # Открыть терминал
+    r.click(304, button, pause=0.5)     # Открыть терминал
     terminal = r.place('AgentProof | omp', TERMINAL)
     r.session({'running'}, 60, fast=False)
     time.sleep(6)
@@ -332,8 +351,8 @@ def intervene(r, decision):
     prompt = r.wait(pending, 300, fast=True, what='an intervention')
     time.sleep(2.5)
     dialog = r.dialog()
-    bottom = dialog.get_geometry().height - 35
-    r.click(268 if decision == 'deny' else 456, bottom, window=dialog, pause=1.5)
+    bottom = dialog.get_geometry().height - 34
+    r.click(279 if decision == 'deny' else 460, bottom, window=dialog, pause=1.5)
     return prompt
 
 
@@ -425,12 +444,22 @@ def s06_network_protection(r):
     time.sleep(3)
 
 
+def press(r, x, scan, what, pause):
+    """Click the primary button crossed by column SCAN, wherever the rows above it leave it."""
+    y = r.wait(lambda: r.primary(scan, 110), 30, what=what)
+    r.click(x, y, pause=pause)
+
+
+def finish(r):
+    press(r, 300, 237, 'Завершить и проверить', pause=2)
+
+
 def review(r):
     """Finish the session from its page and open the change list."""
-    r.click(381, 299, pause=2)          # Завершить и проверить
+    finish(r)
     r.session({'review'}, 60, fast=False)
     dialog = r.dialog()
-    r.click(526, dialog.get_geometry().height - 34, window=dialog, pause=2)   # Разрешить…
+    r.click(536, dialog.get_geometry().height - 34, window=dialog, pause=2)   # Разрешить…
 
 
 @scenario
@@ -440,9 +469,9 @@ def s07_selective_approval(r):
     r.answered()
     time.sleep(2)
     review(r)
-    r.click(295, 410, pause=1.5)        # src/calc.py
-    r.click(808, 286, pause=2.5)        # Применить выбранные
-    r.click(819, 270, pause=1)          # Перенести в оригинал
+    r.click(239, 349, pause=1.5)        # src/calc.py, the first row of the expanded edit group
+    press(r, 839, 922, 'Применить выбранные', pause=2.5)
+    press(r, 843, 922, 'Перенести в оригинал', pause=1)
     r.session({'applied'}, 60, fast=False)
     if 'def multiply(' not in (APP / 'src/calc.py').read_text() or (APP / 'NOTES.md').exists():
         raise SystemExit('Selective approval did not apply only the calculator change')
@@ -460,7 +489,7 @@ def s08_session_recovery(r):
     time.sleep(3)
     subprocess.run(r.options.start_server, shell=True, check=True)
     r.wait(r.models, 300, fast=True, what='the model server')
-    r.click(344, 327, pause=0.5)        # Продолжить
+    press(r, 284, 237, 'Продолжить', pause=0.5)
     terminal = r.place('AgentProof | omp', TERMINAL)
     r.session({'running'}, 60, fast=False)
     time.sleep(6)
@@ -476,10 +505,10 @@ def s09_security_audit(r):
     intervene(r, 'deny')
     r.answered()
     time.sleep(2)
-    r.click(381, 299, pause=2)          # Завершить и проверить
+    finish(r)
     r.session({'review'}, 60, fast=False)
     time.sleep(2)
-    r.click(128, 256, pause=5)          # Журнал событий
+    r.click(107, 223, pause=5)          # Журнал событий
 
 
 def main():

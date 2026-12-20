@@ -15,10 +15,11 @@
 
 namespace workspace {
 struct Prompt {
-    std::string kind; // "delete" or "rewrite"
+    std::string kind; // "delete", "rewrite" or "instructions"
     std::vector<std::string> paths;
     std::size_t count;
     std::string revision;
+    nlohmann::json findings;
 };
 
 // Bytes the agent may keep across its private copy and private home. Each file
@@ -40,7 +41,11 @@ public:
     Filesystem(const std::filesystem::path& backing, const std::filesystem::path& original,
                const nlohmann::json& entries, const std::filesystem::path& mountpoint, bool ask,
                const nlohmann::json& rules, std::shared_ptr<Quota> quota);
-    // The agent's private home: no originals and no project rules, only the shared quota.
+    // A detached command has no live reviewer. Only enforce withholding here;
+    // the same sealed proposal and control review still gate publication.
+    Filesystem(const std::filesystem::path& backing, const std::filesystem::path& mountpoint,
+               const nlohmann::json& rules, std::shared_ptr<Quota> quota);
+    // The private home shares the quota and instruction gate, but has no project originals.
     Filesystem(const std::filesystem::path& backing, const std::filesystem::path& mountpoint,
                std::shared_ptr<Quota> quota);
     Filesystem(const Filesystem&) = delete;

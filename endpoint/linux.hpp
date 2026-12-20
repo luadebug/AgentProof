@@ -15,11 +15,7 @@ struct Job {
     std::string folder;
     nlohmann::json rules; // The effective protection policy.
 };
-struct Snapshot {
-    nlohmann::json baseline;
-    nlohmann::json proposal;
-};
-Snapshot run(const Job& job, const std::function<void()>& ready);
+nlohmann::json run(const Job& job, const std::function<void()>& ready);
 
 // Isolation this host cannot provide. The session does not start; nothing falls back to a
 // weaker tier.
