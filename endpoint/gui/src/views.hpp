@@ -171,4 +171,9 @@ inline _<AButton> button(const std::string& value, std::function<void()> action,
 }
 
 inline auto space() { return _new<ASpacerExpanding>(); }
+
+// A row stretches its children to its height; this keeps a view at its own height, at the top.
+inline Box top(_<AView> view) {
+    return container<AVerticalLayout>({std::move(view), space()});
+}
 } // namespace desktop::ui

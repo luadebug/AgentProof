@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -137,6 +138,7 @@ inline constexpr char gitMetadata[] = "Изменение служебных д�
 inline constexpr char gitLocked[] = "Изменения .git нельзя перенести: они могут изменить ветку, настройки или обработчики Git.";
 inline constexpr char launchFailed[] = "Задача не выполнена";
 inline constexpr char terminalFailed[] = "Не удалось открыть терминал с агентом.";
+inline constexpr char startFailed[] = "Не удалось запустить агента. ";
 inline constexpr char refresh[] = "Обновить";
 inline constexpr char loading[] = "Получаем данные…";
 inline constexpr char wait[] = "Выполняется…";
@@ -247,6 +249,19 @@ inline std::string intervention(std::string_view code) {
     return unknown + std::string(code);
 }
 
+inline constexpr char firstFile[] = "Первый файл";
+
+// What one decision covers; the numbers are the endpoint's burst rules (endpoint/workspace.cpp).
+inline std::string series(std::string_view kind) {
+    if (kind == "delete")
+        return "Программы вроде rm -rf удаляют файлы по одному, поэтому агент остановлен на первом. Решение "
+               "действует на всю серию удалений, пока между ними нет паузы в 2 секунды.";
+    if (kind == "rewrite")
+        return "Агент уже изменил 20 файлов меньше чем за 10 секунд. Решение действует на всю серию изменений, "
+               "пока между ними нет паузы в 2 секунды. Запрет вернёт изменённые файлы к оригиналам.";
+    return {};
+}
+
 inline constexpr char noChanges[] = "Изменений нет";
 
 inline std::string event(std::string_view code) {
@@ -286,8 +301,8 @@ inline std::string event(std::string_view code) {
     return kind(code);
 }
 
-// The endpoint writes English session messages; known ones are shown in Russian, the rest as is.
-inline std::string message(std::string_view text) {
+// The endpoint writes English session messages; known ones have a complete Russian sentence.
+inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
     if (text == "Sandbox, resource limit or Landlock setup failed before execution")
         return "Не удалось подготовить изоляцию, агент не запущен.";
@@ -310,6 +325,11 @@ inline std::string message(std::string_view text) {
         return "Каталог инструментов из политики отклонён: " + std::string(text);
     if (text.starts_with("Controller unavailable"))
         return "Контроллер сеанса недоступен. Проверьте незавершённые операции перед новым запуском.";
-    return std::string(text);
+    return std::nullopt;
+}
+
+// Known messages in Russian, the rest as is.
+inline std::string message(std::string_view text) {
+    return known(text).value_or(std::string(text));
 }
 } // namespace desktop::ru

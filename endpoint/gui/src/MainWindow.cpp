@@ -83,13 +83,17 @@ AColor stateColor(const string& code) {
 // What an agent stopped on: the operation, the number of files and up to `limit` of the sample paths.
 void interventionDetails(const Box& box, const Json& intervention, std::size_t limit) {
     const auto count = intervention.at("count").get<std::size_t>();
-    box->addView(row({heading(ru::attempted + ru::intervention(field(intervention, "kind")), 15_dp, amber), space(),
-                      label(ru::affected + ru::count(count))}));
-    box->addView(label(ru::samples, 13_dp, muted, true));
+    const auto& kind = field(intervention, "kind");
+    auto title = row({heading(ru::attempted + ru::intervention(kind), 15_dp, amber), space()});
+    // Programs such as `rm -rf` wait on their first file, so a count of one says nothing about the scope.
+    if (count > 1) title->addView(label(ru::affected + ru::count(count)));
+    box->addView(title);
+    box->addView(label(count > 1 ? ru::samples : ru::firstFile, 13_dp, muted, true));
     const auto& paths = intervention.at("paths");
     const auto shown = std::min(limit, paths.size());
     for (std::size_t i = 0; i < shown; ++i) box->addView(detail(paths.at(i).get_ref<const string&>()));
     if (count > shown) box->addView(label(ru::more + ru::count(count - shown), 13_dp, muted));
+    box->addView(text(ru::series(kind), muted, 13_dp));
 }
 
 struct Review {
@@ -209,10 +213,10 @@ private:
         if (!failure.empty()) {
             auto message = detail(failure, red);
             message->addAssName("#failure");
-            notices->addView(row({message, button(ru::close, [this] {
+            notices->addView(row({message, top(button(ru::close, [this] {
                 failure.clear();
                 notice();
-            })}));
+            }))}));
         }
     }
 
@@ -273,7 +277,9 @@ private:
             try {
                 receive(operation.get());
             } catch (const std::exception& e) {
-                failure = hidden ? message : message + ru::message(e.what());
+                // A known endpoint message is a complete sentence; the generic hint goes only before unknown ones.
+                const auto known = hidden ? std::nullopt : ru::known(e.what());
+                failure = hidden ? message : known ? *known : message + e.what();
                 if (const auto* refusal = dynamic_cast<const Refusal*>(&e); refusal && !hidden && !refusal->fix.empty())
                     failure += string("\n") + ru::hostFix + refusal->fix;
                 notice();
@@ -415,7 +421,7 @@ private:
             launchedId = field(result, "id");
             returnPage = Page::sessions;
             openSession(launchedId);
-        });
+        }, {}, ru::startFailed);
     }
 
     void sessionCommand(Command command, bool open = true) {

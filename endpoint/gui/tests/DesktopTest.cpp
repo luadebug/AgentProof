@@ -342,6 +342,21 @@ TEST_F(DesktopTest, InterventionDialogAsksBeforeDangerousOperation) {
     awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
 }
 
+TEST_F(DesktopTest, InterventionOnFirstFileShowsNoMisleadingCount) {
+    // `rm -rf` deletes one file at a time and waits on the first, so the endpoint reports a count of one.
+    auto stopped = agentSession("intervention");
+    stopped["intervention"] = {
+        {"kind", "delete"}, {"paths", {"src/deep/nested/file.cpp"}}, {"count", 1}, {"revision", "c0ffee"},
+    };
+    open(Json::array({stopped}));
+    show();
+    await("Разрешить в изолированной копии");
+    By::text("Первый файл").check(visible());
+    EXPECT_TRUE(absent("Файлов: 1"));
+    EXPECT_TRUE(absent("Примеры путей"));
+    saveScreenshot("first-file");
+}
+
 TEST_F(DesktopTest, PausedSessionResumesOrFinishes) {
     // The endpoint's English reason; the screenshot shows its Russian text (wrapped AText is not matchable).
     auto paused = agentSession("paused");
