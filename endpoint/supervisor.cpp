@@ -1,11 +1,13 @@
 #include "supervisor.hpp"
 #include "agent.hpp"
+#include "resources.hpp"
 #include "tree.hpp"
 #include "workspace.hpp"
 
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <linux/landlock.h>
@@ -14,10 +16,12 @@
 #include <sched.h>
 #include <stdexcept>
 #include <sys/mount.h>
-#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
+#include <termios.h>
 #include <thread>
 #include <unistd.h>
 
@@ -63,21 +67,24 @@ bool active(const fs::path& dir) {
     return !probe.held;
 }
 
-std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) {
+string terminal() {
     const char* term = getenv("TERM");
-    string terminal = term && *term && string(term).find_first_not_of(
+    return term && *term && string(term).find_first_not_of(
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == string::npos ? term : "xterm-256color";
+}
+
+std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) {
     std::vector<string> args{BWRAP, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv",
         "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
-        "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", terminal, "--setenv", "COLORTERM", "truecolor",
+        "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", terminal(), "--setenv", "COLORTERM", "truecolor",
         // No Git transport, not even file://; the network namespace holds only loopback.
         "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_TERMINAL_PROMPT", "0",
         "--setenv", "GIT_OPTIONAL_LOCKS", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
         "--ro-bind", dir / "passwd", "/etc/passwd",
         "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/tmp",
-        "--bind", dir / "home", "/home/agent",
+        "--bind", dir / "home-mnt", "/home/agent",
         "--bind", dir / "mnt", "/work", "--chdir", "/work",
         "--ro-bind", bin() / "agentproof-guard", "/guard",
         "--ro-bind", bin() / "launch.py", "/launch.py", "--ro-bind", bin() / "bridge.py", "/bridge.py",
@@ -91,25 +98,20 @@ std::vector<string> sandbox(const fs::path& dir, const json& doc, bool resumed) 
     return args;
 }
 
-pid_t spawn(std::vector<string> args, int handshake) {
-    std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-    const pid_t parent = getpid();
-    const pid_t child = fork();
-    check(child >= 0, "Sandbox launcher");
-    if (!child) {
-        // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent || dup2(handshake, 3) != 3 ||
-            close_range(4, ~0U, 0))
-            _exit(125);
-        for (int s : {SIGINT, SIGQUIT, SIGTSTP}) signal(s, SIG_DFL);
-        char path[] = "PATH=/usr/bin:/bin";
-        char* env[] = {path, nullptr};
-        execve(BWRAP, argv.data(), env);
-        _exit(125);
-    }
-    return child;
+// The disposable virtual machine: the same private copy, home and guard, behind a separate kernel.
+std::vector<string> machine(const fs::path& dir, const json& doc, const json& rules, bool resumed) {
+    auto number = [&](const char* key) { return std::to_string(rules.at(key).get<std::uint64_t>()); };
+    return {"/usr/bin/python3", "-I", bin() / "vm/run.py", dir, doc.at("executable").get<string>(),
+            resumed ? "1" : "0", number("tasks"), number("memory_mib"), number("cpu_percent"),
+            number("workspace_mib"), BWRAP, ZSTD, terminal()};
+}
+
+// Seconds since the employee or the agent last used the terminal: reads and writes stamp the tty.
+std::optional<double> terminal_idle() {
+    struct stat st{};
+    if (!isatty(STDIN_FILENO) || fstat(STDIN_FILENO, &st)) return std::nullopt;
+    const auto latest = std::max(st.st_atim.tv_sec, st.st_mtim.tv_sec);
+    return std::difftime(std::time(nullptr), latest);
 }
 
 void ignore(int) {}
@@ -133,8 +135,7 @@ void seal(const fs::path& dir, json& doc, const json& rules) {
     auto baseline = load(dir / "baseline.json");
     propose(dir, doc, std::move(baseline), std::move(proposal), rules);
     doc["connection"] = "disconnected";
-    fs::remove_all(dir / "workspace");
-    fs::remove_all(dir / "home");
+    for (const char* name : {"workspace", "home", "home-mnt", "mnt"}) fs::remove_all(dir / name);
 }
 
 json wait_for(const fs::path& dir, const char* signal_file) {
@@ -173,7 +174,8 @@ json create(const fs::path& home, const Args& args) {
             model = load(dir / "profile.json").at("model");
         }
         fs::create_directory(dir / "workspace");
-        auto baseline = tree::snapshot(root, dir / "workspace");
+        // Credentials and administrator exclusions are fingerprinted but never copied.
+        auto baseline = tree::snapshot(root, dir / "workspace", false, &rules);
         const auto& entries = baseline.at("entries");
         for (const auto& [name, entry] : entries.items()) {
             if (!name.ends_with("/HEAD")) continue;
@@ -182,8 +184,7 @@ json create(const fs::path& home, const Args& args) {
                     !entries.contains((folder / "objects").native()), "Nested bare Git repository is not a project");
         }
         save(dir / "baseline.json", baseline);
-        fs::create_directory(dir / "home");
-        fs::create_directory(dir / "mnt");
+        for (const char* name : {"home", "home-mnt", "mnt"}) fs::create_directory(dir / name);
         write_text(dir / "passwd", "agent:x:" + std::to_string(getuid()) + ":" + std::to_string(getgid()) +
                                        ":agent:/home/agent:/usr/bin/bash\n");
         save(dir / "launch.json", {{"model", model}, {"inference", !profile.empty()},
@@ -195,6 +196,7 @@ json create(const fs::path& home, const Args& args) {
                  {"committed", json::array()}, {"pending", json::array()}, {"uncertain", ""}, {"denied", false},
                  {"message", ""}, {"revision", ""}, {"changes", json::array()}, {"history", json::array()}};
         event(doc, "session", "starting");
+        withheld(doc, baseline, rules);
         save(dir / "session.json", doc);
         return doc;
     } catch (...) {
@@ -218,37 +220,56 @@ json attach(const fs::path& home, const fs::path& dir) {
     const bool resumed = doc["state"] == "paused";
     const auto rules = policy(home);
     doc["policy"] = rules["version"];
+    doc["backend"] = rules["backend"];
     for (const char* name : {"finish", "cancel", "decision"}) fs::remove(dir / name);
     // Ctrl+C and Ctrl+Z belong to the agent's TUI, never to the controller.
     for (int s : {SIGINT, SIGQUIT, SIGTSTP}) signal(s, ignore);
+    // A killed sandbox must not leave the employee's terminal in raw mode.
+    termios saved{};
+    const bool terminal_saved = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved) == 0;
+    const auto idle_limit = static_cast<double>(rules.at("idle_seconds").get<std::uint64_t>());
+    const auto runtime_limit = std::chrono::duration<double>(rules.at("runtime_seconds").get<std::uint64_t>());
+    const auto spent = std::chrono::duration<double>(doc.value("runtime", 0.0));
 
     string outcome, message;
+    if (spent >= runtime_limit) {
+        outcome = "review";
+        message = "Session time limit reached";
+    }
     json pending_events = json::array();
     {
         std::optional<agent::Connection> connection;
-        std::optional<workspace::Filesystem> filesystem;
+        std::optional<workspace::Filesystem> filesystem, private_home;
         pid_t child = -1;
         int channel[2] = {-1, -1};
-        try {
+        if (outcome.empty()) try {
             if (syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 5)
                 throw std::runtime_error("Landlock ABI 5 or later required");
+            resources::require_available();
             if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
             private_namespace();
             const auto baseline = load(dir / "baseline.json");
+            auto quota = std::make_shared<workspace::Quota>(rules.at("workspace_mib").get<std::uint64_t>() << 20);
             filesystem.emplace(dir / "workspace", doc.at("project").get<string>(), baseline.at("entries"), dir / "mnt",
-                               rules.at("delete") == "employee");
-            check(pipe2(channel, O_CLOEXEC) == 0, "Guard handshake");
-            child = spawn(sandbox(dir, doc, resumed), channel[1]);
+                               rules.at("delete") == "employee", rules, quota);
+            fs::create_directory(dir / "home-mnt");
+            private_home.emplace(dir / "home", dir / "home-mnt", quota);
+            check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) == 0, "Guard handshake");
+            const auto args = rules.at("backend") == "vm" ? machine(dir, doc, rules, resumed) : sandbox(dir, doc, resumed);
+            // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
+            child = resources::spawn(args, channel[1], 3, rules);
             close(channel[1]);
             channel[1] = -1;
         } catch (const std::exception& error) {
             if (channel[0] >= 0) close(channel[0]);
             if (channel[1] >= 0) close(channel[1]);
+            channel[0] = -1;
             outcome = "paused";
             message = error.what();
         }
         bool started = false;
         const auto launched = std::chrono::steady_clock::now();
+        auto began = launched;
         std::optional<string> shown;
         std::size_t shown_count = 0;
         while (outcome.empty()) {
@@ -258,7 +279,16 @@ json attach(const fs::path& home, const fs::path& dir) {
             if (!started && n > 0 && (in.revents & (POLLIN | POLLHUP))) {
                 char marker = 0;
                 if (read(channel[0], &marker, 1) == 1 && marker == 'R') {
+                    try {
+                        // The agent runs only after its scope is confirmed to enforce the limits.
+                        resources::release(child, channel[0], rules);
+                    } catch (const std::exception& error) {
+                        outcome = "paused";
+                        message = error.what();
+                        break;
+                    }
                     started = true;
+                    began = std::chrono::steady_clock::now();
                     doc["state"] = "running";
                     doc["message"] = "";
                     doc["connection"] = connection ? "connected" : "disconnected";
@@ -276,15 +306,29 @@ json attach(const fs::path& home, const fs::path& dir) {
                     outcome = "review";
                 } else {
                     outcome = "paused";
-                    message = "Sandbox or Landlock setup failed before execution";
+                    message = "Sandbox, resource limit or Landlock setup failed before execution";
                 }
                 break;
             }
-            if (!started && std::chrono::steady_clock::now() - launched > 30s) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!started && now - launched > 30s) {
                 outcome = "paused";
-                message = "Sandbox or Landlock setup failed before execution";
+                message = "Sandbox, resource limit or Landlock setup failed before execution";
                 break;
             }
+            if (started) {
+                const auto touched = std::max(filesystem->active(), private_home->active());
+                auto idle = std::chrono::duration<double>(now - touched).count();
+                if (const auto tty = terminal_idle()) idle = std::min(idle, *tty);
+                if (spent + (now - began) >= runtime_limit) {
+                    outcome = "review";
+                    message = "Session time limit reached";
+                } else if (idle >= idle_limit) {
+                    outcome = "paused";
+                    message = "Idle time limit reached";
+                }
+            }
+            if (!outcome.empty()) break;
             if (fs::exists(dir / "cancel")) outcome = "stopped";
             else if (fs::exists(dir / "finish")) outcome = "review";
             else if (connection && fs::exists(dir / "api.offline")) {
@@ -327,6 +371,9 @@ json attach(const fs::path& home, const fs::path& dir) {
             kill(child, SIGKILL);
             while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
         }
+        if (terminal_saved) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+        if (started)
+            doc["runtime"] = std::chrono::duration<double>(spent + (std::chrono::steady_clock::now() - began)).count();
         if (channel[0] >= 0) close(channel[0]);
         if (filesystem) {
             filesystem->close();
@@ -338,6 +385,7 @@ json attach(const fs::path& home, const fs::path& dir) {
     try {
         if (outcome == "review") {
             seal(dir, doc, rules);
+            if (!message.empty()) doc["message"] = message;
         } else if (outcome == "stopped") {
             doc["state"] = "stopped";
             doc["connection"] = "disconnected";

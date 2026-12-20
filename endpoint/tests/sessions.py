@@ -58,6 +58,7 @@ class SessionTests(unittest.TestCase):
                 test ! -e {self.sentinel}
                 test ! -e /dev/sda
                 test ! -e /run/docker.sock
+                test ! -e /original
                 sh -ec 'sh -ec "! rm /original/source.txt"'
                 ! truncate -s 0 /original/source.txt
                 ! mv source.txt /original/renamed
@@ -363,6 +364,76 @@ class SessionTests(unittest.TestCase):
         """))
         self.assertFalse(r['changes'])
         self.assertEqual(path.read_text(), 'changed\n')
+
+    def policy(self, rules):
+        state = self.home / 'state/agentproof'
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (state / 'policy.json').write_text(json.dumps(rules))
+
+    def test_offline_copy_withholds_credentials_exclusions_and_history(self):
+        (self.project / '.env').write_text('API_KEY=topsecret-env')
+        (self.project / 'deploy').mkdir()
+        (self.project / 'deploy/id_rsa').write_text('topsecret-key')
+        (self.project / 'vendor').mkdir()
+        (self.project / 'vendor/blob.bin').write_text('licensed-only')
+        (self.project / 'infra.tfstate').write_text('topsecret-state')
+        subprocess.run(['git', 'init', '-q'], cwd=self.project, check=True)
+        self.policy({'exclude': ['vendor'], 'git_history': False})
+        r = self.finish(self.workload('''
+            test ! -e .env && test ! -e deploy/id_rsa && test ! -e infra.tfstate
+            test ! -e vendor && test ! -e .git && test ! -e /original
+            test -d deploy && test "$(cat source.txt)" = 'private fixture'
+            echo leak > .env
+            mkdir vendor && echo replaced > vendor/blob.bin
+            echo edited > source.txt
+        '''))
+        self.assertEqual({c['path'] for c in r['changes']}, {'source.txt'})
+        [withheld] = [e for e in self.cli('events')
+                      if e['session'] == r['id'] and (e['action'], e['outcome']) == ('workspace', 'withheld')]
+        self.assertGreaterEqual(withheld['count'], 6)
+        lower = self.home / 'state/agentproof' / r['id']
+        for leaked in lower.rglob('*'):
+            if leaked.is_file():
+                self.assertNotIn(b'topsecret', leaked.read_bytes(), leaked)
+        self.assertEqual((self.project / '.env').read_text(), 'API_KEY=topsecret-env')
+
+    def test_offline_workspace_size_and_runtime_limits(self):
+        self.policy({'workspace_mib': 1, 'runtime_seconds': 2})
+        r = self.finish(self.workload('if head -c 3000000 /dev/zero > big; then exit 1; fi; rm big; echo ok > small'))
+        self.assertEqual({c['path'] for c in r['changes']}, {'small'})
+        started = time.monotonic()
+        r = self.finish(self.workload('sleep 20'), 'failed')
+        self.assertEqual(r['message'], 'Session time limit')
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_policy_rules_only_tighten_and_unknown_rules_fail(self):
+        defaults = self.cli('policy')
+        self.policy({'memory_mib': 1 << 20, 'tasks': 64, 'git_history': True, 'exclude': ['private']})
+        tightened = self.cli('policy')
+        self.assertEqual(tightened['memory_mib'], defaults['memory_mib'])
+        self.assertEqual(tightened['tasks'], 64)
+        self.assertEqual(tightened['exclude'], ['private'])
+        self.policy({'backend': 'vm'})
+        self.assertEqual(self.cli('policy')['backend'], 'vm')
+        self.policy({'sandbox': 'off'})
+        self.cli('policy', ok=False)
+        self.cli('start', self.project, '/usr/bin/true', ok=False)
+
+    def test_retention_expiry_deletes_session_data(self):
+        r = self.finish(self.workload('echo draft > source.txt'))
+        directory = self.home / 'state/agentproof' / r['id']
+        self.assertTrue((directory / 'staged').exists())
+        week = time.time() - 8 * 24 * 3600
+        os.utime(directory / 'session.json', (week, week))
+        [expired] = [s for s in self.cli('list') if s['id'] == r['id']]
+        self.assertEqual((expired['state'], expired['message']), ('expired', 'Retention period ended'))
+        self.assertEqual(expired['changes'], [])
+        self.assertFalse((directory / 'staged').exists())
+        self.assertFalse((directory / 'baseline.json').exists())
+        self.cli('decide', r['id'], r['revision'], ok=False)
+        self.assertEqual(self.src.read_text(), 'private fixture')
+        self.assertIn(('session', 'expired'),
+                      {(e['action'], e['outcome']) for e in self.cli('events') if e['session'] == r['id']})
 
 
 def user_namespace(uid):

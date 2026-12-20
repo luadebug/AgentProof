@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "agent.hpp"
 #include "tree.hpp"
 #include <algorithm>
 #include <chrono>
@@ -82,17 +83,45 @@ Lock::~Lock() { close(fd); }
 
 json policy(const fs::path& home) {
     json result{{"edit", "employee"}, {"delete", "employee"}, {"device", "deny"},
-                {"git", "deny"}, {"inference", "employee"}};
+                {"git", "deny"}, {"inference", "employee"}, {"backend", "native"},
+                {"git_history", true}, {"exclude", json::array()},
+                {"cpu_percent", 200u}, {"memory_mib", 4096u}, {"tasks", 256u},
+                {"workspace_mib", 2048u}, {"idle_seconds", 600u}, {"runtime_seconds", 3600u},
+                {"retention_seconds", 7u * 24 * 3600}};
     const Args levels{"employee", "admin", "deny"};
     for (const auto& file : {fs::path("/etc/agentproof/policy.json"), home / "policy.json"}) {
         if (!fs::exists(file)) continue;
         auto current = load(file);
         require(current.is_object(), "Invalid protection policy");
         for (auto& [operation, rule] : current.items()) {
-            auto level = std::find(levels.begin(), levels.end(), rule.get<std::string>());
-            require(level != levels.end() && result.contains(operation), "Unsupported policy rule");
-            if (level > std::find(levels.begin(), levels.end(), result.at(operation).get<std::string>()))
-                result[operation] = rule;
+            require(result.contains(operation), "Unsupported policy rule: " + operation);
+            auto& effective = result.at(operation);
+            if (effective.is_number_unsigned()) {
+                require(rule.is_number_unsigned() && rule > 0 && rule <= 0x7fffffff,
+                        "Invalid positive limit: " + operation);
+                if (file != home / "policy.json" || rule < effective) effective = rule;
+            } else if (operation == "backend") {
+                require(rule == "vm" || rule == "native", "Expected vm or native backend");
+                if (rule == "vm") effective = rule;
+            } else if (operation == "git_history") {
+                require(rule.is_boolean(), "Expected a boolean git_history policy");
+                if (!rule.get<bool>()) effective = false;
+            } else if (operation == "exclude") {
+                require(rule.is_array(), "Expected an array of project-relative exclusions");
+                for (const auto& value : rule) {
+                    const auto& text = value.get_ref<const std::string&>();
+                    const fs::path path(text);
+                    require(!text.empty() && text.find('\0') == std::string::npos && path.is_relative() &&
+                            path.has_filename() && path.lexically_normal().native() == text &&
+                            *path.begin() != ".." && path != ".", "Invalid project-relative exclusion");
+                    if (std::find(effective.begin(), effective.end(), value) == effective.end())
+                        effective.push_back(value);
+                }
+            } else {
+                auto level = std::find(levels.begin(), levels.end(), rule.get<std::string>());
+                require(level != levels.end(), "Unsupported policy rule");
+                if (level > std::find(levels.begin(), levels.end(), effective.get<std::string>())) effective = rule;
+            }
         }
     }
     result["version"] = digest(result.dump());
@@ -142,6 +171,11 @@ fs::path project(const fs::path& home, const std::string& selected) {
 
 void propose(const fs::path& dir, json& doc, json baseline, json proposal, const json& rules) {
     auto changes = tree::changes(baseline, proposal);
+    // Withheld originals are absent from the copy, never proposed deletions. Keep their
+    // fingerprints in the baseline so a parent cannot be removed or replaced around them.
+    changes.erase(std::remove_if(changes.begin(), changes.end(), [&](const json& item) {
+        return agent::protected_path(item.at("path").get_ref<const std::string&>(), rules);
+    }), changes.end());
     // Never release ref updates, configuration or hooks, including changes
     // to nested worktrees. Only a human outside the sandbox may publish.
     bool blocked = false;
@@ -175,9 +209,21 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
     }
 }
 
+void withheld(json& doc, const json& baseline, const json& rules) {
+    std::size_t count = 0;
+    for (const auto& [name, entry] : baseline.at("entries").items()) count += agent::protected_path(name, rules);
+    if (!count) return;
+    event(doc, "workspace", "withheld", ".");
+    doc["history"].back()["count"] = count;
+}
+
 void discard_data(const fs::path& dir) {
-    for (const char* name : {"staged", "workspace", "home", "mnt"}) fs::remove_all(dir / name);
-    for (const char* name : {"seal.json", "baseline.json", "launch.json", "passwd", "decision", "finish"})
+    for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm"})
+        fs::remove_all(dir / name);
+    for (const char* name : {"seal.json", "baseline.json", "launch.json", "profile.json", "passwd", "decision",
+                             "finish", "api", "api.offline", "cancel"}) {
         fs::remove(dir / name);
+        fs::remove(dir / (std::string(name) + ".new"));
+    }
 }
 } // namespace state

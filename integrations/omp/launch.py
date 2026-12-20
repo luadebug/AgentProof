@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 
 
@@ -30,6 +31,9 @@ def configure(agent, model):
 
 
 def main():
+    # Python ignores these, and an ignored disposition survives exec: restore what the agent expects.
+    for number in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(number, signal.SIG_DFL)
     launch = json.loads(Path('/launch.json').read_text())
     if Path('/run/inference.sock').exists():
         bridge()

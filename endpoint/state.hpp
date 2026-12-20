@@ -27,6 +27,8 @@ fs::path project(const fs::path& home, const std::string& selected);
 // Seals a proposal for review: classifies every change by policy and moves the session to `review`.
 void propose(const fs::path& dir, json& doc, json baseline, json proposal, const json& rules);
 void discard_data(const fs::path& dir);
+// Audits how many project entries were kept from the agent and its model.
+void withheld(json& doc, const json& baseline, const json& rules);
 
 struct Lock {
     int fd;

@@ -109,16 +109,23 @@ json terminal(const Args& args) {
     return {{"launched", true}};
 }
 
-bool protected_path(const fs::path& path) {
+bool protected_path(const fs::path& path, const json& rules) {
+    const auto& relative = path.native();
+    for (const auto& value : rules.at("exclude")) {
+        const auto& prefix = value.get_ref<const std::string&>();
+        if (relative == prefix || (relative.starts_with(prefix) && relative[prefix.size()] == '/')) return true;
+    }
     for (const auto& part : path) {
         auto s = part.string();
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-        if (s == ".ssh" || s == ".aws" || s == ".gnupg" || s == ".kube" || s == ".docker" ||
+        if ((s == ".git" && !rules.at("git_history").get<bool>()) ||
+            s == ".ssh" || s == ".aws" || s == ".gnupg" || s == ".kube" || s == ".docker" ||
             s == ".omp" || s == ".pi" || s == ".netrc" || s == ".npmrc" || s == ".git-credentials" ||
             s == ".env" || s.starts_with(".env.") || s == "id_rsa" || s == "id_ed25519" || s == "id_ecdsa" ||
             s.ends_with(".key") || s.ends_with(".pem") || s.ends_with(".p12") || s.ends_with(".pfx") ||
             s.ends_with(".credentials.json") || s == "credentials.json" || s == "auth.json" ||
-            s == "secrets" || s == "secrets.json" || s.ends_with(".tfstate")) return true;
+            s == "secrets" || s == "secrets.json" || s.ends_with(".tfstate") ||
+            s.find(".tfstate.") != std::string::npos || s.ends_with(".tfplan")) return true;
     }
     return false;
 }

@@ -58,10 +58,22 @@ struct Fd {
     ~Fd() { if (fd >= 0) ::close(fd); }
 };
 
-bool git(const std::string& rel) { return state::git_metadata(rel); }
-bool secret(const std::string& rel) { return agent::protected_path(rel); }
 std::string relative(const char* path) { return path[0] == '/' ? path + 1 : path; }
+constexpr std::uint64_t entry_cost = 4096;
+
+// What an existing entry holds against the quota.
+std::uint64_t cost(const struct stat& st) {
+    return entry_cost + (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode) ? static_cast<std::uint64_t>(st.st_size) : 0);
+}
 } // namespace
+
+bool Quota::charge(std::uint64_t bytes) {
+    if (bytes > limit - std::min(used, limit)) return false;
+    used += bytes;
+    return true;
+}
+
+void Quota::release(std::uint64_t bytes) { used -= std::min(used, bytes); }
 
 struct Filesystem::Impl {
     struct Pending {
@@ -94,6 +106,26 @@ struct Filesystem::Impl {
     json events = json::array();
     fuse* session = nullptr;
     std::thread loop;
+    // The private home has no originals and no project rules.
+    bool plain = false;
+    json rules;
+    std::shared_ptr<Quota> quota;
+    std::atomic<Clock::rep> touched{Clock::now().time_since_epoch().count()};
+
+    bool secret(const std::string& rel) const { return !plain && agent::protected_path(rel, rules); }
+    bool git(const std::string& rel) const { return !plain && state::git_metadata(rel); }
+    void touch() { touched.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed); }
+
+    // Project rules for one path: an error number, or 0 when the operation may proceed.
+    int guarded(const std::string& rel) {
+        if (secret(rel)) {
+            // Credentials are withheld for everyone; the rest is the administrator's policy.
+            static const json defaults{{"exclude", json::array()}, {"git_history", true}};
+            return deny(agent::protected_path(rel, defaults) ? "credential" : "withheld", rel), EACCES;
+        }
+        if (git(rel)) return deny("git_metadata", rel), EROFS;
+        return 0;
+    }
 
     static Impl& self() { return *static_cast<Impl*>(fuse_get_context()->private_data); }
 
@@ -201,8 +233,13 @@ struct Filesystem::Impl {
         std::size_t count = 0;
         for (const auto& [time, rel] : recent) {
             Fd in(beneath(original, rel, O_RDONLY | O_NOCTTY));
-            Fd out(beneath(root, rel, O_WRONLY | O_TRUNC | O_NOCTTY));
+            Fd out(beneath(root, rel, O_WRONLY | O_NOCTTY));
             if (in.fd < 0 || out.fd < 0) continue;
+            // Lock order: the workspace mutex, then the quota mutex.
+            std::lock_guard accounting(quota->mutex);
+            struct stat before{}, after{};
+            if (::fstat(out.fd, &before) || ::ftruncate(out.fd, 0)) continue;
+            quota->release(static_cast<std::uint64_t>(before.st_size));
             std::array<char, 65536> buffer;
             bool ok = true;
             for (;;) {
@@ -217,6 +254,7 @@ struct Filesystem::Impl {
                     break;
                 }
             }
+            if (!::fstat(out.fd, &after)) quota->used += static_cast<std::uint64_t>(after.st_size);
             if (ok) {
                 modified.erase(rel);
                 ++count;
@@ -236,16 +274,34 @@ struct Filesystem::Impl {
 
     static int getattr(const char* path, struct stat* st, fuse_file_info* fi) {
         auto& s = self();
+        s.touch();
         if (fi && fi->fh) return ::fstat(static_cast<int>(fi->fh), st) ? -errno : 0;
         const auto rel = relative(path);
         if (rel.empty()) return ::fstat(s.root, st) ? -errno : 0;
+        // A withheld original is absent from the copy; the agent is told it is denied, and the attempt is
+        // recorded. A protected name that never existed stays ENOENT, as programs probing optional files expect.
+        if (s.secret(rel) && s.live(rel)) return -s.guarded(rel);
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
         return ::fstatat(dir.fd, name.c_str(), st, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
     }
 
+    static int readlink(const char* path, char* buf, size_t size) {
+        auto& s = self();
+        const auto rel = relative(path);
+        if (int e = s.guarded(rel)) return -e;
+        Fd dir;
+        std::string name;
+        if (int e = s.parent(rel, dir, name)) return e;
+        const auto n = ::readlinkat(dir.fd, name.c_str(), buf, size - 1);
+        if (n < 0) return -errno;
+        buf[n] = '\0';
+        return 0;
+    }
+
     static int readdir(const char* path, void* buf, fuse_fill_dir_t fill, off_t, fuse_file_info*, fuse_readdir_flags) {
+        self().touch();
         const int fd = beneath(self().root, relative(path), O_RDONLY | O_DIRECTORY);
         if (fd < 0) return fd;
         DIR* stream = ::fdopendir(fd);
@@ -262,53 +318,89 @@ struct Filesystem::Impl {
 
     static int open(const char* path, fuse_file_info* fi) {
         auto& s = self();
+        s.touch();
         const auto rel = relative(path);
         const bool writing = (fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & O_TRUNC);
-        if (secret(rel)) {
-            s.deny("credential", rel);
-            return -EACCES;
-        }
-        if (writing && git(rel)) {
+        if (s.secret(rel)) return -s.guarded(rel);
+        if (writing && s.git(rel)) {
             s.deny("git_metadata", rel);
             return -EROFS;
         }
         if (writing) if (int e = s.modify(rel)) return -e;
+        std::unique_lock<std::mutex> accounting;
+        struct stat before{};
+        if (fi->flags & O_TRUNC) {
+            accounting = std::unique_lock(s.quota->mutex);
+            Fd dir;
+            std::string name;
+            if (s.parent(rel, dir, name) || ::fstatat(dir.fd, name.c_str(), &before, AT_SYMLINK_NOFOLLOW)) before = {};
+        }
         const int fd = beneath(s.root, rel, (fi->flags & passed) | O_NOCTTY);
         if (fd < 0) return fd;
+        if (S_ISREG(before.st_mode)) s.quota->release(static_cast<std::uint64_t>(before.st_size));
         fi->fh = static_cast<uint64_t>(fd);
         return 0;
     }
 
     static int create(const char* path, mode_t mode, fuse_file_info* fi) {
         auto& s = self();
+        s.touch();
         const auto rel = relative(path);
-        if (secret(rel)) {
-            s.deny("credential", rel);
-            return -EACCES;
-        }
-        if (git(rel)) {
-            s.deny("git_metadata", rel);
-            return -EROFS;
-        }
+        if (int e = s.guarded(rel)) return -e;
         if (s.live(rel)) if (int e = s.modify(rel)) return -e;
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
+        std::lock_guard accounting(s.quota->mutex);
+        struct stat before{};
+        const bool existed = ::fstatat(dir.fd, name.c_str(), &before, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!existed && !s.quota->charge(entry_cost)) return -EDQUOT;
         const int fd = ::openat(dir.fd, name.c_str(), (fi->flags & passed) | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC,
                                 mode & 0777);
-        if (fd < 0) return -errno;
+        if (fd < 0) {
+            const int error = errno;
+            if (!existed) s.quota->release(entry_cost);
+            return -error;
+        }
+        if (existed && (fi->flags & O_TRUNC) && S_ISREG(before.st_mode))
+            s.quota->release(static_cast<std::uint64_t>(before.st_size));
         fi->fh = static_cast<uint64_t>(fd);
         return 0;
     }
 
     static int read(const char*, char* buf, size_t size, off_t offset, fuse_file_info* fi) {
+        self().touch();
         const auto n = ::pread(static_cast<int>(fi->fh), buf, size, offset);
         return n < 0 ? -errno : static_cast<int>(n);
     }
 
     static int write(const char*, const char* buf, size_t size, off_t offset, fuse_file_info* fi) {
-        const auto n = ::pwrite(static_cast<int>(fi->fh), buf, size, offset);
-        return n < 0 ? -errno : static_cast<int>(n);
+        auto& s = self();
+        s.touch();
+        const int fd = static_cast<int>(fi->fh);
+        const bool append = fi->flags & O_APPEND;
+        struct stat before{};
+        if (::fstat(fd, &before)) return -errno;
+        if (!append && offset + static_cast<off_t>(size) <= before.st_size) {
+            const auto n = ::pwrite(fd, buf, size, offset);
+            return n < 0 ? -errno : static_cast<int>(n);
+        }
+        // Growth is reserved first and settled against the size the kernel reports afterwards.
+        std::lock_guard accounting(s.quota->mutex);
+        if (::fstat(fd, &before)) return -errno;
+        const auto end = static_cast<std::uint64_t>(append ? before.st_size + static_cast<off_t>(size)
+                                                           : offset + static_cast<off_t>(size));
+        const auto old = static_cast<std::uint64_t>(before.st_size);
+        const auto reserved = end > old ? end - old : 0;
+        if (!s.quota->charge(reserved)) return -EDQUOT;
+        const auto n = ::pwrite(fd, buf, size, offset);
+        const int error = errno;
+        struct stat after{};
+        const auto grown = ::fstat(fd, &after) == 0 && static_cast<std::uint64_t>(after.st_size) > old
+                               ? static_cast<std::uint64_t>(after.st_size) - old : reserved;
+        if (grown < reserved) s.quota->release(reserved - grown);
+        else s.quota->used += grown - reserved;
+        return n < 0 ? -error : static_cast<int>(n);
     }
 
     static int release(const char*, fuse_file_info* fi) {
@@ -323,26 +415,47 @@ struct Filesystem::Impl {
 
     static int truncate(const char* path, off_t size, fuse_file_info* fi) {
         auto& s = self();
+        s.touch();
         const auto rel = relative(path);
-        if (secret(rel)) return s.deny("credential", rel), -EACCES;
-        if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
+        if (int e = s.guarded(rel)) return -e;
         if (int e = s.modify(rel)) return -e;
-        if (fi && fi->fh) return ::ftruncate(static_cast<int>(fi->fh), size) ? -errno : 0;
-        Fd fd(beneath(s.root, rel, O_WRONLY | O_NOCTTY));
-        if (fd.fd < 0) return fd.fd;
-        return ::ftruncate(fd.fd, size) ? -errno : 0;
+        Fd own;
+        int fd = fi && fi->fh ? static_cast<int>(fi->fh) : -1;
+        if (fd < 0) {
+            own.fd = beneath(s.root, rel, O_WRONLY | O_NOCTTY);
+            if (own.fd < 0) return own.fd;
+            fd = own.fd;
+        }
+        std::lock_guard accounting(s.quota->mutex);
+        struct stat before{};
+        if (::fstat(fd, &before)) return -errno;
+        const auto old = static_cast<std::uint64_t>(before.st_size), next = static_cast<std::uint64_t>(size);
+        if (next > old && !s.quota->charge(next - old)) return -EDQUOT;
+        if (::ftruncate(fd, size)) {
+            const int error = errno;
+            if (next > old) s.quota->release(next - old);
+            return -error;
+        }
+        if (next < old) s.quota->release(old - next);
+        return 0;
     }
 
     static int remove(const char* path, int flags) {
         auto& s = self();
+        s.touch();
         const auto rel = relative(path);
-        if (secret(rel)) return s.deny("credential", rel), -EACCES;
-        if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
+        if (int e = s.guarded(rel)) return -e;
         if (int e = s.destroy(rel)) return -e;
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
-        if (::unlinkat(dir.fd, name.c_str(), flags)) return -errno;
+        {
+            std::lock_guard accounting(s.quota->mutex);
+            struct stat before{};
+            if (::fstatat(dir.fd, name.c_str(), &before, AT_SYMLINK_NOFOLLOW)) return -errno;
+            if (::unlinkat(dir.fd, name.c_str(), flags)) return -errno;
+            s.quota->release(cost(before));
+        }
         s.forget(rel);
         return 0;
     }
@@ -351,11 +464,10 @@ struct Filesystem::Impl {
 
     static int rename(const char* from, const char* to, unsigned int flags) {
         auto& s = self();
+        s.touch();
         const auto source = relative(from), target = relative(to);
-        for (const auto& rel : {source, target}) {
-            if (secret(rel)) return s.deny("credential", rel), -EACCES;
-            if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
-        }
+        for (const auto& rel : {source, target})
+            if (int e = s.guarded(rel)) return -e;
         if (int e = s.destroy(source)) return -e;
         if (s.live(target)) {
             struct stat st{};
@@ -367,7 +479,14 @@ struct Filesystem::Impl {
         std::string na, nb;
         if (int e = s.parent(source, a, na)) return e;
         if (int e = s.parent(target, b, nb)) return e;
-        if (::renameat2(a.fd, na.c_str(), b.fd, nb.c_str(), flags)) return -errno;
+        {
+            std::lock_guard accounting(s.quota->mutex);
+            struct stat replaced{};
+            const bool overwrite = !(flags & RENAME_EXCHANGE) &&
+                                   ::fstatat(b.fd, nb.c_str(), &replaced, AT_SYMLINK_NOFOLLOW) == 0;
+            if (::renameat2(a.fd, na.c_str(), b.fd, nb.c_str(), flags)) return -errno;
+            if (overwrite) s.quota->release(cost(replaced));
+        }
         s.forget(source);
         if (!(flags & RENAME_EXCHANGE)) s.forget(target);
         return 0;
@@ -375,16 +494,40 @@ struct Filesystem::Impl {
 
     static int mkdir(const char* path, mode_t mode) {
         auto& s = self();
+        s.touch();
         const auto rel = relative(path);
-        if (secret(rel)) return s.deny("credential", rel), -EACCES;
-        if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
+        if (int e = s.guarded(rel)) return -e;
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
-        return ::mkdirat(dir.fd, name.c_str(), mode & 0777) ? -errno : 0;
+        std::lock_guard accounting(s.quota->mutex);
+        if (!s.quota->charge(entry_cost)) return -EDQUOT;
+        if (::mkdirat(dir.fd, name.c_str(), mode & 0777)) {
+            const int error = errno;
+            s.quota->release(entry_cost);
+            return -error;
+        }
+        return 0;
     }
 
-    // The proposal holds only regular files and directories.
+    // The proposal holds only regular files and directories; the private home may also hold links.
+    static int symlink(const char* target, const char* path) {
+        auto& s = self();
+        if (!s.plain) return -EPERM;
+        s.touch();
+        Fd dir;
+        std::string name;
+        if (int e = s.parent(relative(path), dir, name)) return e;
+        const auto bytes = entry_cost + std::char_traits<char>::length(target);
+        std::lock_guard accounting(s.quota->mutex);
+        if (!s.quota->charge(bytes)) return -EDQUOT;
+        if (::symlinkat(target, dir.fd, name.c_str())) {
+            const int error = errno;
+            s.quota->release(bytes);
+            return -error;
+        }
+        return 0;
+    }
     static int refuse_link(const char*, const char*) { return -EPERM; }
     static int refuse_node(const char*, mode_t, dev_t) { return -EPERM; }
     static int refuse_owner(const char*, uid_t, gid_t, fuse_file_info*) { return -EPERM; }
@@ -393,8 +536,7 @@ struct Filesystem::Impl {
         auto& s = self();
         const auto rel = relative(path);
         if (rel.empty()) return -EPERM;
-        if (secret(rel)) return s.deny("credential", rel), -EACCES;
-        if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
+        if (int e = s.guarded(rel)) return -e;
         if (fi && fi->fh) return ::fchmod(static_cast<int>(fi->fh), mode & 0777) ? -errno : 0;
         Fd dir;
         std::string name;
@@ -406,8 +548,7 @@ struct Filesystem::Impl {
         auto& s = self();
         const auto rel = relative(path);
         if (rel.empty()) return 0;
-        if (secret(rel)) return s.deny("credential", rel), -EACCES;
-        if (git(rel)) return s.deny("git_metadata", rel), -EROFS;
+        if (int e = s.guarded(rel)) return -e;
         if (fi && fi->fh) return ::futimens(static_cast<int>(fi->fh), tv) ? -errno : 0;
         Fd dir;
         std::string name;
@@ -415,21 +556,63 @@ struct Filesystem::Impl {
         return ::utimensat(dir.fd, name.c_str(), tv, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
     }
 
-    static int statfs(const char*, struct statvfs* st) { return ::fstatvfs(self().root, st) ? -errno : 0; }
+    // Free space is what remains of the quota, so tools see the real limit.
+    static int statfs(const char*, struct statvfs* st) {
+        auto& s = self();
+        if (::fstatvfs(s.root, st)) return -errno;
+        std::lock_guard accounting(s.quota->mutex);
+        st->f_bsize = st->f_frsize = entry_cost;
+        st->f_blocks = s.quota->limit / entry_cost;
+        st->f_bfree = st->f_bavail = (s.quota->limit - std::min(s.quota->used, s.quota->limit)) / entry_cost;
+        return 0;
+    }
+
+    void serve(const fs::path& backing, const fs::path& original, const fs::path& mountpoint);
 };
 
 Filesystem::Filesystem(const fs::path& backing, const fs::path& original, const json& entries,
-                       const fs::path& mountpoint, bool ask) : impl(std::make_unique<Impl>()) {
+                       const fs::path& mountpoint, bool ask, const json& rules, std::shared_ptr<Quota> quota)
+    : impl(std::make_unique<Impl>()) {
+    impl->ask = ask;
+    impl->rules = rules;
+    impl->quota = std::move(quota);
+    for (const auto& [name, entry] : entries.items()) impl->originals.insert(name);
+    impl->serve(backing, original, mountpoint);
+}
+
+Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, std::shared_ptr<Quota> quota)
+    : impl(std::make_unique<Impl>()) {
+    impl->ask = false;
+    impl->plain = true;
+    impl->quota = std::move(quota);
+    impl->serve(backing, backing, mountpoint);
+}
+
+std::chrono::steady_clock::time_point Filesystem::active() const {
+    return Clock::time_point(Clock::duration(impl->touched.load(std::memory_order_relaxed)));
+}
+
+void Filesystem::Impl::serve(const fs::path& backing, const fs::path& source, const fs::path& at) {
     auto check = [](bool ok, const char* what) {
         if (!ok) throw std::system_error(errno, std::generic_category(), what);
     };
-    impl->ask = ask;
-    impl->mountpoint = mountpoint;
-    for (const auto& [name, entry] : entries.items()) impl->originals.insert(name);
-    impl->root = ::open(backing.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    check(impl->root >= 0, "Private workspace");
-    impl->original = ::open(original.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    check(impl->original >= 0, "Original project");
+    mountpoint = at;
+    root = ::open(backing.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    check(root >= 0, "Private workspace");
+    original = ::open(source.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    check(original >= 0, "Original project");
+    {
+        // What the backing tree already holds, e.g. after a pause, counts against the quota.
+        std::uint64_t used = 0;
+        for (const auto& entry : fs::recursive_directory_iterator(backing)) {
+            const auto status = entry.symlink_status();
+            used += entry_cost;
+            if (fs::is_regular_file(status)) used += entry.file_size();
+            else if (fs::is_symlink(status)) used += fs::read_symlink(entry.path()).native().size();
+        }
+        std::lock_guard accounting(quota->mutex);
+        quota->used += used;
+    }
 
     static const fuse_operations ops = [] {
         fuse_operations o{};
@@ -447,7 +630,8 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& original, const 
         o.rmdir = Impl::rmdir;
         o.rename = Impl::rename;
         o.mkdir = Impl::mkdir;
-        o.symlink = Impl::refuse_link;
+        o.readlink = Impl::readlink;
+        o.symlink = Impl::symlink;
         o.link = Impl::refuse_link;
         o.mknod = Impl::refuse_node;
         o.chown = Impl::refuse_owner;
@@ -470,13 +654,13 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& original, const 
     char name[] = "agentproof";
     char* argv[] = {name, nullptr};
     fuse_args args = FUSE_ARGS_INIT(1, argv);
-    impl->session = fuse_new(&args, &ops, sizeof ops, impl.get());
+    session = fuse_new(&args, &ops, sizeof ops, this);
     const auto handle = "/dev/fd/" + std::to_string(device);
-    if (!impl->session || fuse_mount(impl->session, handle.c_str())) {
+    if (!session || fuse_mount(session, handle.c_str())) {
         ::umount2(mountpoint.c_str(), MNT_DETACH);
         throw std::runtime_error("Cannot start interception workspace");
     }
-    impl->loop = std::thread([session = impl->session] {
+    loop = std::thread([session = session] {
         auto* config = fuse_loop_cfg_create();
         fuse_loop_cfg_set_max_threads(config, 32);
         fuse_loop_mt(session, config);

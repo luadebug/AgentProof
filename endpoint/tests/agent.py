@@ -138,6 +138,12 @@ class AgentSessionTests(unittest.TestCase):
     def history(self, session, action):
         return [e for e in self.cli('events') if e['session'] == session['id'] and e['action'] == action]
 
+    def policy(self, rules):
+        """The employee's own policy file; it can only tighten the administrator's."""
+        state = self.home / 'state/agentproof'
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (state / 'policy.json').write_text(json.dumps(rules))
+
     # --- directory deletion and mass destruction ---
 
     def test_directory_deletion_asks_once_and_approval_is_still_reviewed(self):
@@ -255,17 +261,111 @@ class AgentSessionTests(unittest.TestCase):
             echo leak > new.key || echo create-blocked
             mkdir .aws || echo mkdir-blocked
             ls -a ~ ; test -e /home/lin && echo host-home
+            # omp and Bun probe optional files under protected names; absent ones must look absent.
+            cat .omp/config.yml .env.local 2>&1 | grep -c 'No such file or directory'
             echo done
         '''
         doc, prompts, output = self.session(script)
         self.assertNotIn('topsecret', output)
+        self.assertIn('\n2\n', output.replace('\r', ''))
         self.assertIn('create-blocked', output)
         self.assertIn('mkdir-blocked', output)
         self.assertNotIn('host-home', output)
         self.assertEqual(doc['changes'], [])
+        # A withheld directory is denied as a whole, before anything inside it.
         denied = {e['path'] for e in self.history(doc, 'credential')}
-        self.assertTrue(set(secrets) <= denied, denied)
+        self.assertTrue({'.env', 'deploy/id_ed25519', 'tls/server.pem', '.ssh', 'secrets.json'} <= denied, denied)
         self.assertNotIn('topsecret', json.dumps(self.cli('events')))
+
+    def test_excluded_paths_and_git_history_are_withheld_and_disclosed(self):
+        (self.project / 'vendor').mkdir()
+        (self.project / 'vendor/blob.bin').write_text('licensed-only')
+        (self.project / '.env').write_text('API_KEY=topsecret')
+        self.git_project()
+        self.policy({'exclude': ['vendor'], 'git_history': False})
+        doc, prompts, output = self.session('''
+            cat vendor/blob.bin || echo vendor-blocked
+            echo copy > vendor/new || echo vendor-create-blocked
+            git log --oneline || echo history-blocked
+            cat .env || echo env-blocked
+            echo kept > main.py
+        ''')
+        self.assertNotIn('licensed-only', output)
+        self.assertNotIn('topsecret', output)
+        for marker in ('vendor-blocked', 'vendor-create-blocked', 'history-blocked', 'env-blocked'):
+            self.assertIn(marker, output)
+        self.assertEqual({c['path'] for c in doc['changes']}, {'main.py'})
+        # The record says how much was withheld, never what it contained.
+        [withheld] = [e for e in self.history(doc, 'workspace') if e['outcome'] == 'withheld']
+        protected = {'vendor', 'vendor/blob.bin', '.env', '.git'}
+        self.assertGreater(withheld['count'], len(protected))
+        denied = {e['path'] for e in self.history(doc, 'withheld')}
+        self.assertIn('vendor', denied)
+        self.assertTrue(any(p == '.git' or p.startswith('.git/') for p in denied), denied)
+        self.assertEqual({e['path'] for e in self.history(doc, 'credential')}, {'.env'})
+        events = json.dumps(self.cli('events'))
+        self.assertNotIn('licensed-only', events)
+        self.assertNotIn('topsecret', events)
+
+    # --- resource limits ---
+
+    def test_workspace_quota_stops_runaway_writes(self):
+        self.policy({'workspace_mib': 1})
+        doc, prompts, output = self.session('''
+            head -c 4000000 /dev/zero > big || echo quota-hit
+            head -c 4000000 /dev/zero > "$HOME/cache" || echo home-quota-hit
+            rm -f big "$HOME/cache"
+            echo small > after.txt && echo writable-again
+        ''')
+        self.assertIn('Disk quota exceeded', output)
+        self.assertIn('quota-hit', output)
+        self.assertIn('home-quota-hit', output)
+        self.assertIn('writable-again', output)
+        self.assertEqual({c['path'] for c in doc['changes']}, {'after.txt'})
+
+    def test_idle_session_pauses_and_active_session_does_not(self):
+        self.policy({'idle_seconds': 2})
+        doc, prompts, output = self.session('for i in $(seq 16); do echo $i > tick; sleep 0.25; done; echo ticked')
+        self.assertIn('ticked', output)
+        self.assertEqual(doc['state'], 'review')
+        idle = self.create('echo draft > draft.txt; sleep 60')
+        proc = self.attach(idle)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        paused = self.cli('show', idle['id'])
+        self.assertEqual((paused['state'], paused['message']), ('paused', 'Idle time limit reached'))
+        resumed = self.attach(idle)
+        self.assertEqual(resumed.wait(timeout=20), 0)
+        self.assertEqual(self.cli('show', idle['id'])['state'], 'paused')
+
+    def test_runtime_limit_sends_the_session_to_review(self):
+        self.policy({'runtime_seconds': 3})
+        session = self.create('echo draft > draft.txt; while :; do date > clock; sleep 0.2; done')
+        started = time.monotonic()
+        proc = self.attach(session)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertLess(time.monotonic() - started, 15)
+        doc = self.cli('show', session['id'])
+        self.assertEqual((doc['state'], doc['message']), ('review', 'Session time limit reached'))
+        self.assertEqual({c['path'] for c in doc['changes']}, {'draft.txt', 'clock'})
+
+    @unittest.skipUnless(os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
+    def test_vm_backend_runs_the_agent_in_a_separate_kernel(self):
+        (self.project / '.env').write_text('API_KEY=topsecret')
+        self.policy({'backend': 'vm', 'workspace_mib': 1})
+        doc, prompts, output = self.session('''
+            grep -q 'rdinit=/init' /proc/cmdline && echo guest-kernel
+            test ! -e /dev/kvm && echo no-kvm
+            cat .env || echo env-blocked
+            head -c 4000000 /dev/zero > big || echo quota-hit
+            rm -f big
+            echo edited > main.py
+        ''')
+        for marker in ('guest-kernel', 'no-kvm', 'env-blocked', 'quota-hit'):
+            self.assertIn(marker, output)
+        self.assertNotIn('topsecret', output)
+        self.assertEqual(doc['backend'], 'vm')
+        self.assertEqual({c['path'] for c in doc['changes']}, {'main.py'})
+        self.assertEqual((self.project / 'main.py').read_text(), 'print("hello")\n')
 
     # --- network, disk, escape, processes ---
 

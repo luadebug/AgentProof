@@ -15,21 +15,32 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECCOMP REQUIRED IMPORTED_TARGET libseccomp)
 pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3>=3.12)
 find_program(BWRAP NAMES bwrap REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
+# Decompresses the host kernel's modules for the disposable virtual machine.
+find_program(ZSTD NAMES zstd REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
 
 add_executable(agentproof-guard endpoint/guard.cpp)
 target_link_libraries(agentproof-guard PRIVATE PkgConfig::SECCOMP)
 add_executable(agentproof-endpoint endpoint/session.cpp endpoint/state.cpp endpoint/linux.cpp endpoint/tree.cpp
-    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp)
+    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp)
 target_link_libraries(agentproof-endpoint PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::FUSE3)
-target_compile_definitions(agentproof-endpoint PRIVATE BWRAP="${BWRAP}")
-add_dependencies(agentproof-endpoint agentproof-guard)
+target_compile_definitions(agentproof-endpoint PRIVATE BWRAP="${BWRAP}" ZSTD="${ZSTD}")
+# The guest's first process: it needs nothing from the guest until /usr is mounted.
+add_executable(agentproof-vm-init endpoint/vm/init.c)
+target_link_options(agentproof-vm-init PRIVATE -static)
+set_target_properties(agentproof-vm-init PROPERTIES OUTPUT_NAME init RUNTIME_OUTPUT_DIRECTORY
+    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm")
+add_dependencies(agentproof-endpoint agentproof-guard agentproof-vm-init)
 # Helpers the endpoint runs or binds into the sandbox; they live beside the binaries.
 foreach(helper endpoint/broker.py endpoint/bridge.py endpoint/inventory.py integrations/omp/launch.py
         integrations/omp/system.md)
     get_filename_component(name ${helper} NAME)
     configure_file(${helper} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${name} COPYONLY)
 endforeach()
-foreach(target agentproof-endpoint agentproof-guard)
+foreach(helper endpoint/vm/run.py endpoint/vm/guest.py)
+    get_filename_component(name ${helper} NAME)
+    configure_file(${helper} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm/${name} COPYONLY)
+endforeach()
+foreach(target agentproof-endpoint agentproof-guard agentproof-vm-init)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 endforeach()
 
@@ -49,7 +60,12 @@ if(BUILD_TESTING)
     # The endpoint runs the broker with the system interpreter, so test it with the same one.
     add_test(NAME inference-broker COMMAND /usr/bin/python3 -I
         ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/broker.py -v)
-    set_tests_properties(protected-sessions evidence agent-sessions inference-broker PROPERTIES TIMEOUT 120)
+    add_test(NAME resource-limits COMMAND Python3::Interpreter
+        ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/resources.py $<TARGET_FILE:agentproof-endpoint> -v)
+    add_test(NAME disposable-vm COMMAND /usr/bin/python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/vm/test_vm.py
+        ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm/run.py ${BWRAP} ${ZSTD} -v)
+    set_tests_properties(protected-sessions evidence agent-sessions inference-broker resource-limits disposable-vm
+        PROPERTIES TIMEOUT 180)
     if(AGENTPROOF_DESKTOP)
         # AUI UI tests: headless stub windows and the software renderer; screenshots go to reports/.
         add_test(NAME desktop-ui COMMAND Tests WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

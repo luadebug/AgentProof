@@ -63,6 +63,32 @@ json observed(const fs::path& dir) {
     return doc;
 }
 
+// Abandoned private data does not outlive the retention period. The audit record stays.
+void expire(const fs::path& dir, const json& rules) {
+    static const Args holding{"starting", "paused", "review", "failed", "interrupted", "conflict"};
+    Lock lock(dir / "lock");
+    if (!lock.held) return;
+    const auto file = dir / "session.json";
+    json doc = load(file);
+    if (std::find(holding.begin(), holding.end(), doc.at("state").get<string>()) == holding.end()) return;
+    const auto age = fs::file_time_type::clock::now() - fs::last_write_time(file);
+    if (age < std::chrono::seconds(rules.at("retention_seconds").get<std::uint64_t>())) return;
+    discard_data(dir);
+    doc["state"] = "expired";
+    doc["message"] = "Retention period ended";
+    doc["connection"] = "disconnected";
+    doc["changes"] = json::array();
+    doc.erase("intervention");
+    event(doc, "session", "expired");
+    save(file, doc);
+}
+
+void sweep(const fs::path& home, const json& rules) {
+    for (const auto& entry : fs::directory_iterator(home))
+        if (valid_id(entry.path().filename()) && fs::is_regular_file(entry.path() / "session.json"))
+            expire(entry.path(), rules);
+}
+
 void populate(const fs::path& project) {
     fs::create_directory(project);
     for (int i = 0; i < 10; ++i) {
@@ -108,6 +134,7 @@ void worker(const isolation::Job& job, json doc, const json& rules) {
             event(doc, "launch", "protected");
             save(file, doc);
         });
+        withheld(doc, result.baseline, rules);
         if (job.demo == "delete") {
             doc["denied"] = true;
             event(doc, "original_delete", "denied", job.folder == "all" ? "." : job.folder);
@@ -126,6 +153,8 @@ json start(const fs::path& home, const Args& args) {
     const bool demo = args.front() == "demo";
     isolation::Job job;
     auto rules = policy(home);
+    sweep(home, rules);
+    job.rules = rules;
     string id = random_id();
     job.directory = home / id;
     if (demo) {
@@ -290,14 +319,19 @@ json dispatch(const Args& args) {
     if (cmd == "inventory") return agent::inventory(home);
     if (cmd == "demo" || cmd == "start") return start(home, args);
     if (cmd == "run") return run(home, args);
-    if (cmd == "create") return visible(supervisor::create(home, args));
+    if (cmd == "create") {
+        sweep(home, policy(home));
+        return visible(supervisor::create(home, args));
+    }
     if (cmd == "launch") {
         require(args.size() == 3, "Expected launch ABSOLUTE_PROJECT PROFILE_ID");
+        sweep(home, policy(home));
         const auto id = supervisor::create(home, args).at("id").get<string>();
         agent::terminal({"attach", id});
         return {{"id", id}, {"launched", true}};
     }
     if (cmd == "list" || cmd == "events") {
+        sweep(home, policy(home));
         json out = json::array();
         for (const auto& entry : fs::directory_iterator(home)) {
             if (!valid_id(entry.path().filename()) || !fs::is_regular_file(entry.path() / "session.json")) continue;

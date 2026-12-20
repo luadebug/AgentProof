@@ -1,18 +1,46 @@
-.local/
+# Build trees include AUI.Boot downloads, ccache and the disposable sandbox.
 build/
+/build-*/
+/cmake-build-*/
+
+# CMake and Ninja outputs outside the standard build tree.
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Local AUI.Boot caches and downloads, not the third_party/aui submodule.
+/.aui/
+/aui.boot/
+/aui.boot.cmake
+aui.boot-deps/
+aui.boot-build-*/
+/aui_linux-gnu-*.tar.gz
+/aui-[0-9]*/
+
+# Local state, credentials and model weights.
+.local/
 *.pem
 *.key
 *.credentials.json
 *.gguf
 .env.*
 .env
+
+# Pixi and Python environments.
+.pixi/
 .venv/
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# Terraform state and plans. Keep provider lockfiles under version control.
 .terraform/
 *.tfstate*
 *.tfplan
 crash*.log
-# pixi environments
-.pixi/

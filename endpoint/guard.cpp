@@ -20,6 +20,16 @@ void require(bool ok) {
     if (!ok) _exit(125);
 }
 
+// Announce readiness, then wait until the host has confirmed the resource limits.
+void handshake(int fd) {
+    char go = 0;
+    require(write(fd, "R", 1) == 1);
+    ssize_t n;
+    do n = read(fd, &go, 1);
+    while (n < 0 && errno == EINTR);
+    require(n == 1 && go == 'G');
+}
+
 void lock_filesystem(bool agent) {
     require(syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 5);
     constexpr __u64 writes = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE |
@@ -135,18 +145,21 @@ int main(int argc, char** argv) {
         require(argc >= 3);
         lock_filesystem(true);
         lock_process(true);
-        require(write(3, "R", 1) == 1 && close_range(3, ~0U, 0) == 0);
+        handshake(3);
+        require(close_range(3, ~0U, 0) == 0);
         execv(argv[2], argv + 2);
         return 126;
     }
+    // Only the launcher-created demonstration fixture is visible, read-only, as /original.
+    const bool demo = std::string_view(argv[1]) == "--demo";
     struct statvfs original{};
-    require(statvfs("/original", &original) == 0 && (original.f_flag & ST_RDONLY));
+    require(!demo || (statvfs("/original", &original) == 0 && (original.f_flag & ST_RDONLY)));
     lock_filesystem(false);
     lock_process(false);
-    require(write(STDOUT_FILENO, "R", 1) == 1);
+    handshake(STDOUT_FILENO);
     require(dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO);
     require(close_range(3, ~0U, 0) == 0);
-    if (std::string_view(argv[1]) == "--demo") {
+    if (demo) {
         require(argc == 4);
         demonstrate(argv[2], argv[3]);
         return 0;

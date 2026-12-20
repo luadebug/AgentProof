@@ -1,4 +1,5 @@
 #include "tree.hpp"
+#include "agent.hpp"
 
 #include <algorithm>
 #include <array>
@@ -244,6 +245,7 @@ void make_dir(int parent, const std::string& name) {
 }
 
 struct Scanner {
+    const json* copy_policy;
     json entries = json::object();
     std::uint64_t remaining = max_bytes;
 
@@ -253,20 +255,21 @@ struct Scanner {
             if (entries.size() >= max_entries) fail("Project exceeds 10000 entries");
             const auto relative = prefix + name;
             if (!plain_text(name, true) || relative.size() >= PATH_MAX) fail("Unsupported project filename");
+            const bool include = copy >= 0 && (!copy_policy || !agent::protected_path(relative, *copy_policy));
             const auto child = open_path(dir, name, O_PATH);
             auto info = metadata(child.fd);
             if (is_dir(info)) {
                 if (info.at("id")[0] != parent.at("id")[0])
                     fail("Nested filesystems are not supported");
-                if (copy >= 0) make_dir(copy, name);
-                const auto next = copy < 0 ? Fd{} : open_path(copy, name, directory_flags);
+                if (include) make_dir(copy, name);
+                const auto next = include ? open_path(copy, name, directory_flags) : Fd{};
                 const auto& entry = entries[relative] = std::move(info);
                 walk(child.fd, entry, relative + '/', next.fd, depth + 1);
             } else {
                 const auto size = info.at("size").get<std::uint64_t>();
                 if (size > remaining) fail("Project exceeds 128 MiB");
                 remaining -= size;
-                const auto out = copy < 0 ? Fd{} : open_path(copy, name, O_RDWR | O_CREAT | O_EXCL,
+                const auto out = !include ? Fd{} : open_path(copy, name, O_RDWR | O_CREAT | O_EXCL,
                                                           0600 | (info.at("mode").get<mode_t>() & S_IXUSR));
                 const auto hash = transfer(child.fd, size, out.fd);
                 if (out.fd >= 0) sync_fd(out.fd);
@@ -454,7 +457,7 @@ json commit_one(ResolveParent resolve_parent, const std::string& leaf, int stage
 }
 } // namespace
 
-json snapshot(const path& root, const path& destination, bool internal_overlay) {
+json snapshot(const path& root, const path& destination, bool internal_overlay, const json* copy_policy) {
     const auto source = open_root(root, internal_overlay);
     auto root_info = metadata(source.fd);
     const auto copy = destination.empty() ? Fd{} : open_root(destination);
@@ -464,7 +467,7 @@ json snapshot(const path& root, const path& destination, bool internal_overlay) 
         if (relative.empty() || *relative.begin() != ".." || metadata(copy.fd).at("id") == root_info.at("id"))
             fail("Workspace must be outside the project");
     }
-    Scanner scan;
+    Scanner scan{copy_policy};
     scan.walk(source.fd, root_info, "", copy.fd, 0);
     require_current(metadata(open_root(root, internal_overlay).fd) == root_info);
     json manifest;

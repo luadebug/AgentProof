@@ -11,7 +11,7 @@ nlohmann::json broker(const Args& args);
 nlohmann::json inventory(const std::filesystem::path& storage);
 nlohmann::json terminal(const Args& args);
 void validate_profile(const std::string& id, const std::filesystem::path& output = {});
-bool protected_path(const std::filesystem::path& path);
+bool protected_path(const std::filesystem::path& path, const nlohmann::json& rules);
 
 class Connection {
     int pid = -1;

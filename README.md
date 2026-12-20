@@ -85,13 +85,16 @@ FUSE 3 (`fusermount3`) and Bubblewrap. Install [omp](https://github.com/can1357/
 account. Pixi provides the toolchain and libraries:
 
 ```sh
+git submodule update --init -- third_party/aui
 pixi install --locked
 pixi run test        # unit, controller and headless UI tests
 pixi run desktop
 ```
 
-CMake fetches AUI.Boot from a pinned AUI commit, checks its SHA-256 and builds AUI once into
-`build/aui`. ccache in `build/ccache` covers later builds. The window needs X11 or XWayland.
+CMake uses AUI.Boot and the framework sources from the [AUI fork](https://github.com/luadebug/aui)
+in `third_party/aui`. The checkout's commit identifies the cached build in `build/aui`. Without
+the submodule, CMake fetches the pinned revision from the same fork and checks the bootstrap script's SHA-256.
+The desktop needs X11 or XWayland. ImGit is only needed to record the Git demonstration.
 
 Without Pixi, install GCC with C++20, CMake 3.24+, Ninja, OpenSSL, libseccomp, libcurl, libfuse3,
 nlohmann-json, pkg-config, GTK 3, Fontconfig, a Cyrillic font and the X11 libraries, then:
@@ -169,9 +172,10 @@ address instead.
 
 ### Credentials
 
-Files such as `.env`, `*.pem`, `id_ed25519` and `*.tfstate` cannot be read inside the copy, and the
-host home (`~/.ssh`, `~/.aws`, keyrings) is not mounted. The broker also refuses to send private keys
-or known token formats to the model.
+Files such as `.env`, `*.pem`, `id_ed25519` and `*.tfstate` are never copied into the session. An
+attempt to open one fails with `Permission denied` and is logged. The host home (`~/.ssh`, `~/.aws`,
+keyrings) is not mounted. The broker also refuses to send private keys or known token formats to
+the model.
 
 Qwen issued the read twice in this recording. Both attempts failed. Each command goes through
 the same controls even if the model repeats itself.
@@ -217,9 +221,10 @@ JSON, newest first. See [Offline GRC review](#offline-grc-review) to sign it for
 ## Run an offline program
 
 **Запуск задачи** > **Своя программа** runs any program in the same isolation, without a model. The
-working directory is `/work`; the read-only project is at `/original`. The launcher clears the
-environment and inherited descriptors. Network, interactive input, desktop access and disk devices are
-unavailable.
+working directory is `/work`, a copy of the project without withheld files (see
+[What the agent receives](#what-the-agent-receives)). The original project is not mounted. The
+launcher clears the environment and inherited descriptors. Network, interactive input, desktop access
+and disk devices are unavailable.
 
 The command line uses the same controller:
 
@@ -245,7 +250,66 @@ project and shows a deletion and an edit being stopped without any agent.
 | `pixi run --manifest-path qwen-server/pixi.toml --locked test` | the model server guard and limits, and the LAN gateway through a real Caddy, on the CPU with fakes |
 
 Destructive tests run only in `build/sandbox`, which `pixi run sandbox` creates with Terraform and
-`pixi run sandbox-destroy` removes.
+`pixi run sandbox-destroy` removes. `disposable-vm` and the VM test in `agent-sessions` boot a real
+machine; without `/dev/kvm` the agent test is skipped and the runner test fails.
+
+## Resource limits and isolation tiers
+
+Every session runs in its own systemd user scope (cgroup v2). AgentProof checks the scope's limit
+files before the agent starts. If the user manager or a cgroup controller is unavailable, the
+session fails and no agent code runs.
+
+| Limit | Default | Offline program | Interactive agent | VM tier |
+| --- | --- | --- | --- | --- |
+| CPU (`cpu_percent`) | 200% (two cores) | cgroup | cgroup | cgroup, and `ceil(cpu_percent / 100)` virtual CPUs |
+| Memory (`memory_mib`) | 4 GiB, no swap | cgroup | cgroup | cgroup; the guest gets `memory_mib - min(1024, memory_mib / 4)` MiB, the rest covers QEMU |
+| Processes (`tasks`) | 256 | cgroup | cgroup | cgroup for QEMU, `RLIMIT_NPROC` inside the guest |
+| Writable space (`workspace_mib`) | 2 GiB | size of the memory-backed `/work` | quota shared by the project copy and the agent's home | the same quota, through 9p |
+| Idle time (`idle_seconds`) | 10 min | - | no file or terminal activity: the session pauses | the same |
+| Running time (`runtime_seconds`) | 60 min | the program is stopped and the run fails | the session goes to review | the same |
+| Retention (`retention_seconds`) | 7 days | private data deleted | private data deleted | the same |
+
+Paused time does not count toward the running time. **Продолжить** resumes an idle-paused session.
+Retention applies to a session that is paused, waiting for review, failed, interrupted or in conflict
+and has not changed for the retention period. AgentProof then deletes the session copy, the staged
+changes and the agent's home, and the session shows as **Срок хранения истёк**. The event log keeps
+the record. The check runs whenever the window or the command line lists sessions or events, or
+starts a session.
+
+### The VM tier
+
+Set `"backend": "vm"` in a policy to run the agent in a QEMU/KVM machine with its own kernel. A kernel
+exploit inside the agent then reaches the guest, not the laptop. The machine boots in about 2 seconds
+and uses the host kernel image and the host `/usr`, read-only over 9p. It has no network device; the
+model bridge uses a virtio-serial port. QEMU itself runs in bwrap with `-sandbox on` and no
+capabilities.
+
+Requirements: read and write access to `/dev/kvm` (usually the `kvm` group), `/usr/bin/qemu-system-x86_64`
+from the distribution (for example `qemu-base` on Arch; conda-forge packages only user-mode QEMU, so
+Pixi cannot provide it), and the 9p modules `netfs`, `9pnet`, `9pnet_virtio` and `9p` for the running kernel under
+`/usr/lib/modules`. If any is missing, the session fails with the reason. AgentProof never falls back
+to the native sandbox. Host files owned by root appear as owned by `nobody` (65534) in the guest.
+
+The project copy (`/work`) is written through, so a full quota fails the write that caused it.
+Shared writable `mmap` is therefore unavailable there; SQLite databases in WAL mode belong in the
+agent's home or `/tmp`. The agent's home (`/home/agent`) supports it, because omp keeps its own
+SQLite databases there; write-back errors in the home surface at `fsync`.
+
+### What the agent receives
+
+The agent, and through it the model, can read the project copy and nothing else from the laptop. The
+copy omits:
+
+- credential files: `.env` and `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `*.key`, `*.pem`,
+  `*.p12`, `*.pfx`, `secrets`, `secrets.json`, `*.tfstate`, `*.tfplan` and similar;
+- paths in the policy's `exclude` list (relative paths; a directory excludes everything below it);
+- `.git` when the policy sets `"git_history": false`. Then the agent cannot read old commits, so
+  secrets removed from the working tree but still in history stay out of the model's context.
+
+Withheld paths keep their fingerprint in the snapshot, so review still detects a conflict. An attempt
+to open one fails with `Permission denied`. The event log records each attempt as `credential` or
+`withheld`, and one `workspace/withheld` event per session counts the omitted paths. The log never
+includes file contents.
 
 ## Record the GIFs
 
@@ -310,9 +374,9 @@ The reviewer needs no Linux endpoint. Run `python3 endpoint/tests/evidence.py -v
 
 ## Limits and evidence
  
-- Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels, 30 minutes per workload. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. The private workspace has a 192 MiB memory-backed limit. The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
+- Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
 - State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. Keep this outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
-- `policy` reports the effective rules. A system administrator can set `edit` or `delete` to `employee`, `admin` or `deny` in `/etc/agentproof/policy.json`. A private `policy.json` in the state directory can only tighten these rules. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
+- `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
 - `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
 - The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares, Windows and macOS are not supported by this build.

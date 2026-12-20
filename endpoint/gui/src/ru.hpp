@@ -56,7 +56,7 @@ inline constexpr char tabAgent[] = "Запустить агента";
 inline constexpr char tabProgram[] = "Своя программа";
 inline constexpr char tabTest[] = "Тест на 1 000 файлов";
 inline constexpr char agentTitle[] = "Защищённый сеанс omp";
-inline constexpr char agentHelp[] = "Задавайте задания в отдельном терминале. Агент работает с личной копией проекта. Запросы к модели могут содержать код и другие данные проекта.";
+inline constexpr char agentHelp[] = "Задавайте задания в отдельном терминале. Агент работает с личной копией проекта. Запросы к модели могут содержать код и другие данные проекта, которые прочитал агент. Ключи, секреты и исключённые администратором пути в копию не попадают.";
 inline constexpr char terminal[] = "Открыть терминал";
 inline constexpr char notChat[] = "AgentProof не передаёт задания агенту и не показывает переписку с ним. Работа с omp идёт только в терминале.";
 inline constexpr char projectRequired[] = "Выберите папку проекта или укажите полный путь к ней.";
@@ -220,6 +220,7 @@ inline std::string state(std::string_view code) {
     if (code == "interrupted") return "Сеанс прерван";
     if (code == "conflict") return "Конфликт при переносе";
     if (code == "stopped") return "Остановлен";
+    if (code == "expired") return "Срок хранения истёк";
     return unknown + std::string(code);
 }
 
@@ -279,15 +280,23 @@ inline std::string event(std::string_view code) {
     if (code == "failed") return "Ошибка";
     if (code == "interrupted") return "Прервано";
     if (code == "stopped") return "Остановлено";
+    if (code == "expired") return "Данные удалены по сроку хранения";
+    if (code == "withheld") return "Скрыто от агента";
     return kind(code);
 }
 
 // The endpoint writes English session messages; known ones are shown in Russian, the rest as is.
 inline std::string message(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
-    if (text == "Sandbox or Landlock setup failed before execution")
+    if (text == "Sandbox, resource limit or Landlock setup failed before execution")
         return "Не удалось подготовить изоляцию, агент не запущен.";
     if (text == "Controller closed") return "Контроллер сеанса закрыт.";
+    if (text == "Idle time limit reached") return "Сеанс приостановлен из-за бездействия.";
+    if (text == "Session time limit reached") return "Время сеанса истекло, изменения переданы на проверку.";
+    if (text == "Retention period ended") return "Срок хранения истёк, данные сеанса удалены.";
+    if (text == "Session time limit") return "Время сеанса истекло.";
+    if (text.starts_with("cgroup v2 resource limits unavailable"))
+        return "Лимиты ресурсов недоступны, агент не запущен.";
     if (text.starts_with("Controller unavailable"))
         return "Контроллер сеанса недоступен. Проверьте незавершённые операции перед новым запуском.";
     return std::string(text);

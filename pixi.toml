@@ -15,12 +15,12 @@ headers = 'ln -sfn "$CONDA_PREFIX/x86_64-conda-linux-gnu/sysroot/usr/include/lin
 headers = { features = ["uapi"], no-default-feature = true }
 
 [tasks]
-configure = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
+configure = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DZSTD="$CONDA_PREFIX/bin/zstd" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
 build = { cmd = "cmake --build build/pixi -j2 --target all Tests", depends-on = ["configure"] }
 test = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" ctest --test-dir build/pixi --output-on-failure', depends-on = ["build"] }
 desktop = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" build/pixi/bin/agentproof-desktop', depends-on = ["build"] }
 # Debug build with AUI's remote agent (aui::dev_extras) and the aui-remote client in build/pixi-dev/bin.
-configure-dev = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi-dev -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
+configure-dev = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi-dev -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DZSTD="$CONDA_PREFIX/bin/zstd" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
 build-dev = { cmd = "cmake --build build/pixi-dev --target all Tests", depends-on = ["configure-dev"] }
 # Destructive agent tests run only in the disposable Terraform sandbox under build/sandbox, never in `test`.
 sandbox = 'terraform -chdir=terraform/sandbox init -input=false && terraform -chdir=terraform/sandbox apply -auto-approve -input=false'
@@ -31,7 +31,7 @@ omp-demo = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" build/pixi/bin/agentproo
 # Genuine GIF of one scenario (docs/media/record.py) on a private X display, through a saved connection.
 record = { cmd = 'env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY xvfb-run -n 3 -s "-screen 0 1920x760x24 -nolisten tcp" python -I docs/media/record.py {{ scenario }} {{ profile }}', args = ["scenario", "profile"], depends-on = ["build", "sandbox"] }
 
-# AUI.Boot builds AUI master and its dependencies once into build/aui and reuses them. ccache covers
+# AUI.Boot builds the pinned AUI revision and its dependencies once into build/aui. ccache covers
 # every CMake build, including AUI.Boot's, so a clean rebuild only links. Keep compilation load moderate.
 [activation.env]
 AUIB_CACHE_DIR = "$PIXI_PROJECT_ROOT/build/aui"
@@ -81,3 +81,4 @@ glib = ">=2.90.3,<3"
 terraform = ">=1.17.2,<2"
 libfuse3 = ">=3.18"
 python-xlib = ">=0.33,<0.34"
+zstd = ">=1.6.0,<2"

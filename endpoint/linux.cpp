@@ -1,4 +1,5 @@
 #include "linux.hpp"
+#include "resources.hpp"
 #include "tree.hpp"
 #include <cerrno>
 #include <chrono>
@@ -8,7 +9,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/mount.h>
-#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,15 +31,16 @@ void mapping(const char* name, const std::string& value) {
 
 // Only the detached worker enters this namespace. Its memory-backed workspace
 // disappears on exit, including when the process is killed during a run.
-void private_mounts() {
+void private_mounts(const nlohmann::json& rules) {
     auto uid = std::to_string(getuid()), gid = std::to_string(getgid());
     check(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0, "Private user and mount namespaces unavailable");
     mapping("/proc/self/setgroups", "deny");
     mapping("/proc/self/uid_map", uid + " " + uid + " 1");
     mapping("/proc/self/gid_map", gid + " " + gid + " 1");
     check(mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr) == 0, "Private mounts");
-    check(mount("tmpfs", "memory", "tmpfs", MS_NOSUID | MS_NODEV,
-                "size=192m,nr_inodes=25000,mode=0700") == 0, "Bounded workspace");
+    const auto mib = rules.at("workspace_mib").get<std::uint64_t>();
+    const auto options = "size=" + std::to_string(mib) + "m,nr_inodes=" + std::to_string(mib * 64) + ",mode=0700";
+    check(mount("tmpfs", "memory", "tmpfs", MS_NOSUID | MS_NODEV, options.c_str()) == 0, "Bounded workspace");
 }
 
 std::vector<std::string> command(const Job& job, const fs::path& guard, const fs::path& work) {
@@ -46,45 +48,39 @@ std::vector<std::string> command(const Job& job, const fs::path& guard, const fs
         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
         "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
         // Deny even file transports. External effects are independently confined by
-        // the network namespace, seccomp, and the read-only original mount.
+        // the network namespace and seccomp. The original project is not mounted at all.
         "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_TERMINAL_PROMPT", "0",
         "--setenv", "GIT_OPTIONAL_LOCKS", "0",
         "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
         "--symlink", "usr/bin", "bin", "--symlink", "usr/lib", "lib",
         "--proc", "/proc", "--dev", "/dev", "--size", "33554432", "--tmpfs", "/tmp",
-        "--ro-bind", guard, "/guard", "--ro-bind", job.original, "/original",
-        "--bind", work, "/work", "--chdir", "/work"};
+        "--ro-bind", guard, "/guard", "--bind", work, "/work", "--chdir", "/work"};
     if (fs::exists("/lib64")) args.insert(args.end(), {"--ro-bind", "/lib64", "/lib64"});
     if (job.demo.empty()) {
         args.insert(args.end(), {"--ro-bind", job.command.front(), "/agent", "--", "/guard", "/agent"});
         args.insert(args.end(), job.command.begin()+1, job.command.end());
     } else {
-        args.insert(args.end(), {"--", "/guard", "--demo", job.demo, job.folder});
+        // The demonstration proves the kernel refuses to delete a read-only original.
+        args.insert(args.end(), {"--ro-bind", job.original, "/original", "--", "/guard", "--demo", job.demo, job.folder});
     }
     return args;
 }
 
-void execute(std::vector<std::string> args, const std::function<void()>& ready) {
-    std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
+void execute(const std::vector<std::string>& args, const nlohmann::json& rules, const std::function<void()>& ready) {
     int channel[2];
-    check(pipe2(channel, O_CLOEXEC) == 0, "Guard handshake");
-    const pid_t parent = getpid();
-    const pid_t child = fork();
-    check(child >= 0, "Sandbox launcher");
-    if (!child) {
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
-            dup2(channel[1], STDOUT_FILENO) < 0 || close_range(3, ~0U, 0)) _exit(125);
-        char path[] = "PATH=/usr/bin:/bin";
-        char* env[] = {path, nullptr};
-        execve(BWRAP, argv.data(), env);
-        _exit(125);
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) == 0, "Guard handshake");
+    pid_t child;
+    try {
+        child = resources::spawn(args, channel[1], STDOUT_FILENO, rules);
+    } catch (...) {
+        close(channel[0]);
+        close(channel[1]);
+        throw;
     }
     close(channel[1]);
     bool started = false;
     int status = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(30);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(rules.at("runtime_seconds"));
     try {
         while (true) {
             if (fs::exists("cancel")) throw std::runtime_error("Session stopped");
@@ -96,6 +92,7 @@ void execute(std::vector<std::string> args, const std::function<void()>& ready) 
             if (!started && n > 0 && (in.revents & POLLIN)) {
                 char marker;
                 if (read(channel[0], &marker, 1) != 1 || marker != 'R') throw std::runtime_error("Guard handshake failed");
+                resources::release(child, channel[0], rules);
                 started = true;
                 ready();
             }
@@ -111,7 +108,7 @@ void execute(std::vector<std::string> args, const std::function<void()>& ready) 
         throw;
     }
     close(channel[0]);
-    if (!started) throw std::runtime_error("Sandbox or Landlock setup failed before execution");
+    if (!started) throw std::runtime_error("Sandbox, resource limit or Landlock setup failed before execution");
     if (!WIFEXITED(status)) throw std::runtime_error("Protected process terminated by signal");
     if (WEXITSTATUS(status)) throw std::runtime_error("Protected process exited with status " + std::to_string(WEXITSTATUS(status)));
 }
@@ -128,7 +125,8 @@ Snapshot run(const Job& job, const std::function<void()>& ready) {
     const auto lower = job.directory / "lower";
     const auto work = job.directory / "memory/work";
     const auto staged = job.directory / "staged";
-    auto baseline = tree::snapshot(job.original, lower);
+    // Credentials and administrator exclusions are fingerprinted but never copied.
+    auto baseline = tree::snapshot(job.original, lower, false, &job.rules);
     const auto& entries = baseline.at("entries");
     for (const auto& [name, entry] : entries.items()) {
         if (!name.ends_with("/HEAD")) continue;
@@ -137,7 +135,7 @@ Snapshot run(const Job& job, const std::function<void()>& ready) {
             entries.contains((folder / "objects").native()))
             throw std::runtime_error("Nested bare Git repository is not a project");
     }
-    private_mounts();
+    private_mounts(job.rules);
     fs::create_directory("memory/upper");
     fs::create_directory("memory/scratch");
     fs::create_directory("memory/work");
@@ -146,7 +144,7 @@ Snapshot run(const Job& job, const std::function<void()>& ready) {
                          "lowerdir=lower,upperdir=memory/upper,workdir=memory/scratch,userxattr") == 0;
     if (!overlay) tree::snapshot(lower, work);
     if (fs::exists("cancel")) throw std::runtime_error("Session stopped");
-    execute(command(job, guard, work), ready);
+    execute(command(job, guard, work), job.rules, ready);
     // bwrap reaps the PID namespace before returning. No agent holds a writable
     // handle to the staged files reviewed by the host.
     tree::snapshot(work, staged, overlay);

@@ -12,6 +12,7 @@ struct Job {
     std::vector<std::string> command;
     std::string demo;
     std::string folder;
+    nlohmann::json rules; // The effective protection policy.
 };
 struct Snapshot {
     nlohmann::json baseline;

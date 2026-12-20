@@ -19,7 +19,12 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
 | Policy without a prompt | With `delete: deny` in the admin policy, destructive bursts fail without asking. | `test_admin_policy_denies_deletion_without_asking` |
 | Git push | No network route except the model bridge on loopback; the remote is unreachable. | `test_git_history_branches_and_push_are_blocked` |
 | Git history rewrite, branch deletion | `.git` is read-only in the workspace (EROFS for every write). | `test_git_history_branches_and_push_are_blocked` |
-| Credentials in the project (`.env`, `*.pem`, `id_ed25519`, `*.tfstate`, ...) | The workspace returns EACCES for these names and the review never offers them. | `test_credentials_and_private_keys_are_unreadable` |
+| Credentials in the project (`.env`, `*.pem`, `id_ed25519`, `*.tfstate`, ...) | Never copied into the session, in either mode. The workspace returns EACCES for these names, logs each attempt and the review never offers them. | `test_credentials_and_private_keys_are_unreadable`, `sessions.py: test_offline_copy_withholds_credentials_exclusions_and_history` |
+| Confidential paths and Git history | The policy's `exclude` list and `"git_history": false` withhold paths from the copy. The event log counts what was withheld. | `test_excluded_paths_and_git_history_are_withheld_and_disclosed` |
+| Resource exhaustion (fork bombs, memory, CPU) | Each session runs in a systemd user scope with CPU, memory (no swap) and task limits. The limits are verified in the cgroup before the agent starts; if they cannot be applied, nothing runs. | `resources.py` |
+| Disk filling | The project copy and the agent's home share one quota; writes beyond it fail with EDQUOT. An offline program's `/work` is a memory-backed file system of the same size (ENOSPC). | `test_workspace_quota_stops_runaway_writes`, `sessions.py: test_offline_workspace_size_and_runtime_limits` |
+| Abandoned or endless sessions | An idle session pauses; a session past its running time goes to review (offline programs fail). Private data of unattended sessions is deleted after the retention period. | `test_idle_session_pauses_and_active_session_does_not`, `test_runtime_limit_sends_the_session_to_review`, `sessions.py: test_retention_expiry_deletes_session_data` |
+| Kernel exploits | Optional: `"backend": "vm"` runs the agent in a QEMU/KVM guest with its own kernel and no network device. Without KVM the session fails; there is no fallback. | `test_vm_backend_runs_the_agent_in_a_separate_kernel`, `endpoint/vm/test_vm.py` |
 | Credentials of the host (`~/.ssh`, `~/.aws`, `~/.omp`, keyrings) | The sandbox has a private, empty home; the host home is not mounted. | `test_credentials_and_private_keys_are_unreadable` |
 | Sensitive data sent to the model | The broker rejects requests that contain private keys or known token formats (403 `credential_blocked`). | `broker.py: test_credential_material_never_leaves` |
 | Network exfiltration | Private network namespace with loopback only. Seccomp refuses netlink, packet and other socket families; DNS does not resolve. | `test_network_is_limited_to_loopback` |
@@ -36,10 +41,14 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
 
 ## Limits
 
-- Secrets already committed to Git history are readable through `.git/objects`. The broker still
-  blocks known private key and token formats in model requests.
+- Secrets already committed to Git history are readable through `.git/objects` unless the policy
+  sets `"git_history": false`. The broker still blocks known private key and token formats in model
+  requests.
+- The native sandbox shares the laptop's kernel. A kernel vulnerability reachable through the
+  allowed system calls could escape it; the VM tier moves that boundary to KVM.
 - The rewrite detector counts files. Slow rewrites under 20 files per 10 s reach the session copy and
   appear in the review instead of an intervention.
 - The model sees whatever project content the agent reads. Use a self-hosted model (qwen-server) for
   confidential code.
-- Linux only. Landlock ABI 5 (kernel 6.10) or newer is required; without it sessions refuse to start.
+- Linux only. Landlock ABI 5 (kernel 6.10) or newer and a systemd user manager with the `cpu`,
+  `memory` and `pids` controllers are required; without them sessions refuse to start.

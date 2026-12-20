@@ -76,7 +76,7 @@ AColor stateColor(const string& code) {
     if (code == "review" || code == "paused" || code == "starting" || code == "applying" ||
         code == "intervention") return amber;
     if (code == "running" || code == "applied") return green;
-    if (code == "stopped" || code == "rejected") return muted;
+    if (code == "stopped" || code == "rejected" || code == "expired") return muted;
     return red;
 }
 
