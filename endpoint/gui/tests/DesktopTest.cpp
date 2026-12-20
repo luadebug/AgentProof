@@ -1,0 +1,411 @@
+#include "MainWindow.h"
+
+#include <AUI/Thread/AThread.h>
+#include <AUI/UITest.h>
+#include <AUI/View/AScrollArea.h>
+#include <AUI/View/ATextField.h>
+
+#include <chrono>
+#include <map>
+#include <mutex>
+
+using namespace desktop;
+using namespace std::chrono_literals;
+
+namespace {
+const Json policy = {
+    {"edit", "employee"}, {"delete", "employee"}, {"device", "deny"}, {"git", "deny"},
+    {"inference", "employee"}, {"version", std::string(64, 'a')},
+};
+
+const std::string sessionId = "5f2c1e0a9b8d7c6e";
+
+const Json gpu = {
+    {"id", "gpu"}, {"name", "GPU-сервер"}, {"host", "qwen.example.com"}, {"port", 443},
+    {"model", "qwen3-coder"}, {"auth", "cloudflare"},
+};
+
+Json session(const std::string& state, Json changes = Json::array()) {
+    return {
+        {"id", sessionId}, {"revision", "r1"}, {"state", state}, {"agent", "omp"},
+        {"project", "/home/user/release"}, {"demo", ""}, {"created", "2026-12-20T07:00:00.000000Z"},
+        {"changes", std::move(changes)}, {"denied", false}, {"committed", Json::array()}, {"message", ""},
+    };
+}
+
+Json agentSession(const std::string& state) {
+    auto s = session(state);
+    s["profile"] = "gpu";
+    s["model"] = "qwen3-coder";
+    s["connection"] = state == "paused" ? "disconnected" : "connected";
+    return s;
+}
+
+Json change(const std::string& kind, const std::string& path) {
+    return {{"kind", kind}, {"type", "file"}, {"path", path}, {"rule", "employee"}, {"before", 4}, {"after", 6}};
+}
+
+// Stands in for agentproof-endpoint. Called from worker threads of the window.
+class FakeEndpoint {
+public:
+    explicit FakeEndpoint(Json sessions) : sessions(std::move(sessions)) {}
+
+    Backend backend() {
+        return [this](Command command, std::string input) {
+            std::lock_guard lock(mutex);
+            commands.push_back(command);
+            const auto& name = command[0];
+            if (!input.empty()) inputs[name] = Json::parse(input);
+            if (name == "list") return sessions;
+            if (name == "policy") return policy;
+            if (name == "events") return events;
+            if (name == "inventory") return inventory;
+            if (name == "connections") return connections;
+            if (name == "probe") return Json{{"models", {"qwen3-coder", "qwen3-small"}}};
+            if (name == "configure") {
+                auto profile = inputs[name];
+                for (const auto* secret : {"token", "clientId", "clientSecret"}) profile.erase(secret);
+                auto& profiles = connections["profiles"];
+                auto old = std::find_if(profiles.begin(), profiles.end(), [&](const Json& p) {
+                    return p.at("id") == profile.at("id");
+                });
+                if (old == profiles.end()) profiles.push_back(profile);
+                else *old = profile;
+                return Json{{"id", profile.at("id")}};
+            }
+            if (name == "launch" || name == "resume") {
+                if (name == "launch") sessions = Json::array({agentSession("starting")});
+                return Json{{"id", sessionId}, {"launched", true}};
+            }
+            if (name == "finish") return agentSession("review");
+            if (name == "intervene") {
+                sessions = Json::array({agentSession("running")});
+                return sessions.at(0);
+            }
+            if (name == "demo") return session("running");
+            if (name == "decide") return session("rejected");
+            throw std::runtime_error("unexpected command " + name);
+        };
+    }
+
+    void setSessions(Json value) {
+        std::lock_guard lock(mutex);
+        sessions = std::move(value);
+    }
+
+    bool receivedAny(const std::string& name) {
+        std::lock_guard lock(mutex);
+        return std::any_of(commands.begin(), commands.end(), [&](const Command& c) { return c[0] == name; });
+    }
+
+    bool received(const Command& command) {
+        std::lock_guard lock(mutex);
+        return std::find(commands.begin(), commands.end(), command) != commands.end();
+    }
+
+    Json input(const std::string& name) {
+        std::lock_guard lock(mutex);
+        return inputs[name];
+    }
+
+    Json events = Json::array();
+    Json inventory = Json::array();
+    Json connections = {{"managed", false}, {"profiles", Json::array({gpu})}};
+
+private:
+    std::mutex mutex;
+    Json sessions;
+    std::vector<Command> commands;
+    std::map<std::string, Json> inputs;
+};
+
+class DesktopTest : public testing::UITest {
+protected:
+    std::unique_ptr<FakeEndpoint> endpoint;
+
+    void open(Json sessions) {
+        endpoint = std::make_unique<FakeEndpoint>(std::move(sessions));
+    }
+
+    void show() {
+        mainWindow(endpoint->backend())->show();
+    }
+
+    // The window polls its backend from a timer; let it run until the condition holds.
+    template <typename Condition>
+    void until(Condition condition) {
+        for (int i = 0; i < 500 && !condition(); ++i) {
+            AThread::sleep(10ms);
+            AThread::processMessages();
+            uitest::frame();
+        }
+        // Views rendered by the last tick get their positions in the next frame.
+        uitest::frame();
+    }
+
+    void await(const AString& caption) {
+        until([&] { return !By::text(caption).toSet().empty(); });
+    }
+
+    // The window is disabled while a command runs; wait until it shows the result.
+    void idle() {
+        until([] { return By::text("Выполняется…").toSet().empty(); });
+    }
+
+    void awaitCommand(const Command& command) {
+        until([&] { return endpoint->received(command); });
+        EXPECT_TRUE(endpoint->received(command));
+        idle();
+    }
+
+    static bool absent(const AString& caption) { return By::text(caption).toSet().empty(); }
+
+    static _<ATextField> field(const AString& name) { return _cast<ATextField>(By::name(name).one()); }
+
+    // Clicks land only on laid out views inside the window, so lay out and scroll to the button first.
+    static void press(const AString& caption) {
+        uitest::frame();
+        auto view = By::text(caption).one();
+        for (auto parent = view->getParent(); parent; parent = parent->getParent()) {
+            if (auto area = dynamic_cast<AScrollArea*>(parent)) {
+                area->scrollTo(view);
+                break;
+            }
+        }
+        uitest::frame();
+        By::text(caption).perform(click());
+    }
+
+    // Opening the window reads the policy and the agent inventory, then polls the sessions.
+    void showOverview() {
+        show();
+        await("Запущенные агенты не обнаружены.");
+        await("Защита активна");
+    }
+
+    void openAgentTab() {
+        showOverview();
+        By::text("Запуск задачи").perform(click());
+        idle();
+    }
+
+    void TearDown() override {
+        UITest::TearDown();
+        endpoint.reset();
+    }
+};
+} // namespace
+
+TEST_F(DesktopTest, WelcomeShowsProtectionComponents) {
+    open(Json::array());
+    showOverview();
+    await("Добро пожаловать в AgentProof");
+    By::text("Добро пожаловать в AgentProof").check(visible());
+    By::text("Компоненты защиты").check(visible());
+    By::text("Изоляция проекта").check(visible());
+    By::text("Отправка в Git и данные .git").check(visible());
+    By::text("Защита активна").check(visible());
+    saveScreenshot("welcome");
+}
+
+TEST_F(DesktopTest, InventoryDistinguishesProtectionStatus) {
+    open(Json::array());
+    endpoint->inventory = Json::array({
+        {{"name", "omp"}, {"pid", 4101}, {"status", "protected"}},
+        {{"name", "claude"}, {"pid", 4102}, {"status", "unprotected"}},
+        {{"name", "aider"}, {"pid", 4103}, {"status", "prohibited"}},
+    });
+    show();
+    await("claude");
+    By::text("Защищён").check(visible());
+    By::text("Без защиты").check(visible());
+    By::text("Запрещён").check(visible());
+    By::text("Без защиты  1").check(visible());
+    By::text("PID 4103").check(visible());
+    saveScreenshot("inventory");
+}
+
+TEST_F(DesktopTest, TestTabStartsDeletionInDisposableProject) {
+    open(Json::array());
+    showOverview();
+    By::text("Запустить тест").perform(click());
+    By::text("Одноразовый проект").check(visible());
+    By::text("Проверить удаление").perform(click());
+    await("В изоляции");
+    EXPECT_TRUE(endpoint->received({"demo", "delete", "all"}));
+    saveScreenshot("launched");
+}
+
+TEST_F(DesktopTest, AgentLaunchNeedsProjectAndOpensTerminal) {
+    open(Json::array());
+    openAgentTab();
+    By::text("Запустить агента").check(visible());
+    By::text("GPU-сервер").check(visible());
+    By::text("Открыть терминал").perform(click());
+    By::name("#failure").check(visible());
+    EXPECT_FALSE(endpoint->receivedAny("launch"));
+
+    By::name("#project").perform(type("/home/user/release"));
+    By::text("Проверить подключение").perform(click());
+    await("Доступные модели");
+    EXPECT_TRUE(endpoint->received({"probe", "gpu"}));
+    By::text("qwen3-small").check(visible());
+    saveScreenshot("agent");
+
+    By::text("Открыть терминал").perform(click());
+    awaitCommand({"launch", "/home/user/release", "gpu"});
+    // The terminal runs omp; the window follows the new session through its regular poll.
+    await("Подготовка изоляции");
+    By::text("Подготовка изоляции").check(visible());
+    // The model connection starts with the sandbox, so a starting session shows no connection state.
+    EXPECT_TRUE(absent("Модель доступна"));
+    EXPECT_TRUE(absent("Нет связи с моделью"));
+    saveScreenshot("session");
+}
+
+TEST_F(DesktopTest, ConnectionEditorSendsSecretsOnlyOnStdin) {
+    open(Json::array());
+    endpoint->connections = {{"managed", false}, {"profiles", Json::array()}};
+    openAgentTab();
+    By::text("Добавить подключение").perform(click());
+    await("Хост или IP-адрес");
+    // UITest types byte by byte, so Cyrillic text is set directly.
+    field("#name")->setText("Сервер в офисе");
+    By::name("#host").perform(type("10.0.0.5"));
+    field("#port")->setText("8443");
+    press("Токен Bearer");
+    await("Токен");
+    EXPECT_TRUE(field("#token")->isPasswordField());
+    By::name("#token").perform(type("office-token-1"));
+
+    press("Проверить подключение");
+    awaitCommand({"probe"});
+    await("Доступные модели");
+    EXPECT_EQ(endpoint->input("probe").value("token", ""), "office-token-1");
+    press("qwen3-coder");
+    EXPECT_EQ(field("#model")->getText().toStdString(), "qwen3-coder");
+    saveScreenshot("connection");
+
+    press("Сохранить");
+    awaitCommand({"configure"});
+    const Json expected = {{"id", "connection-1"}, {"name", "Сервер в офисе"}, {"host", "10.0.0.5"}, {"port", 8443},
+                           {"model", "qwen3-coder"}, {"auth", "bearer"}, {"token", "office-token-1"}};
+    EXPECT_EQ(endpoint->input("configure"), expected);
+
+    // The saved profile is listed; reopening it never fills the secret back in.
+    By::text("Сервер в офисе").check(visible());
+    press("Настроить");
+    await("Токен");
+    EXPECT_TRUE(field("#token")->getText().empty());
+    EXPECT_EQ(field("#host")->getText().toStdString(), "10.0.0.5");
+}
+
+TEST_F(DesktopTest, ManagedProfileAcceptsOnlyCredentials) {
+    open(Json::array());
+    endpoint->connections = {{"managed", true}, {"profiles", Json::array({gpu})}};
+    openAgentTab();
+    EXPECT_TRUE(absent("Добавить подключение"));
+    EXPECT_TRUE(absent("Настроить"));
+    By::text("Ввести ключи").perform(click());
+    await("Client Secret");
+    saveScreenshot("managed");
+    EXPECT_TRUE(By::name("#host").toSet().empty());
+    EXPECT_TRUE(absent("Проверить подключение"));
+    By::name("#client-id").perform(type("abc.access"));
+    By::name("#client-secret").perform(type("managed-secret-1"));
+    By::text("Сохранить").perform(click());
+    awaitCommand({"configure"});
+    auto expected = gpu;
+    expected["clientId"] = "abc.access";
+    expected["clientSecret"] = "managed-secret-1";
+    EXPECT_EQ(endpoint->input("configure"), expected);
+    By::text("Проверить подключение").check(visible());
+}
+
+TEST_F(DesktopTest, InterventionDialogAsksBeforeDangerousOperation) {
+    auto stopped = agentSession("intervention");
+    stopped["intervention"] = {
+        {"kind", "delete"}, {"paths", {"src/main.cpp", "src/util.cpp", "README.md"}}, {"count", 1000},
+        {"revision", "c0ffee"},
+    };
+    open(Json::array({stopped}));
+    show();
+    await("Разрешить в изолированной копии");
+    By::text("Агент остановлен: опасная операция").check(visible());
+    By::text("Агент пытается: удалить файлы").check(visible());
+    By::text("Файлов: 1 000").check(visible());
+    saveScreenshot("intervention");
+    By::text("Запретить").perform(click());
+    awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
+}
+
+TEST_F(DesktopTest, PausedSessionResumesOrFinishes) {
+    // The endpoint's English reason; the screenshot shows its Russian text (wrapped AText is not matchable).
+    auto paused = agentSession("paused");
+    paused["message"] = "Inference connection lost";
+    open(Json::array({paused}));
+    showOverview();
+    By::text("Сеансы").perform(click());
+    await("Подробнее");
+    By::text("Подробнее").perform(click());
+    await("Продолжить");
+    By::text("Нет связи с моделью").check(visible());
+    saveScreenshot("paused");
+    By::text("Продолжить").perform(click());
+    awaitCommand({"resume", sessionId});
+    await("Завершить и проверить");
+    By::text("Завершить и проверить").perform(click());
+    awaitCommand({"finish", sessionId});
+}
+
+TEST_F(DesktopTest, EventLogShowsAgentEvents) {
+    open(Json::array());
+    auto event = [](const char* action, const char* outcome) {
+        return Json{{"time", "2026-12-20T07:00:01.000000Z"}, {"action", action}, {"outcome", outcome},
+                    {"path", ""}, {"agent", "omp"}, {"session", sessionId}};
+    };
+    auto denied = event("original_delete", "denied");
+    denied["path"] = "release/rollback.txt";
+    auto allowed = event("intervention", "allowed");
+    allowed["count"] = 1000;
+    endpoint->events = Json::array({denied, allowed, event("inference", "disconnected"), event("session", "resumed")});
+    showOverview();
+    By::text("Журнал событий").perform(click());
+    await("Удаление оригинала");
+    By::text("Доступ запрещён").check(visible());
+    By::text("Опасная операция агента").check(visible());
+    By::text("Разрешено в копии").check(visible());
+    By::text("Файлов: 1 000").check(visible());
+    By::text("Подключение к модели").check(visible());
+    By::text("Связь прервана").check(visible());
+    By::text("Возобновлён").check(visible());
+    saveScreenshot("events");
+}
+
+TEST_F(DesktopTest, ProposalDialogDisallowsEverything) {
+    open(Json::array({session("review", Json::array({change("delete", "rollback.txt"), change("edit", "version.txt")}))}));
+    show();
+    await("Разрешить изменения в проекте?");
+    By::text("Разрешить изменения в проекте?").check(visible());
+    // Paths are wrapped AText; the change groups are labels.
+    By::text("Удаление").check(visible());
+    By::text("Правка").check(visible());
+    By::text("Разрешить…").check(visible());
+    saveScreenshot("proposal");
+    By::text("Запретить всё").perform(click());
+    await("Изменения отклонены");
+    EXPECT_TRUE(endpoint->received({"decide", sessionId, "r1"}));
+}
+
+TEST_F(DesktopTest, NewGitPushDenialOpensPolicyDialog) {
+    open(Json::array());
+    showOverview();
+    // Failures that existed before the window opened are not announced again; a new one is.
+    auto blocked = session("failed");
+    blocked["gitPushDenied"] = true;
+    endpoint->setSessions(Json::array({blocked}));
+    By::text("Обновить").perform(click());
+    await("Отправка в Git заблокирована");
+    By::text("Отправка в Git заблокирована").check(visible());
+    saveScreenshot("git-push");
+}

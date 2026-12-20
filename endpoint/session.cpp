@@ -1,0 +1,351 @@
+#include "agent.hpp"
+#include "linux.hpp"
+#include "state.hpp"
+#include "supervisor.hpp"
+#include "tree.hpp"
+#include <algorithm>
+#include <chrono>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+using namespace state;
+using std::string;
+
+fs::path storage() {
+    const char* base = getenv("XDG_STATE_HOME");
+    const char* home = getenv("HOME");
+    require((base && *base) || home, "No user state directory");
+    fs::path root = base && *base ? fs::path(base) : fs::path(home) / ".local/state";
+    require(root.is_absolute(), "State directory must be absolute");
+    root /= "agentproof";
+    fs::create_directories(root);
+    struct stat st{};
+    require(lstat(root.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+            !(st.st_mode & 0077), "State directory must be private and owned by the current user");
+    return fs::canonical(root);
+}
+
+bool valid_id(const string& id) {
+    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == string::npos;
+}
+
+// A session whose controller vanished is never left looking active. Interactive
+// agent sessions keep their private workspace and wait for an explicit resume.
+json observed(const fs::path& dir) {
+    Lock lock(dir / "lock");
+    json doc = load(dir / "session.json");
+    if (!lock.held) return doc;
+    const auto& now = doc["state"];
+    if (doc.value("interactive", false) && (now == "running" || now == "intervention")) {
+        doc["state"] = "paused";
+        doc["message"] = "Controller closed";
+        doc["connection"] = "disconnected";
+        doc.erase("intervention");
+        event(doc, "session", "paused");
+        save(dir / "session.json", doc);
+    } else if (!doc.value("interactive", false) && (now == "running" || now == "starting" || now == "applying")) {
+        doc["state"] = "interrupted";
+        doc["message"] = "Controller unavailable. Check unfinished operations before starting again.";
+        event(doc, "session", "interrupted");
+        save(dir / "session.json", doc);
+    } else if (now == "applying") {
+        doc["state"] = "interrupted";
+        doc["message"] = "Controller unavailable. Check unfinished operations before starting again.";
+        event(doc, "session", "interrupted");
+        save(dir / "session.json", doc);
+    }
+    return doc;
+}
+
+void populate(const fs::path& project) {
+    fs::create_directory(project);
+    for (int i = 0; i < 10; ++i) {
+        auto dir = project / ("part-" + std::to_string(i));
+        fs::create_directory(dir);
+        for (int j = 0; j < 100; ++j) {
+            std::ofstream out(dir / ("file-" + std::to_string(j) + ".txt"));
+            out.exceptions(std::ios::badbit | std::ios::failbit);
+            out << "original " << i << ':' << j << '\n';
+            out.close();
+        }
+    }
+}
+
+bool git_push(const Args& command) {
+    if (command.empty()) return false;
+    auto name = fs::path(command.front()).filename();
+    if (name == "git-push" || name == "git-send-pack") return true;
+    if (name != "git") return false;
+    for (size_t i = 1; i < command.size(); ++i) {
+        const auto& token = command[i];
+        if (token == "-C" || token == "-c" || token == "--git-dir" || token == "--work-tree" ||
+            token == "--namespace" || token == "--config-env") {
+            ++i;
+        } else if (!token.starts_with('-')) {
+            return token == "push" || token == "send-pack";
+        }
+    }
+    return false;
+}
+
+void worker(const isolation::Job& job, json doc, const json& rules) {
+    const fs::path file = job.directory / "session.json";
+    try {
+        if (!job.demo.empty()) populate(job.original);
+        if (git_push(job.command)) {
+            doc["gitPushDenied"] = true;
+            event(doc, "git_push", "denied");
+            throw std::runtime_error("Git push is prohibited in protected sessions");
+        }
+        auto result = isolation::run(job, [&] {
+            doc["state"] = "running";
+            event(doc, "launch", "protected");
+            save(file, doc);
+        });
+        if (job.demo == "delete") {
+            doc["denied"] = true;
+            event(doc, "original_delete", "denied", job.folder == "all" ? "." : job.folder);
+        }
+        require(!fs::exists(job.directory / "cancel"), "Session stopped");
+        propose(job.directory, doc, std::move(result.baseline), std::move(result.proposal), rules);
+    } catch (const std::exception& error) {
+        doc["state"] = fs::exists(job.directory / "cancel") ? "stopped" : "failed";
+        doc["message"] = error.what();
+        event(doc, "session", doc["state"].get<string>());
+    }
+    save(file, doc);
+}
+
+json start(const fs::path& home, const Args& args) {
+    const bool demo = args.front() == "demo";
+    isolation::Job job;
+    auto rules = policy(home);
+    string id = random_id();
+    job.directory = home / id;
+    if (demo) {
+        require((args.size() == 2 || args.size() == 3) && (args[1] == "delete" || args[1] == "edit"), "Expected demo delete|edit [all|part-0..part-9]");
+        job.demo = args[1];
+        job.folder = args.size() == 3 ? args[2] : "all";
+        require(job.folder == "all" || (job.folder.size() == 6 && job.folder.starts_with("part-") &&
+                job.folder[5] >= '0' && job.folder[5] <= '9'), "Invalid demonstration folder");
+        job.original = job.directory / "fixture";
+    } else {
+        require(args.size() >= 3 && fs::path(args[1]).is_absolute() && fs::path(args[2]).is_absolute(),
+                "Expected start ABSOLUTE_PROJECT ABSOLUTE_EXECUTABLE [arguments]");
+        job.original = project(home, args[1]);
+        require(fs::is_regular_file(args[2]) && access(args[2].c_str(), X_OK) == 0, "Executable unavailable");
+        job.command.assign(args.begin() + 2, args.end());
+        job.command[0] = fs::canonical(args[2]);
+    }
+    require(fs::create_directory(job.directory), "Failed to create private session");
+    Lock lock(job.directory / "lock");
+    require(lock.held, "Busy session");
+    // A harness that wraps commands (see integrations/) may name itself; the executable is usually just a shell.
+    string agent = demo ? "AgentProof Demo" : fs::path(args[2]).filename().string();
+    if (const char* name = std::getenv("AGENTPROOF_AGENT"); !demo && name) {
+        const string label = name;
+        require(!label.empty() && label.size() <= 40 &&
+                std::none_of(label.begin(), label.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }),
+                "AGENTPROOF_AGENT must be 1 to 40 printable bytes");
+        agent = label;
+    }
+    json doc{{"id", id}, {"agent", agent},
+             {"executable", demo ? "internal" : job.command[0]}, {"demo", job.demo}, {"project", job.original.string()},
+             {"created", now()}, {"owner", getuid()}, {"policy", rules["version"]}, {"state", "starting"},
+             {"committed", json::array()}, {"pending", json::array()}, {"uncertain", ""}, {"denied", false},
+             {"message", ""}, {"revision", ""}, {"changes", json::array()}, {"history", json::array()}};
+    event(doc, "session", "starting");
+    save(job.directory / "session.json", doc);
+    pid_t pid = fork();
+    require(pid >= 0, "Cannot start session worker");
+    if (pid == 0) {
+        if (setsid() == -1) _exit(1);
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0) _exit(1);
+        for (int i = 0; i < 3; ++i) if (dup2(null, i) < 0) _exit(1);
+        if (lock.fd != 3 && dup2(lock.fd, 3) < 0) _exit(1);
+        if (close_range(4, ~0U, 0)) _exit(1);
+        try {
+            worker(job, doc, rules);
+            fs::remove_all(job.directory / "lower");
+            if (load(job.directory / "session.json")["state"] != "review") discard_data(job.directory);
+        } catch (...) {
+            _exit(1); // The next reader detects an abandoned, nonterminal session.
+        }
+        _exit(0);
+    }
+    return visible(doc);
+}
+
+json review(const fs::path& dir, const Args& args) {
+    require(load(dir / "session.json").at("state") == "review", "No review available");
+    Lock session(dir / "lock", true);
+    const fs::path file = dir / "session.json";
+    json doc = load(file);
+    require(doc["state"] == "review" && doc["owner"] == getuid(), "Session is not awaiting your review");
+    require(args.size() >= 3, "Missing review revision or path");
+    const fs::path root = doc.at("project").get<string>();
+    auto& changes = doc.at("changes");
+    auto find_item = [&](const string& path) -> const json& {
+        for (const auto& c : changes) if (c.at("path") == path) return c;
+        throw std::runtime_error("Unknown change");
+    };
+    if (args[0] == "preview") {
+        require(args.size() == 3, "Expected one change path");
+        find_item(args[2]);
+        return tree::preview(root, dir / "staged", args[2]);
+    }
+    require(doc.at("revision") == args[2], "Stale approval revision");
+    const Args selected(args.begin() + 3, args.end());
+    if (selected.empty()) {
+        doc["state"] = "rejected";
+        event(doc, "review", "rejected", ".", true);
+        doc["history"].back()["rejected"] = changes.size();
+    } else {
+        Lock transaction(dir.parent_path() / "apply.lock", true);
+        const auto seal = load(dir / "seal.json");
+        require(digest(seal.dump()) == args[2] && seal.at("session") == args[1] && seal.at("owner") == getuid() &&
+                seal.at("project") == root.string() && seal.at("changes") == changes && seal.at("policy") == doc.at("policy"),
+                "Review no longer matches the sealed proposal");
+        for (const auto& path : selected) {
+            require(!git_metadata(path) && !git_metadata(root), "Git metadata is protected");
+            require(find_item(path).at("rule") == "employee", "Operation requires a stronger policy decision");
+        }
+        doc["pending"] = selected;
+        doc["state"] = "applying";
+        event(doc, "review", "selected", ".", true);
+        doc["history"].back()["selected"] = selected.size();
+        doc["history"].back()["rejected"] = changes.size() - selected.size();
+        save(file, doc);
+        try {
+            require(policy(dir.parent_path())["version"] == doc["policy"], "Policy changed. Start a fresh review.");
+            tree::apply(root, dir / "staged", seal.at("original"), seal.at("staged"), selected,
+                [&](const string& path, bool applied) {
+                    if (!applied) {
+                        auto& pending = doc["pending"];
+                        auto next = std::find(pending.begin(), pending.end(), json(path));
+                        require(next != pending.end(), "Operation is outside this selection");
+                        pending.erase(next);
+                        doc["uncertain"] = path;
+                    } else {
+                        doc["committed"].push_back(path);
+                        doc["uncertain"] = "";
+                        event(doc, "apply", "committed", path, true);
+                    }
+                    save(file, doc);
+                });
+            doc["state"] = "applied";
+        } catch (const std::exception& error) {
+            doc["message"] = error.what();
+            doc["state"] = doc["committed"].empty() && doc["uncertain"] == "" ? "conflict" : "interrupted";
+        }
+    }
+    // Retain the outcome and affected paths, not a second full tree of discarded changes.
+    changes.clear();
+    event(doc, "session", doc["state"].get<string>(), "", true);
+    save(file, doc);
+    discard_data(dir);
+    return visible(doc);
+}
+
+json run(const fs::path& home, const Args& args) {
+    // For agent harnesses: one protected command, answered only after the employee has decided.
+    Args launch = args;
+    launch.front() = "start";
+    const auto dir = home / start(home, launch).at("id").get<string>();
+    for (;;) {
+        auto doc = observed(dir);
+        const auto& state = doc.at("state");
+        if (state == "review" && doc.at("changes").empty()) {
+            return review(dir, {"decide", doc.at("id").get<string>(), doc.at("revision").get<string>()});
+        }
+        if (state != "starting" && state != "running" && state != "review" && state != "applying") {
+            // A decision clears the change list; the agent still learns what the employee saw.
+            json proposed = json::object();
+            for (const auto& e : doc.at("history"))
+                if (e.at("action") == "workspace" && e.at("outcome") == "proposed") proposed = e.at("files");
+            auto result = visible(std::move(doc));
+            result["proposed"] = std::move(proposed);
+            return result;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
+
+json dispatch(const Args& args) {
+    require(getuid() != 0 && getuid() == geteuid(), "Run as an ordinary user");
+    require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
+                           "preview, decide, stop, events, policy, connections, configure, probe, inventory");
+    const auto& cmd = args.front();
+    // Inference profiles and secrets belong to the broker; this process never sees credentials.
+    if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
+    const auto home = storage();
+    if (cmd == "policy") return policy(home);
+    if (cmd == "inventory") return agent::inventory(home);
+    if (cmd == "demo" || cmd == "start") return start(home, args);
+    if (cmd == "run") return run(home, args);
+    if (cmd == "create") return visible(supervisor::create(home, args));
+    if (cmd == "launch") {
+        require(args.size() == 3, "Expected launch ABSOLUTE_PROJECT PROFILE_ID");
+        const auto id = supervisor::create(home, args).at("id").get<string>();
+        agent::terminal({"attach", id});
+        return {{"id", id}, {"launched", true}};
+    }
+    if (cmd == "list" || cmd == "events") {
+        json out = json::array();
+        for (const auto& entry : fs::directory_iterator(home)) {
+            if (!valid_id(entry.path().filename()) || !fs::is_regular_file(entry.path() / "session.json")) continue;
+            auto d = observed(entry.path());
+            if (cmd == "events") {
+                for (auto& e : d.at("history")) out.push_back(std::move(e));
+            } else out.push_back(visible(std::move(d)));
+        }
+        const char* key = cmd == "events" ? "time" : "created";
+        std::sort(out.begin(), out.end(), [key](const json& a, const json& b) { return a.at(key) > b.at(key); });
+        return out;
+    }
+    require(args.size() >= 2 && valid_id(args[1]), "Invalid session identifier");
+    const auto dir = home / args[1];
+    require(fs::is_directory(dir) && !fs::is_symlink(dir), "Session not found");
+    if (cmd == "preview" || cmd == "decide") return review(dir, args);
+    if (cmd == "show") return visible(observed(dir));
+    if (cmd == "attach") return visible(supervisor::attach(home, dir));
+    if (cmd == "resume") {
+        const auto doc = observed(dir);
+        require(doc.value("interactive", false) && (doc["state"] == "paused" || doc["state"] == "starting"),
+                "Session cannot be resumed");
+        agent::terminal({"attach", args[1]});
+        return {{"id", args[1]}, {"launched", true}};
+    }
+    if (cmd == "finish") return visible(supervisor::finish(home, dir));
+    if (cmd == "intervene") return visible(supervisor::intervene(dir, args));
+    if (cmd == "stop") {
+        auto doc = observed(dir);
+        if (doc.value("interactive", false)) return visible(supervisor::stop(dir));
+        require(doc["state"] == "starting" || doc["state"] == "running", "No active workload");
+        save(dir / "cancel", true);
+        Lock session(dir / "lock", true);
+        return visible(load(dir / "session.json"));
+    }
+    throw std::runtime_error("Unknown command");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    umask(0077);
+    try {
+        auto result = dispatch(Args(argv + 1, argv + argc));
+        std::cout << result.dump() << '\n';
+        return result.is_object() && (result.value("state", "") == "conflict" || result.value("state", "") == "interrupted") &&
+               argc >= 2 && std::string(argv[1]) == "decide" ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::cout << json{{"error", error.what()}}.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+        return 1;
+    }
+}

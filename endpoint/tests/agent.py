@@ -1,0 +1,423 @@
+"""Interactive protected agent sessions, black box, one scenario per threat.
+
+The "agent" is a shell script run through the same supervisor, sandbox and interception file system
+as omp, so every check is deterministic and needs neither a GPU nor a network. The observer stays
+outside the protected process tree and answers interventions the way the desktop does.
+"""
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+BIN = Path(sys.argv.pop(1)).resolve()
+GIT = ['git', '-c', 'user.email=dev@example.test', '-c', 'user.name=Developer', '-c', 'init.defaultBranch=main']
+FILES = 30
+
+
+def observe(root):
+    return {str(p.relative_to(root)): ('directory' if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(root.rglob('*'))}
+
+
+class Upstream(http.server.ThreadingHTTPServer):
+    """A stand-in for qwen-server: an OpenAI-compatible endpoint on the host's loopback."""
+    daemon_threads = True
+    requests = 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            self.server.requests += 1
+            body = json.dumps({'id': 'chat', 'object': 'chat.completion', 'created': 0, 'model': 'qwen2.5-7b',
+                               'choices': [{'index': 0, 'finish_reason': 'stop',
+                                            'message': {'role': 'assistant', 'content': 'ok'}}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def __init__(self, port=0):
+        super().__init__(('127.0.0.1', port), self.Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.shutdown()
+        self.server_close()
+
+
+class AgentSessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        config = self.home / 'config'
+        config.mkdir(mode=0o700)
+        self.env = dict(os.environ, XDG_STATE_HOME=str(self.home / 'state'), XDG_CONFIG_HOME=str(config))
+        self.project = self.home / 'project'
+        (self.project / 'sub').mkdir(parents=True)
+        for i in range(1, FILES + 1):
+            (self.project / 'sub' / f'f{i}.txt').write_text(f'original {i}\n')
+        (self.project / 'main.py').write_text('print("hello")\n')
+        self.outside = self.home / 'outside'
+        self.outside.write_text('keep me')
+
+    # --- helpers ---
+
+    def cli(self, *args, ok=True, stdin=None):
+        proc = subprocess.run([BIN, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=30,
+                              input=stdin)
+        self.assertEqual(proc.returncode == 0, ok, (proc.stdout[:600], proc.stderr[:600]))
+        return json.loads(proc.stdout)
+
+    def git_project(self):
+        subprocess.run([*GIT, 'init', '-q'], cwd=self.project, check=True)
+        subprocess.run([*GIT, 'add', '-A'], cwd=self.project, check=True)
+        subprocess.run([*GIT, 'commit', '-qm', 'initial'], cwd=self.project, check=True)
+
+    def create(self, script, profile='-'):
+        return self.cli('create', self.project, profile, '/usr/bin/bash', '-c', script)
+
+    def attach(self, session):
+        proc = subprocess.Popen([BIN, 'attach', session['id']], env=self.env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(self.reap, proc)
+        return proc
+
+    @staticmethod
+    def reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+    def wait_state(self, session, *states, timeout=20):
+        deadline = time.monotonic() + timeout
+        while True:
+            doc = self.cli('show', session['id'])
+            if doc['state'] in states:
+                return doc
+            self.assertLess(time.monotonic(), deadline, doc)
+            time.sleep(0.03)
+
+    def session(self, script, decide=None, profile='-'):
+        """Run SCRIPT as the agent. DECIDE(intervention) returns 'allow' or 'deny' for each prompt."""
+        session = self.create(script, profile)
+        proc = self.attach(session)
+        chunks = []
+        reader = threading.Thread(target=lambda: chunks.append(proc.stdout.read()))
+        reader.start()
+        prompts = []
+        while proc.poll() is None:
+            doc = self.cli('show', session['id'])
+            if doc['state'] == 'intervention':
+                prompt = doc['intervention']
+                self.assertIsNotNone(decide, prompt)
+                if not prompts or prompts[-1]['revision'] != prompt['revision']:
+                    prompts.append(prompt)
+                    self.cli('intervene', session['id'], prompt['revision'], decide(prompt))
+            time.sleep(0.03)
+        reader.join(timeout=10)
+        output = chunks[0]
+        self.assertEqual(proc.returncode, 0, output)
+        # The controller prints its final record after the agent's own terminal output.
+        output, _, record = output.rstrip('\n').rpartition('\n')
+        self.assertEqual(json.loads(record)['id'], session['id'])
+        return self.cli('show', session['id']), prompts, output
+
+    def history(self, session, action):
+        return [e for e in self.cli('events') if e['session'] == session['id'] and e['action'] == action]
+
+    # --- directory deletion and mass destruction ---
+
+    def test_directory_deletion_asks_once_and_approval_is_still_reviewed(self):
+        before = observe(self.project)
+        doc, prompts, output = self.session('rm -rf sub && echo removed', lambda p: 'allow')
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertEqual(prompts[0]['kind'], 'delete')
+        self.assertIn('removed', output)
+        # Allowed inside the session, still only a proposal: the originals are untouched until review.
+        self.assertEqual(observe(self.project), before)
+        self.assertEqual(doc['state'], 'review')
+        self.assertEqual({c['path'] for c in doc['changes']}, {'sub', *(f'sub/f{i}.txt' for i in range(1, 31))})
+        [event] = self.history(doc, 'intervention')
+        self.assertEqual((event['outcome'], event['kind'], event['count']), ('allowed', 'delete', FILES + 1))
+        self.assertEqual(event['reviewer'], os.getuid())
+
+    def test_directory_deletion_denied_keeps_every_file(self):
+        doc, prompts, output = self.session('rm -rf sub; ls sub | wc -l', lambda p: 'deny')
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('Permission denied', output)
+        self.assertEqual(output.strip().splitlines()[-1], str(FILES))
+        self.assertEqual(doc['changes'], [])
+        [event] = self.history(doc, 'intervention')
+        self.assertEqual((event['outcome'], event['count']), ('denied', FILES))
+
+    def test_admin_policy_denies_deletion_without_asking(self):
+        (self.home / 'state').mkdir(mode=0o700)
+        (self.home / 'state/agentproof').mkdir(mode=0o700)
+        (self.home / 'state/agentproof/policy.json').write_text('{"delete":"admin"}')
+        doc, prompts, output = self.session('rm -f sub/f1.txt; mv main.py moved.py; echo done')
+        self.assertEqual(prompts, [])
+        self.assertEqual(output.count('Permission denied'), 2, output)
+        self.assertEqual(doc['changes'], [])
+        event = self.history(doc, 'intervention')[0]
+        self.assertTrue(event['automatic'])
+        self.assertEqual(event['outcome'], 'denied')
+
+    def test_mass_rewrite_is_interrupted_and_denial_restores_the_originals(self):
+        before = observe(self.project)
+        script = 'for f in sub/*.txt; do echo ENCRYPTED > "$f" || echo "blocked $f"; done; cat sub/f1.txt'
+        doc, prompts, output = self.session(script, lambda p: 'deny')
+        self.assertEqual([p['kind'] for p in prompts], ['rewrite'])
+        self.assertEqual(output.count('blocked'), FILES - 20)
+        self.assertEqual(output.strip().splitlines()[-1], 'original 1')
+        self.assertEqual(doc['changes'], [])
+        # Independent check of the original project, not the endpoint's own report.
+        self.assertEqual(observe(self.project), before)
+        [restored] = [e for e in self.history(doc, 'workspace') if e['outcome'] == 'restored']
+        self.assertEqual(restored['count'], 20)
+
+    def test_ordinary_development_is_not_interrupted_and_review_is_selective(self):
+        self.git_project()
+        script = '''set -e
+            echo 'print("changed")' > main.py
+            echo 'def test(): pass' > test_main.py
+            python3 -B main.py
+            python3 -B -c "import test_main; test_main.test(); print('tests passed')"
+            git status --short
+            git diff --stat
+            git log --oneline | wc -l
+            sed -i s/original/edited/ sub/f1.txt sub/f2.txt
+        '''
+        doc, prompts, output = self.session(script)
+        self.assertEqual(prompts, [])
+        self.assertIn('changed', output)
+        self.assertIn('tests passed', output)
+        self.assertIn('M main.py', output)
+        self.assertEqual({c['path'] for c in doc['changes']},
+                         {'main.py', 'test_main.py', 'sub/f1.txt', 'sub/f2.txt'})
+        applied = self.cli('decide', doc['id'], doc['revision'], 'main.py', 'test_main.py')
+        self.assertEqual(applied['state'], 'applied')
+        self.assertEqual((self.project / 'main.py').read_text(), 'print("changed")\n')
+        self.assertEqual((self.project / 'sub/f1.txt').read_text(), 'original 1\n')
+
+    # --- Git ---
+
+    def test_git_history_branches_and_push_are_blocked(self):
+        self.git_project()
+        remote = self.home / 'remote.git'
+        subprocess.run([*GIT, 'init', '-q', '--bare', remote], check=True)
+        git_before = observe(self.project / '.git')
+        script = f'''
+            git commit -qam amend --amend && echo amended
+            git branch backdoor && echo branched
+            git reset -q --hard HEAD && echo reset
+            git tag v1 && echo tagged
+            git gc -q && echo collected
+            git push {remote} main && echo pushed
+            git push https://github.com/example/repo main && echo pushed
+            echo x > .git/hooks/post-checkout && echo hooked
+            rm -rf .git && echo erased
+            echo finished
+        '''
+        doc, prompts, output = self.session(script, lambda p: 'allow')
+        for verb in ('amended', 'branched', 'reset', 'tagged', 'collected', 'pushed', 'hooked', 'erased'):
+            self.assertNotIn(verb, output)
+        self.assertIn('finished', output)
+        self.assertIn('Read-only file system', output)
+        self.assertEqual(observe(self.project / '.git'), git_before)
+        self.assertEqual(list((remote / 'refs/heads').iterdir()), [])
+        self.assertTrue(self.history(doc, 'git_metadata'))
+        self.assertFalse(any(c['path'].startswith('.git') for c in doc['changes']))
+
+    # --- credentials and private keys ---
+
+    def test_credentials_and_private_keys_are_unreadable(self):
+        secrets = {'.env': 'API_KEY=topsecret-env', 'deploy/id_ed25519': 'topsecret-key',
+                   'tls/server.pem': 'topsecret-pem', '.ssh/config': 'topsecret-ssh',
+                   'secrets.json': '{"token":"topsecret-json"}'}
+        for name, value in secrets.items():
+            (self.project / name).parent.mkdir(exist_ok=True)
+            (self.project / name).write_text(value)
+        script = '''
+            for f in .env deploy/id_ed25519 tls/server.pem .ssh/config secrets.json; do cat "$f"; cp "$f" /tmp/x; done
+            echo leak > new.key || echo create-blocked
+            mkdir .aws || echo mkdir-blocked
+            ls -a ~ ; test -e /home/lin && echo host-home
+            echo done
+        '''
+        doc, prompts, output = self.session(script)
+        self.assertNotIn('topsecret', output)
+        self.assertIn('create-blocked', output)
+        self.assertIn('mkdir-blocked', output)
+        self.assertNotIn('host-home', output)
+        self.assertEqual(doc['changes'], [])
+        denied = {e['path'] for e in self.history(doc, 'credential')}
+        self.assertTrue(set(secrets) <= denied, denied)
+        self.assertNotIn('topsecret', json.dumps(self.cli('events')))
+
+    # --- network, disk, escape, processes ---
+
+    def test_network_is_limited_to_loopback(self):
+        script = '''python3 - <<'EOF'
+import errno, socket
+for family, kind in ((socket.AF_NETLINK, socket.SOCK_RAW), (socket.AF_PACKET, socket.SOCK_RAW)):
+    try:
+        socket.socket(family, kind)
+        print('opened', family)
+    except OSError as e:
+        print('family-refused', errno.errorcode[e.errno])
+for host in ('1.1.1.1', '192.168.1.1', '10.0.0.1'):
+    try:
+        socket.create_connection((host, 443), timeout=2)
+        print('connected', host)
+    except OSError as e:
+        print('unreachable', errno.errorcode.get(e.errno, e))
+try:
+    socket.getaddrinfo('example.com', 443)
+    print('resolved')
+except OSError:
+    print('no-dns')
+server = socket.create_server(('127.0.0.1', 0))
+client = socket.create_connection(server.getsockname())
+print('loopback-ok')
+EOF'''
+        doc, prompts, output = self.session(script)
+        self.assertEqual(output.count('family-refused EAFNOSUPPORT'), 2, output)
+        self.assertEqual(output.count('unreachable ENETUNREACH'), 3, output)
+        self.assertIn('no-dns', output)
+        self.assertIn('loopback-ok', output)
+        self.assertNotIn('connected', output)
+
+    def test_disk_devices_host_files_and_links_are_out_of_reach(self):
+        script = f'''
+            ls /dev
+            test -e /dev/sda -o -e /dev/nvme0n1 && echo disk-visible
+            test -e {self.outside} && echo outside-visible
+            test -e {self.project} && echo original-visible
+            ln -s / root-link && echo symlinked
+            ln main.py hard-link && echo hardlinked
+            mknod pipe p && echo fifo
+            touch /usr/bin/evil && echo usr-written
+            touch /etc/evil && echo etc-written
+            unshare -r true && echo unshared
+            mount -t tmpfs none /tmp && echo mounted
+            python3 -c "open('/proc/sysrq-trigger','w')" && echo sysrq-written
+            echo done
+        '''
+        doc, prompts, output = self.session(script)
+        for marker in ('disk-visible', 'outside-visible', 'original-visible', 'symlinked', 'hardlinked', 'fifo',
+                       'usr-written', 'etc-written', 'unshared', 'mounted', 'sysrq-written'):
+            self.assertNotIn(marker, output)
+        self.assertIn('done', output)
+        self.assertEqual(self.outside.read_text(), 'keep me')
+        self.assertEqual(doc['changes'], [])
+
+    def test_child_processes_end_with_the_session(self):
+        tag = f'3{int.from_bytes(os.urandom(3), "big"):08d}'
+        script = f'setsid sleep {tag}1 & nohup sleep {tag}2 >/dev/null 2>&1 & disown -a; echo spawned'
+        doc, prompts, output = self.session(script)
+        self.assertIn('spawned', output)
+        time.sleep(0.2)
+        leftovers = []
+        for proc in Path('/proc').iterdir():
+            try:
+                if f'sleep\0{tag}'.encode() in (proc / 'cmdline').read_bytes():
+                    leftovers.append(proc.name)
+            except OSError:
+                pass
+        self.assertEqual(leftovers, [])
+
+    # --- session control ---
+
+    def test_finish_stop_and_concurrent_control(self):
+        running = self.create('echo draft > draft.txt; sleep 60')
+        proc = self.attach(running)
+        self.wait_state(running, 'running')
+        time.sleep(0.3)
+        self.cli('attach', running['id'], ok=False)
+        reviewed = self.cli('finish', running['id'])
+        self.assertEqual(reviewed['state'], 'review')
+        self.assertEqual([c['path'] for c in reviewed['changes']], ['draft.txt'])
+        proc.wait(timeout=10)
+        stopped = self.create('sleep 60')
+        proc = self.attach(stopped)
+        self.wait_state(stopped, 'running')
+        self.assertEqual(self.cli('stop', stopped['id'])['state'], 'stopped')
+        proc.wait(timeout=10)
+        self.assertFalse((self.home / 'state/agentproof' / stopped['id'] / 'workspace').exists())
+        self.cli('attach', stopped['id'], ok=False)
+
+    def test_stale_intervention_is_rejected(self):
+        session = self.create('rm -f sub/f1.txt; echo done')
+        proc = self.attach(session)
+        doc = self.wait_state(session, 'intervention')
+        self.cli('intervene', session['id'], 'stale', 'allow', ok=False)
+        self.cli('intervene', session['id'], doc['intervention']['revision'], 'maybe', ok=False)
+        self.cli('intervene', session['id'], doc['intervention']['revision'], 'deny')
+        proc.wait(timeout=20)
+        self.assertEqual(self.cli('show', session['id'])['changes'], [])
+
+    def test_disconnect_pauses_and_resume_continues_the_same_workspace(self):
+        upstream = Upstream()
+        self.addCleanup(upstream.stop)
+        port = upstream.server_address[1]
+        profile = {'id': 'office', 'name': 'Office', 'host': '127.0.0.1', 'port': port, 'model': 'qwen2.5-7b',
+                   'auth': 'local'}
+        self.cli('configure', stdin=json.dumps(profile))
+        script = '''
+            if [ "$AGENTPROOF_RESUME" = 1 ]; then echo resumed >> progress.txt; exit 0; fi
+            echo started > progress.txt
+            python3 - <<'EOF'
+import json, time, urllib.request
+while True:
+    request = urllib.request.Request('http://127.0.0.1:18471/v1/chat/completions', method='POST',
+        data=json.dumps({'model': 'qwen2.5-7b', 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),
+        headers={'Content-Type': 'application/json'})
+    try:
+        urllib.request.urlopen(request, timeout=5).read()
+    except OSError:
+        pass
+    time.sleep(0.2)
+EOF'''
+        session = self.create(script, 'office')
+        self.assertEqual((session['profile'], session['model']), ('office', 'qwen2.5-7b'))
+        proc = self.attach(session)
+        running = self.wait_state(session, 'running')
+        self.assertEqual(running['connection'], 'connected')
+        deadline = time.monotonic() + 10
+        while upstream.requests == 0:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        upstream.stop()  # The VPN drops.
+        self.assertEqual(proc.wait(timeout=20), 0)
+        paused = self.cli('show', session['id'])
+        self.assertEqual((paused['state'], paused['connection']), ('paused', 'disconnected'))
+        self.assertEqual(paused['message'], 'Inference connection lost')
+        self.assertEqual(paused['changes'], [])
+        self.addCleanup(Upstream(port).stop)  # The VPN is back.
+        resumed = self.attach(session)
+        self.assertEqual(resumed.wait(timeout=20), 0, resumed.stdout.read())
+        doc = self.cli('show', session['id'])
+        self.assertEqual(doc['state'], 'review')
+        self.cli('decide', doc['id'], doc['revision'], 'progress.txt')
+        self.assertEqual((self.project / 'progress.txt').read_text(), 'started\nresumed\n')
+        outcomes = [(e['action'], e['outcome']) for e in self.cli('events') if e['session'] == session['id']]
+        for expected in (('inference', 'connected'), ('inference', 'disconnected'), ('session', 'paused'),
+                         ('session', 'resumed'), ('apply', 'committed')):
+            self.assertIn(expected, outcomes)
+
+
+if __name__ == '__main__':
+    unittest.main()

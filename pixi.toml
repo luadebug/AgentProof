@@ -1,0 +1,83 @@
+[workspace]
+channels = ['conda-forge']
+name = "AgentProof"
+platforms = ['linux-64']
+version = "0.1.0"
+
+# The newer glibc sysroot requires AVX2. Use its kernel headers alone for Landlock ABI 5.
+[feature.uapi.dependencies]
+kernel-headers_linux-64 = "6.12.*"
+
+[feature.uapi.tasks]
+headers = 'ln -sfn "$CONDA_PREFIX/x86_64-conda-linux-gnu/sysroot/usr/include/linux/landlock.h" build/pixi/uapi/linux/landlock.h'
+
+[environments]
+headers = { features = ["uapi"], no-default-feature = true }
+
+[tasks]
+configure = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
+build = { cmd = "cmake --build build/pixi -j2 --target all Tests", depends-on = ["configure"] }
+test = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" ctest --test-dir build/pixi --output-on-failure', depends-on = ["build"] }
+desktop = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" build/pixi/bin/agentproof-desktop', depends-on = ["build"] }
+# Debug build with AUI's remote agent (aui::dev_extras) and the aui-remote client in build/pixi-dev/bin.
+configure-dev = 'mkdir -p build/pixi/uapi/linux && pixi run --locked -e headers headers && cmake -S . -B build/pixi-dev -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="$CXXFLAGS -I\"$PWD/build/pixi/uapi\"" -DBWRAP="$CONDA_PREFIX/bin/bwrap" -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"'
+build-dev = { cmd = "cmake --build build/pixi-dev --target all Tests", depends-on = ["configure-dev"] }
+# Destructive agent tests run only in the disposable Terraform sandbox under build/sandbox, never in `test`.
+sandbox = 'terraform -chdir=terraform/sandbox init -input=false && terraform -chdir=terraform/sandbox apply -auto-approve -input=false'
+sandbox-destroy = "terraform -chdir=terraform/sandbox destroy -auto-approve -input=false"
+test-e2e = { cmd = "python -I endpoint/tests/omp_e2e.py build/pixi/bin/agentproof-endpoint build/sandbox/release -v", depends-on = ["build", "sandbox"] }
+# omp (installed separately) in a protected session on the sandbox project, through an approved connection.
+omp-demo = { cmd = 'LD_LIBRARY_PATH="$CONDA_PREFIX/lib" build/pixi/bin/agentproof-endpoint launch "$PIXI_PROJECT_ROOT/build/sandbox/release" {{ profile }}', args = ["profile"], depends-on = ["build", "sandbox"] }
+# Genuine GIF of one scenario (docs/media/record.py) on a private X display, through a saved connection.
+record = { cmd = 'env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY xvfb-run -n 3 -s "-screen 0 1920x760x24 -nolisten tcp" python -I docs/media/record.py {{ scenario }} {{ profile }}', args = ["scenario", "profile"], depends-on = ["build", "sandbox"] }
+
+# AUI.Boot builds AUI master and its dependencies once into build/aui and reuses them. ccache covers
+# every CMake build, including AUI.Boot's, so a clean rebuild only links. Keep compilation load moderate.
+[activation.env]
+AUIB_CACHE_DIR = "$PIXI_PROJECT_ROOT/build/aui"
+CCACHE_DIR = "$PIXI_PROJECT_ROOT/build/ccache"
+CMAKE_C_COMPILER_LAUNCHER = "ccache"
+CMAKE_CXX_COMPILER_LAUNCHER = "ccache"
+CMAKE_BUILD_PARALLEL_LEVEL = "12"
+
+[dependencies]
+python = "3.12.*"
+gxx_linux-64 = "15.*"
+sysroot_linux-64 = "2.34.*"
+cmake = ">=3.24"
+ninja = ">=1.13.2,<2"
+pkg-config = ">=0.29.2,<0.30"
+openssl = ">=3"
+nlohmann_json = ">=3.10"
+libseccomp = ">=2.6.2,<3"
+libcurl = ">=8.24.0,<9"
+curl = ">=8.24.0,<9"
+bubblewrap = ">=0.13"
+git = ">=2.56.1,<3"
+gtk3 = ">=3.24.52,<4"
+fontconfig = ">=2.18.4,<3"
+xorg-libxcursor = ">=1.2.3,<2"
+xorg-libxext = ">=1.3.7,<2"
+xorg-libxtst = ">=1.2.6,<2"
+dbus = ">=1.16.2,<2"
+libglx = ">=1.7.1,<2"
+libopengl = ">=1.7.1,<2"
+libvulkan-loader = ">=1.4.370.0,<2"
+cryptography = ">=44"
+ffmpeg = { version = "8.*", build = "*gpl*" }
+x264 = ">=1!164.3095,<1!165"
+pillow = ">=13.0.0,<14"
+python-mss = ">=10"
+xorg-libxfixes = ">=6.0.2,<7"
+glew = ">=2.3.0,<3"
+libgl-devel = ">=1.7.1,<2"
+libglx-devel = ">=1.7.1,<2"
+libopengl-devel = ">=1.7.1,<2"
+zlib = ">=1.3.2,<2"
+expat = ">=2.11.0,<3"
+libglu = ">=9.0.3,<10"
+ccache = ">=4.14.4,<5"
+glib = ">=2.90.3,<3"
+terraform = ">=1.17.2,<2"
+libfuse3 = ">=3.18"
+python-xlib = ">=0.33,<0.34"

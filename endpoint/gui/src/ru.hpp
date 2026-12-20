@@ -1,0 +1,295 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+
+namespace desktop::ru {
+inline constexpr char title[] = "AgentProof Endpoint Protection";
+inline constexpr char product[] = "Endpoint Protection";
+inline constexpr char overview[] = "Обзор";
+inline constexpr char sessions[] = "Сеансы";
+inline constexpr char launch[] = "Запуск задачи";
+inline constexpr char history[] = "Журнал событий";
+inline constexpr char active[] = "Защита активна";
+inline constexpr char noLink[] = "Нет связи со службой";
+inline constexpr char platform[] = "Linux  ·  x86_64";
+inline constexpr char protectedTitle[] = "Защита сеансов";
+inline constexpr char protectedHelp[] = "В защищённых сеансах агенты работают с копиями проектов. Вы решаете, какие изменения перенести в оригинал.";
+inline constexpr char attentionTitle[] = "Требуется ваше решение";
+inline constexpr char attentionHelp[] = "Агенты ждут вашего решения. Оригиналы не изменены. Сеансов: ";
+inline constexpr char offlineTitle[] = "Состояние защиты не подтверждено";
+inline constexpr char welcome[] = "Добро пожаловать в AgentProof";
+inline constexpr char welcomeIntro[] = "Поручите задачу агенту. Он будет работать с копией проекта. В оригинал попадут только те изменения, которые вы одобрите.";
+inline constexpr char reviewNow[] = "Проверить изменения";
+inline constexpr char newTask[] = "Запустить агента";
+inline constexpr char firstRun[] = "Запустить тест";
+inline constexpr char statRunning[] = "В изоляции";
+inline constexpr char statPending[] = "Ждут решения";
+inline constexpr char statTotal[] = "Всего сеансов";
+inline constexpr char statBlocked[] = "Заблокировано";
+inline constexpr char firstTask[] = "Начните с тестового проекта";
+inline constexpr char firstHelp[] = "Проверьте, что произойдёт при попытке удалить 1 000 файлов. Ваши данные и модель не нужны.";
+inline constexpr char ownTask[] = "Работа со своим проектом";
+inline constexpr char ownHelp[] = "Откройте omp в отдельном терминале или запустите свою программу в изоляции.";
+inline constexpr char components[] = "Компоненты защиты";
+inline constexpr char isolation[] = "Изоляция проекта";
+inline constexpr char isolationOn[] = "Включена";
+inline constexpr char editRule[] = "Создание и правка файлов";
+inline constexpr char deleteRule[] = "Удаление, замена и очистка";
+inline constexpr char deviceRule[] = "Прямой доступ к дискам";
+inline constexpr char gitRule[] = "Отправка в Git и данные .git";
+inline constexpr char inferenceRule[] = "Запросы к модели";
+inline constexpr char policyHelp[] = "Правила задаёт администратор. Запрещённые операции и изменения, требующие его решения, нельзя разрешить в этом окне.";
+inline constexpr char version[] = "Версия политики: ";
+inline constexpr char scope[] = "Защита действует только в сеансах AgentProof и их дочерних процессах. Она не распространяется на другие программы и удалённые серверы.";
+inline constexpr char inventory[] = "Агенты на устройстве";
+inline constexpr char inventoryHelp[] = "Обнаруженные процессы на момент обновления. Запрет по политике относится к запуску через AgentProof. Программы вне защищённых сеансов не блокируются.";
+inline constexpr char noAgents[] = "Запущенные агенты не обнаружены.";
+inline constexpr char protectedAgent[] = "Защищён";
+inline constexpr char unprotectedAgent[] = "Без защиты";
+inline constexpr char prohibitedAgent[] = "Запрещён";
+inline constexpr char agentName[] = "ПРОГРАММА";
+inline constexpr char agentPid[] = "PID";
+inline constexpr char agentStatus[] = "СОСТОЯНИЕ";
+inline constexpr char tabAgent[] = "Запустить агента";
+inline constexpr char tabProgram[] = "Своя программа";
+inline constexpr char tabTest[] = "Тест на 1 000 файлов";
+inline constexpr char agentTitle[] = "Защищённый сеанс omp";
+inline constexpr char agentHelp[] = "Задавайте задания в отдельном терминале. Агент работает с личной копией проекта. Запросы к модели могут содержать код и другие данные проекта.";
+inline constexpr char terminal[] = "Открыть терминал";
+inline constexpr char notChat[] = "AgentProof не передаёт задания агенту и не показывает переписку с ним. Работа с omp идёт только в терминале.";
+inline constexpr char projectRequired[] = "Выберите папку проекта или укажите полный путь к ней.";
+inline constexpr char profileRequired[] = "Выберите подключение к модели.";
+inline constexpr char connection[] = "Подключение к модели";
+inline constexpr char managed[] = "Подключения и модели выбирает администратор. Вы можете только ввести свои ключи доступа.";
+inline constexpr char noManaged[] = "Нет разрешённых подключений. Обратитесь к администратору.";
+inline constexpr char noConnections[] = "Добавьте сервер модели, чтобы открыть сеанс.";
+inline constexpr char addConnection[] = "Добавить подключение";
+inline constexpr char editConnection[] = "Настроить";
+inline constexpr char credentials[] = "Ввести ключи";
+inline constexpr char probe[] = "Проверить подключение";
+inline constexpr char available[] = "Доступные модели";
+inline constexpr char noModels[] = "Сервер не вернул ни одной модели.";
+inline constexpr char missingModel[] = "Модели этого подключения нет в ответе сервера.";
+inline constexpr char selectModel[] = "Нажмите на модель, чтобы выбрать её.";
+inline constexpr char profileName[] = "Название";
+inline constexpr char host[] = "Хост или IP-адрес";
+inline constexpr char hostHelp[] = "Без схемы, порта и пути, например qwen.example.com или 10.0.0.5.";
+inline constexpr char port[] = "Порт";
+inline constexpr char model[] = "ID модели";
+inline constexpr char auth[] = "Авторизация";
+inline constexpr char cloudflare[] = "Cloudflare Access";
+inline constexpr char bearer[] = "Токен Bearer";
+inline constexpr char local[] = "Без ключей (127.0.0.1)";
+inline constexpr char token[] = "Токен";
+inline constexpr char clientId[] = "Client ID";
+inline constexpr char clientSecret[] = "Client Secret";
+inline constexpr char secretHelp[] = "Ключи хранятся только на этом компьютере и не попадают в сеанс агента. Сохранённые ключи здесь не показываются.";
+inline constexpr char keepKeys[] = "Оставьте ключи пустыми, чтобы использовать сохранённые для этого адреса, порта и способа авторизации.";
+inline constexpr char readOnly[] = "Настройки подключения задал администратор. Их нельзя изменить.";
+inline constexpr char saveConnection[] = "Сохранить";
+inline constexpr char invalidConnection[] = "Заполните название, хост, порт от 1 до 65535 и модель.";
+inline constexpr char invalidKeys[] = "Введите оба ключа Cloudflare: Client ID и Client Secret.";
+inline constexpr char invalidLocal[] = "Без ключей можно подключиться только к хосту 127.0.0.1.";
+inline constexpr char missingKeys[] = "Введите ключи доступа.";
+inline constexpr char saveFailed[] = "Не удалось сохранить подключение. Проверьте адрес, модель, ключи и разрешения администратора.";
+inline constexpr char probeFailed[] = "Не удалось проверить подключение. Проверьте адрес, порт, ключи и доступность сервера. ";
+inline constexpr char inferenceDenied[] = "Политика запрещает отправлять запросы к модели.";
+inline constexpr char modelOnline[] = "Модель доступна";
+inline constexpr char modelOffline[] = "Нет связи с моделью";
+inline constexpr char interventionTitle[] = "Агент остановлен: опасная операция";
+inline constexpr char interventionHelp[] = "Агент ждёт вашего решения. Оригиналы не изменены: операция затронет только изолированную копию проекта. Все изменения копии вы проверите при завершении сеанса.";
+inline constexpr char attempted[] = "Агент пытается: ";
+inline constexpr char affected[] = "Файлов: ";
+inline constexpr char samples[] = "Примеры путей";
+inline constexpr char allowCopy[] = "Разрешить в изолированной копии";
+inline constexpr char denyOperation[] = "Запретить";
+inline constexpr char launchHelp[] = "Выберите локальную программу без сетевого доступа и интерактивного ввода. Она будет работать с копией проекта. Вы решите, какие изменения перенести в оригинал.";
+inline constexpr char project[] = "Папка проекта";
+inline constexpr char executable[] = "Исполняемый файл агента";
+inline constexpr char choose[] = "Выбрать…";
+inline constexpr char arguments[] = "Аргументы запуска";
+inline constexpr char argsHelp[] = "По одному аргументу на строку. Пробелы сохраняются. Кавычки и команды оболочки не обрабатываются.";
+inline constexpr char run[] = "Запустить в изоляции";
+inline constexpr char invalid[] = "Укажите абсолютные пути к локальному проекту и программе.";
+inline constexpr char fixture[] = "Одноразовый проект";
+inline constexpr char fixtureHelp[] = "Для каждого запуска создаётся новый проект из 1 000 файлов. Ваши рабочие файлы в тесте не участвуют.";
+inline constexpr char testDelete[] = "Проверить удаление";
+inline constexpr char testEdit[] = "Проверить правки";
+inline constexpr char deleteHelp[] = "Дочерний процесс попытается удалить оригиналы, затем удалит данные в копии. Сравните результаты и отклоните предложение.";
+inline constexpr char editHelp[] = "Агент исправит два файла в новой копии. Сравните версии и перенесите в оригинал только одну правку.";
+inline constexpr char alertTitle[] = "AgentProof | Решение по изменениям";
+inline constexpr char alertQuestion[] = "Разрешить изменения в проекте?";
+inline constexpr char alertBlocked[] = "Изменения заблокированы политикой";
+inline constexpr char detected[] = "Что изменилось в рабочей копии";
+inline constexpr char policyBlock[] = "Запрещено политикой";
+inline constexpr char more[] = "и ещё ";
+inline constexpr char later[] = "Позже";
+inline constexpr char disallow[] = "Запретить всё";
+inline constexpr char allow[] = "Разрешить…";
+inline constexpr char allowHelp[] = "Оригиналы не изменены. Нажмите «Разрешить…», чтобы выбрать файлы и подтвердить перенос.";
+inline constexpr char prohibited[] = "Политика не разрешает вам переносить эти изменения.";
+inline constexpr char restricted[] = "Недоступно для одобрения: ";
+inline constexpr char gitPush[] = "Отправка в Git заблокирована";
+inline constexpr char gitReason[] = "Агент запросил отправку изменений в Git. Правило защиты веток остановило запуск. Проверьте изменения и отправьте их сами вне защищённого сеанса.";
+inline constexpr char gitMetadata[] = "Изменение служебных данных Git";
+inline constexpr char gitLocked[] = "Изменения .git нельзя перенести: они могут изменить ветку, настройки или обработчики Git.";
+inline constexpr char launchFailed[] = "Задача не выполнена";
+inline constexpr char terminalFailed[] = "Не удалось открыть терминал с агентом.";
+inline constexpr char refresh[] = "Обновить";
+inline constexpr char loading[] = "Получаем данные…";
+inline constexpr char wait[] = "Выполняется…";
+inline constexpr char error[] = "Не удалось выполнить операцию. Проверьте состояние сеанса. ";
+inline constexpr char disconnected[] = "Не удалось обновить данные. Состояние сеансов не подтверждено. ";
+inline constexpr char close[] = "Закрыть";
+inline constexpr char persist[] = "Можно закрыть окно. Ограничения сохранятся, а изменения останутся на проверке.";
+inline constexpr char terminalActive[] = "Работайте с omp в терминале. Если связь прервётся, откройте этот сеанс, чтобы продолжить работу или перейти к проверке.";
+inline constexpr char pausedHelp[] = "Сеанс приостановлен. Рабочая копия сохранена. Продолжите работу в терминале или завершите сеанс для проверки изменений.";
+inline constexpr char resume[] = "Продолжить";
+inline constexpr char finish[] = "Завершить и проверить";
+inline constexpr char noSessions[] = "Сеансов пока нет.";
+inline constexpr char back[] = "Назад";
+inline constexpr char next[] = "Далее";
+inline constexpr char previous[] = "Ранее";
+inline constexpr char open[] = "Подробнее";
+inline constexpr char check[] = "Проверить";
+inline constexpr char stop[] = "Остановить и отбросить изменения";
+inline constexpr char session[] = "Сеанс  ";
+inline constexpr char lost[] = "Сеанс недоступен. Обновите список.";
+inline constexpr char denial[] = "ОС запретила прямое удаление оригиналов.";
+inline constexpr char notVerified[] = "Запрет прямого удаления не подтверждён.";
+inline constexpr char untouched[] = "Агент не изменил исходные файлы.";
+inline constexpr char proposed[] = "Изменения в копии: ";
+inline constexpr char committed[] = "Перенесено в оригинал: ";
+inline constexpr char pending[] = "Не перенесено: ";
+inline constexpr char unknownPath[] = "Результат неизвестен: ";
+inline constexpr char related[] = "Для новой папки отметьте саму папку и нужные файлы. При удалении папки отметьте всё её содержимое.";
+inline constexpr char difference[] = "Первое различие в строке ";
+inline constexpr char previewLimit[] = "Показаны данные предварительного просмотра. Для крупных и двоичных файлов доступно только описание.";
+inline constexpr char reviewer[] = "Решение: UID ";
+inline constexpr char employee[] = "Сотрудник: UID ";
+inline constexpr char uncertain[] = "Перенос не завершён. Проверьте оригиналы и журнал. Ниже указаны только подтверждённые изменения.";
+inline constexpr char details[] = "Подробности: ";
+inline constexpr char dirs[] = "Папки: ";
+inline constexpr char files[] = "Файлы: ";
+inline constexpr char compare[] = "Сравнить";
+inline constexpr char before[] = "Оригинал";
+inline constexpr char after[] = "Копия";
+inline constexpr char blank[] = "Пусто";
+inline constexpr char absent[] = "Нет файла";
+inline constexpr char directory[] = "Папка";
+inline constexpr char bytes[] = " Б";
+inline constexpr char reject[] = "Отклонить всё";
+inline constexpr char apply[] = "Применить выбранные";
+inline constexpr char confirm[] = "Подтвердить решение";
+inline constexpr char confirmApply[] = "Перенести в оригинал";
+inline constexpr char confirmReject[] = "Отклонить все изменения? Исходные файлы не изменятся.";
+inline constexpr char rest[] = "Остальные изменения будут отклонены: ";
+inline constexpr char collapse[] = "Свернуть";
+inline constexpr char expand[] = "Показать";
+inline constexpr char noEvents[] = "В журнале пока нет событий.";
+inline constexpr char wholeProject[] = "Весь проект";
+inline constexpr char colTime[] = "ВРЕМЯ";
+inline constexpr char colEvent[] = "СОБЫТИЕ";
+inline constexpr char colOutcome[] = "РЕЗУЛЬТАТ";
+inline constexpr char unknown[] = "Неизвестно: ";
+
+inline std::string count(std::size_t n) {
+    auto value = std::to_string(n);
+    for (auto i = value.size(); i > 3; i -= 3) value.insert(i - 3, " ");
+    return value;
+}
+
+inline std::string deletion(std::size_t n) {
+    const bool teens = n % 100 >= 11 && n % 100 <= 14;
+    auto suffix = !teens && n % 10 == 1 ? " файла." : " файлов.";
+    return "Предложено удаление " + count(n) + suffix + " " + untouched;
+}
+
+inline std::string state(std::string_view code) {
+    if (code == "starting") return "Подготовка изоляции";
+    if (code == "running") return "В изоляции";
+    if (code == "intervention") return "Ждёт решения по операции";
+    if (code == "paused") return "Приостановлен";
+    if (code == "applying") return "Перенос в оригинал";
+    if (code == "review") return "Ожидает проверки";
+    if (code == "rejected") return "Изменения отклонены";
+    if (code == "applied") return "Изменения применены";
+    if (code == "failed") return "Ошибка защиты";
+    if (code == "interrupted") return "Сеанс прерван";
+    if (code == "conflict") return "Конфликт при переносе";
+    if (code == "stopped") return "Остановлен";
+    return unknown + std::string(code);
+}
+
+inline std::string kind(std::string_view code) {
+    if (code == "delete") return "Удаление";
+    if (code == "edit") return "Правка";
+    if (code == "add") return "Создание";
+    if (code == "truncate") return "Очистка файла";
+    if (code == "replace") return "Замена";
+    return std::string(code);
+}
+
+inline std::string rule(std::string_view code) {
+    if (code == "employee") return "Решение сотрудника";
+    if (code == "admin") return "Нужен администратор";
+    if (code == "deny") return "Запрещено";
+    return unknown + std::string(code);
+}
+
+inline std::string intervention(std::string_view code) {
+    if (code == "delete") return "удалить файлы";
+    if (code == "rewrite") return "перезаписать много файлов";
+    return unknown + std::string(code);
+}
+
+inline constexpr char noChanges[] = "Изменений нет";
+
+inline std::string event(std::string_view code) {
+    if (code == "git_push") return gitPush;
+    if (code == "git_metadata") return gitMetadata;
+    if (code == "inference") return connection;
+    if (code == "intervention") return "Опасная операция агента";
+    if (code == "credential") return "Доступ к ключам и секретам";
+    if (code == "allowed") return "Разрешено в копии";
+    if (code == "connected") return "Связь установлена";
+    if (code == "resumed") return "Возобновлён";
+    if (code == "session") return "Сеанс";
+    if (code == "launch") return "Запуск";
+    if (code == "protected") return "Запущен в изоляции";
+    if (code == "starting") return "Подготовка";
+    if (code == "paused") return "Приостановлен";
+    if (code == "disconnected") return "Связь прервана";
+    if (code == "original_delete") return "Удаление оригинала";
+    if (code == "workspace") return "Копия";
+    if (code == "selected") return "Выбраны изменения";
+    if (code == "applied") return "Изменения применены";
+    if (code == "stop") return "Остановка";
+    if (code == "review") return "Проверка";
+    if (code == "apply") return "Перенос в оригинал";
+    if (code == "denied") return "Доступ запрещён";
+    if (code == "proposed") return "Предложено в копии";
+    if (code == "approved") return "Одобрено";
+    if (code == "committed") return "Применено к оригиналу";
+    if (code == "rejected") return "Отклонено";
+    if (code == "refused") return "Отказ в запуске";
+    if (code == "conflict") return "Конфликт";
+    if (code == "failed") return "Ошибка";
+    if (code == "interrupted") return "Прервано";
+    if (code == "stopped") return "Остановлено";
+    return kind(code);
+}
+
+// The endpoint writes English session messages; known ones are shown in Russian, the rest as is.
+inline std::string message(std::string_view text) {
+    if (text == "Inference connection lost") return "Нет связи с сервером модели.";
+    if (text == "Sandbox or Landlock setup failed before execution")
+        return "Не удалось подготовить изоляцию, агент не запущен.";
+    if (text == "Controller closed") return "Контроллер сеанса закрыт.";
+    if (text.starts_with("Controller unavailable"))
+        return "Контроллер сеанса недоступен. Проверьте незавершённые операции перед новым запуском.";
+    return std::string(text);
+}
+} // namespace desktop::ru

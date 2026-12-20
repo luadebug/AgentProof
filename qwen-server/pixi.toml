@@ -1,0 +1,21 @@
+[workspace]
+name = "agentproof-qwen"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[tasks]
+fetch = "python -I fetch_qwen.py"
+serve = "python -E -s server.py"
+recover = "python -E -s server.py --recover"
+test = "python -E -s -m unittest -v test_server test_lan"
+install-service = "python -I install_service.py"
+# HTTPS gateway for laptops on the LAN or a VPN (lan.py).
+lan = "python -I lan.py"
+
+[dependencies]
+python = "3.12.*"
+curl = ">=8.24.0,<9"
+h11 = ">=0.16,<1"
+caddy = ">=2.11.9,<3"
+openssl = ">=3.6.5,<4"

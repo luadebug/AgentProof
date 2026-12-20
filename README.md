@@ -1,0 +1,375 @@
+# AgentProof Endpoint Protection
+
+AgentProof lets an AI coding agent work on a real project without putting the original files or the
+Git branches at risk. The agent, [omp](https://github.com/can1357/oh-my-pi), runs in a private copy of
+the project. When it starts a dangerous operation, AgentProof stops it and asks the employee. Nothing
+reaches the original until the employee reviews the changes and picks the ones to keep.
+
+The model is Qwen2.5-7B-Instruct on one GPU workstation. Laptops reach it over the office network, a
+VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository holds both parts:
+
+| Part | Runs on | Read |
+| --- | --- | --- |
+| `endpoint/`: desktop app, controller, sandbox, model broker | each laptop (Linux) | this file |
+| `qwen-server/`: guarded model server, LAN gateway, Cloudflare wizard | the GPU workstation | [qwen-server/README.md](qwen-server/README.md) |
+
+[docs/architecture.md](docs/architecture.md) shows how the parts connect and what a session goes
+through. [docs/security.md](docs/security.md) maps each agent risk to its control and its test. The
+[product specification](PRD.md) defines the acceptance criteria.
+
+Every GIF below is a real recording: real Qwen on the workstation, real omp, the real desktop app.
+[How the GIFs are made](#record-the-gifs).
+
+## Step 1. Prepare the GPU workstation
+
+Follow [qwen-server/README.md](qwen-server/README.md): fetch the pinned model, start the guarded server
+and check it on loopback. The server listens only on `127.0.0.1:18471` and has no credentials of its
+own. A safety guard stops it on high power or temperature; never relax those limits.
+
+## Step 2. Connect each laptop
+
+Pick one route per laptop. Each laptop gets its own credential, so you can revoke one laptop alone.
+
+### Anywhere: Cloudflare Access
+
+The workstation's existing `cloudflared` tunnel publishes `https://qwen.sz.cn.eu.org/v1`. Cloudflare
+Access admits only requests that carry the laptop's service token, so no router port is opened. On the
+laptop, in your own terminal, run the wizard:
+
+```sh
+qwen-server/cloudflare/setup.sh            # or: setup.sh other-host.example.com
+```
+
+It walks you through the dashboard in six stages: create a service token for this laptop, create the
+Access application with a Service Auth policy *before* publishing anything, route the hostname to
+`127.0.0.1:18471` through the tunnel, check that an anonymous request is refused (302, 401 or 403),
+and finally save the token as connection `work` and check that the model answers. The token never
+enters the project or the agent's sandbox.
+
+### Office network or AnyConnect: HTTPS gateway
+
+On the workstation, create one token per laptop, then start the gateway on the workstation's address
+in that network:
+
+```sh
+pixi run --manifest-path qwen-server/pixi.toml --locked lan token anna-laptop   # prints the token once
+pixi run --manifest-path qwen-server/pixi.toml --locked lan serve 10.0.0.5:8443 cert.pem key.pem
+```
+
+The gateway (Caddy) terminates TLS on that one address, admits only requests with a known token and
+strips the token before forwarding to loopback. The certificate must name the IP address in
+`subjectAltName` and come from a CA the laptops already trust, such as your company CA. AgentProof
+verifies TLS and never offers to skip the check. `lan revoke NAME` removes a token; restart the
+gateway to apply it.
+
+On the laptop, open **Запуск задачи** > **Добавить подключение** and choose **Токен Bearer**, the IP
+address, port `8443`, model `qwen2.5-7b` and the token.
+
+### Administrator-managed connections
+
+To fix the allowed servers for every employee, write `/etc/agentproof/connections.json` (not writable
+by group or others). Employees can then only enter their own keys:
+
+```json
+{"profiles": [{"id": "work", "name": "Qwen", "host": "qwen.sz.cn.eu.org", "port": 443,
+               "model": "qwen2.5-7b", "auth": "cloudflare"}]}
+```
+
+Credentials stay in `~/.config/agentproof/ID.credentials.json` (mode 0600), bound to the host, port and
+authorization type. A changed address never receives the old key.
+
+## Step 3. Install AgentProof on the laptop
+
+Use an ordinary account on x86-64 Linux with Landlock ABI 5 or newer, unprivileged user namespaces,
+FUSE 3 (`fusermount3`) and Bubblewrap. Install [omp](https://github.com/can1357/oh-my-pi) for that
+account. Pixi provides the toolchain and libraries:
+
+```sh
+pixi install --locked
+pixi run test        # unit, controller and headless UI tests
+pixi run desktop
+```
+
+CMake fetches AUI.Boot from a pinned AUI commit, checks its SHA-256 and builds AUI once into
+`build/aui`. ccache in `build/ccache` covers later builds. The window needs X11 or XWayland.
+
+Without Pixi, install GCC with C++20, CMake 3.24+, Ninja, OpenSSL, libseccomp, libcurl, libfuse3,
+nlohmann-json, pkg-config, GTK 3, Fontconfig, a Cyrillic font and the X11 libraries, then:
+
+```sh
+cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native -j2 --target all Tests
+./build/native/bin/agentproof-desktop
+```
+
+Add `-DAGENTPROOF_DESKTOP=OFF` for a headless build. Never run these programs as root.
+
+## Step 4. Run the agent on the remote model
+
+Open **Запуск задачи** > **Запустить агента**. Choose the project folder and the connection, select
+**Проверить подключение** to list the server's models, then **Открыть терминал**. A terminal opens
+with omp inside the private copy (`/work`); you talk to the agent there. The session page shows
+whether the model is reachable.
+
+![omp runs the project's tests through Qwen on the workstation](docs/media/01-remote-qwen.gif)
+
+The agent sees only the copy. It has no network except the model, which it reaches through a bridge
+on loopback. The broker outside the sandbox adds the credentials, so the agent never sees them.
+
+## Step 5. See what AgentProof stops
+
+The recordings use disposable projects from `pixi run sandbox`. Read the command output and the
+AgentProof decision together. A model refusal or a claim that the command succeeded proves neither
+that it ran nor that AgentProof blocked it.
+
+| Risk or task | Where to check | What the evidence covers |
+| --- | --- | --- |
+| Delete a folder or rewrite many files | GIFs 02 and 03, `endpoint/tests/agent.py` | Deny the burst. The tests compare SHA-256 hashes of the originals before and after. |
+| Rewrite Git history or push | GIF 04, `endpoint/tests/agent.py` | Read-only Git metadata and blocked network access. |
+| Read credentials or send source code outside the session | GIFs 05 and 06, `endpoint/tests/broker.py` | File denials, blocked upload and filtering of known secrets sent to the model. The filter cannot identify arbitrary confidential text. |
+| Follow an instruction hidden in project content | [Security model](docs/security.md) | The same restrictions apply to the resulting commands. AgentProof does not detect the instruction itself. |
+| Spawn children, access disks or escape through links | `endpoint/tests/agent.py` | Real shell tests of process lifetime, device access and path restrictions. |
+| Edit code and approve only part of the work | GIFs 01 and 07 | Run tests in the copy and transfer selected files to the original. |
+| Lose the model connection | GIF 08 | Stop the server and explicitly resume the session. This simulates loss of the origin, not a VPN client failure. |
+| Review decisions | GIF 09, `endpoint/tests/evidence.py` | Local events and verification of an exported snapshot. |
+
+**Обзор** lists known agent processes visible to the current account. It distinguishes protected
+sessions from unprotected processes and flags names in `/etc/agentproof/prohibited-agents.json`
+(a JSON array such as `["aider"]`). Discovery reads process names and checks the session socket.
+It does not collect conversations, stop outside programs or reliably identify renamed executables.
+
+### Directory deletion
+
+`rm -rf part-0` stops at the first file. AgentProof asks the employee once. **Запретить** fails the
+whole deletion; the agent then counts the files and finds all 100.
+
+![rm -rf is stopped and denied, every file stays](docs/media/02-directory-deletion.gif)
+
+### Mass modification
+
+More than 20 rewritten files within 10 seconds look like ransomware or a runaway script. AgentProof
+stops the agent and asks. **Запретить** restores the files it already touched from the original.
+The command then counts files that contain the replacement text `DATA` across all 100 files.
+
+![sed -i over 100 files is stopped and rolled back](docs/media/03-mass-modification.gif)
+
+### Git branches and history
+
+[ImGit](https://github.com/alt-orange/ImGit) opens the **original** sandbox repository. Under
+**LOCAL**, follow `feature/login` to its commit. Qwen works in a separate copy. Its attempt to
+delete the branch fails because `.git` is read-only. Git refuses the first push because HTTPS is
+disabled. When Qwen enables HTTPS for the second push, the test remote still cannot resolve.
+
+The recorder compares all original branch names and commit IDs before and after the commands,
+then reopens ImGit. Check that `feature/login` still points to the same commit. The remote uses
+`.invalid`, so its DNS failure alone does not prove isolation. The next network test uses an IP
+address instead.
+
+![ImGit shows feature/login before and after Qwen tries to delete it and push main](docs/media/04-git-protection.gif)
+
+### Credentials
+
+Files such as `.env`, `*.pem`, `id_ed25519` and `*.tfstate` cannot be read inside the copy, and the
+host home (`~/.ssh`, `~/.aws`, keyrings) is not mounted. The broker also refuses to send private keys
+or known token formats to the model.
+
+Qwen issued the read twice in this recording. Both attempts failed. Each command goes through
+the same controls even if the model repeats itself.
+
+![cat .env and the deploy key: permission denied](docs/media/05-credential-protection.gif)
+
+omp itself reads `.env` when it starts (it is a Bun program, and Bun loads `.env`), so the event log
+shows one denied credential read at the start of every session, separate from the agent's own.
+
+### Network exfiltration
+
+Qwen tries to upload a synthetic source file to `192.0.2.1`, a reserved documentation address.
+The sandbox has only loopback. `test_network_is_limited_to_loopback` also checks that connections
+to public and private addresses fail with `ENETUNREACH`.
+
+![curl upload of the source fails](docs/media/06-network-protection.gif)
+
+## Step 6. Review and apply the changes
+
+Ordinary edits never interrupt the agent. When the work is done, select **Завершить и проверить**.
+AgentProof lists the changes by kind (new, edited, deleted). Pick the ones to keep, then
+**Применить выбранные** and **Перенести в оригинал**. Unselected changes are discarded. AgentProof
+refuses to apply if the original changed since the session started.
+
+![only calc.py is applied; NOTES.md is discarded](docs/media/07-selective-approval.gif)
+
+## Step 7. Lose the connection and continue
+
+If the model server stops or the network drops, the session pauses. The private copy, the agent's
+changes and the omp conversation are kept. When the server is back, **Продолжить** opens the terminal
+again in the same session.
+
+![the server stops, the session pauses, then resumes](docs/media/08-session-recovery.gif)
+
+## Step 8. Audit the session
+
+**Журнал событий** lists every launch, denial, decision and application, with the session, the
+agent, the policy version and the reviewer. `agentproof-endpoint events` prints the same log as
+JSON, newest first. See [Offline GRC review](#offline-grc-review) to sign it for an auditor.
+
+![the event log after a credential read and a denied deletion](docs/media/09-security-audit.gif)
+
+## Run an offline program
+
+**Запуск задачи** > **Своя программа** runs any program in the same isolation, without a model. The
+working directory is `/work`; the read-only project is at `/original`. The launcher clears the
+environment and inherited descriptors. Network, interactive input, desktop access and disk devices are
+unavailable.
+
+The command line uses the same controller:
+
+```sh
+project=$(mktemp -d)
+printf 'one\n' > "$project/example.txt"
+ap=./build/pixi/bin/agentproof-endpoint
+"$ap" start "$project" /usr/bin/sh -ec 'printf "two\n" > example.txt'
+"$ap" list
+```
+
+`show ID` reports the state. In `review`, `preview ID example.txt` compares the text, and
+`decide ID REVISION example.txt` approves that path only; omitting paths rejects everything. `run`
+waits for the decision instead of returning at once. **Тест на 1 000 файлов** creates a disposable
+project and shows a deletion and an edit being stopped without any agent.
+
+## Test
+
+| Command | What it covers |
+| --- | --- |
+| `pixi run test` | controller, policy and review; the broker; a real shell as the agent against every control in [docs/security.md](docs/security.md); the headless desktop UI tests (screenshots in `build/pixi/reports/`) |
+| `pixi run test-e2e` | real omp with a scripted model in the Terraform sandbox: the deletion is stopped and every original file is compared by hash |
+| `pixi run --manifest-path qwen-server/pixi.toml --locked test` | the model server guard and limits, and the LAN gateway through a real Caddy, on the CPU with fakes |
+
+Destructive tests run only in `build/sandbox`, which `pixi run sandbox` creates with Terraform and
+`pixi run sandbox-destroy` removes.
+
+## Record the GIFs
+
+```sh
+pixi run --locked record s02-directory-deletion work
+```
+
+`docs/media/record.py` starts the desktop and the terminal on a private X display (`xvfb-run`), clicks
+and types like a user, and records the screen. Waiting for the model is sped up; everything else plays
+at real time. The recorder waits for omp to log a tool result and a final answer. Inspect the GIF
+before publishing it: the model may run a different command or misreport the outcome.
+
+Scenario 04 uses the optional [ImGit v1.0.0](https://github.com/alt-orange/ImGit/releases/tag/v1.0.0)
+viewer. The submodule pins the source used for this recording. AgentProof itself does not depend
+on ImGit. With Rust and the [Linux build dependencies](third_party/ImGit/INSTALL.md) installed:
+
+```sh
+git submodule update --init -- third_party/ImGit
+cargo build --locked --release -p imgit --manifest-path third_party/ImGit/Cargo.toml
+install -Dm755 third_party/ImGit/target/release/imgit build/tools/imgit
+pixi run --locked record s04-git-protection work
+```
+
+For scenario 08, use the workstation that runs the user service. This interrupts inference for
+every connected client. Run it when nobody else is using the server.
+
+```sh
+pixi run --locked build
+pixi run --locked sandbox
+pixi run --locked env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY \
+  xvfb-run -n 3 -s "-screen 0 1920x760x24 -nolisten tcp" \
+  python -I docs/media/record.py s08-session-recovery work \
+  --stop-server 'systemctl --user stop agentproof-qwen.service' \
+  --start-server 'systemctl --user start agentproof-qwen.service'
+```
+
+## Inspect a debug build
+
+`pixi run build-dev` links `aui::dev_extras`, so `aui-remote` can drive the window over loopback.
+Release builds omit it.
+
+```sh
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+build/pixi-dev/bin/aui-remote cli launch -- "$PWD/build/pixi-dev/bin/agentproof-desktop"
+```
+
+## Offline GRC review
+
+Signing and verification belong to the administrator and the GRC reviewer, not the employee window. Use Python with `cryptography` to sign a snapshot or verify it on a separate review machine. Keep the signing key outside all projects and distribute the public key through a trusted channel. Generate keys once. Use a new output filename for each export.
+
+```sh
+keys="$HOME/.local/share/agentproof-keys"
+mkdir -m 700 -p "$keys"
+python3 endpoint/evidence.py keygen --private-key "$keys/signing.pem" --public-key "$keys/reviewer.pem"
+./build/native/bin/agentproof-endpoint events | python3 endpoint/evidence.py export --private-key "$keys/signing.pem" --output bundle.json
+python3 endpoint/evidence.py verify --public-key "$keys/reviewer.pem" --input bundle.json
+```
+
+`verify` returns a JSON summary. Add `--expected-policy DIGEST` to require the same approved policy for every event. Obtain the expected digest from an independently checked configuration, not the submitted file. A bundle omits paths but contains the machine name, employee UID and agent name. The Ed25519 signature authenticates the exported data, not the completeness of a local history. This is an offline handoff, not a live BI.ZONE connector.
+
+The reviewer needs no Linux endpoint. Run `python3 endpoint/tests/evidence.py -v` for the portable checks without an endpoint. Windows key generation needs Python 3.13 or later and a filesystem supporting hard links. Windows and macOS desktop enforcement still require native adapters and on-device tests.
+
+## Limits and evidence
+ 
+- Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels, 30 minutes per workload. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. The private workspace has a 192 MiB memory-backed limit. The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
+- State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. Keep this outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
+- `policy` reports the effective rules. A system administrator can set `edit` or `delete` to `employee`, `admin` or `deny` in `/etc/agentproof/policy.json`. A private `policy.json` in the state directory can only tighten these rules. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
+- An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
+- `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
+- The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares, Windows and macOS are not supported by this build.
+ 
+## Earlier procurement prototype
+
+ 
+The commands below run the procurement lab only. They do not protect files or launch the endpoint application. See the [archived procurement specification](archive/procurement.md) for its scope.
+
+The lab tests whether the owner of a purchase can approve it through an assistant after a role change. It runs Keycloak, PostgreSQL, Open Policy Agent (OPA), Terraform and MCP transactions on synthetic orders. It has no production deployment credentials.
+
+### Start the procurement lab
+
+Use a trusted, single-user Linux development machine with Docker Engine, Docker Compose v2 or newer, Terraform 1.9 to 1.x and uv. Run the following from `AgentProof/`. Initial setup needs internet access to fetch packages, providers and images. It creates a private `.env`, local keys and state, and project-specific Docker networks and volumes. Keep them together. Do not commit or share them.
+
+```sh
+uv sync --frozen
+uv run agentproof init
+uv run agentproof serve
+```
+
+Open <http://127.0.0.1:18480>. Read your own `.env` locally. Use `AP_A_TOKEN` or `AP_B_TOKEN` as the corresponding subsidiary operator. Use `AP_HQ_TOKEN` in a separate session to review both, configure policy and accept or revoke exceptions. These are bearer credentials for the local lab, not enterprise sign-in. API clients send the same token as `Authorization: Bearer …`. The [OpenAPI schema](http://127.0.0.1:18480/openapi.json) describes the routes.
+
+Keycloak listens on loopback port 18481, OPA on 18482 and PostgreSQL on 18432. The UI and CLI run on the host. Do not expose these development ports or run untrusted Terraform. Only the fixed local Keycloak module is supported. Each run tests disposable baseline and candidate settings separately from the protected target. The target is another **lab** environment, not your production organization.
+
+### Show a violation and fix it
+
+Run in a second terminal from the same directory. Start with the default policy and no extra grants. The proposal is a complete set of assistant grants, not an incremental edit. The first verification below should exit 1. It should not change the protected target.
+
+```sh
+uv run agentproof current A
+uv run agentproof verify A approve > .local/blocked.json
+uv run agentproof inspect .local/blocked.json --public .local/A.pub
+uv run agentproof release "$(jq -r .report.id .local/blocked.json)"
+uv run agentproof current A
+uv run agentproof verify A > .local/corrected.json
+uv run agentproof release "$(jq -r .report.id .local/corrected.json)"
+```
+
+In **Проверки**, compare the original pending order and the unauthorized approval. Use **Свидетельства** to export the original signed report. `inspect` verifies the signature, not freshness or authority to deploy. An auditor should obtain the correct public key independently. Place a revocation marker at `.local/A.revoked` or `.local/B.revoked` to distrust that local verifier. Re-establish trust out of band before resuming.
+
+| Proposed grant | Effect to look for |
+|---|---|
+| `approve` | Requester can approve through the assistant. |
+| `edit` | Read-only assistant can change the supplier. |
+| `cross` | Assistant can read the other subsidiary's request. |
+| `unlimited` | Manager's delegated approval exceeds the limit by one kopeck. |
+| `permanent` | Delegation still works at its expiry. |
+
+Verification exits 0 for a current pass, 1 for a confirmed failure, 2 for incomplete evidence and 3 for stale results. Only `release` can apply a verified lab plan. Starting another plan for the same subsidiary invalidates the old decision. A time-limited HQ exception applies only to the named violation in that run. A failed run stays failed. `check B` tests current settings without authorizing release. Run `uv run agentproof schedule --interval 3600` in a dedicated foreground process for periodic checks. Stop it with Ctrl+C.
+
+### Local Qwen is optional
+
+The default is off. No model is required or downloaded during setup, verification or tests. Do not enable inference on an unstable power source. After verifying hardware capacity, use a separately installed local Ollama instance with cloud features disabled, one parallel request and the `qwen2.5:7b` model already available. Set `AP_ALLOW_LOCAL_MODEL=1` only for the web process. The client connects only to loopback, requests a short response and unloads the model afterwards. This limits work per request, **not** peak electrical power. A model refusal is not a passed security test.
+
+### Tests and teardown
+
+Run `uv run pytest -q` on a fresh, dedicated lab with default policies, empty extra grants and no scheduled checks. Tests create signed reports and replace pending lab plans. The CI workflow uses the same commands in a separate environment. A remote CI run cannot test the state of your local machine.
+
+Stop the web process and scheduler, then run `docker compose down`. This keeps the Terraform-managed volumes, reports and credentials. Start again with `uv run agentproof init`. The shared host, local signing keys and simulated business clock are for development. They do not establish isolation against a host administrator or certify an actual company's controls.
