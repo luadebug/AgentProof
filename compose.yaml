@@ -1,0 +1,44 @@
+name: agentproof
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${AP_DB_PASSWORD:?run agentproof init first}
+      POSTGRES_DB: agentproof
+    networks: [db]
+    volumes: [pg:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:18432:5432"]
+    cpus: 0.75
+    mem_limit: 384m
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, agentproof]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4.7
+    command: [start-dev, --http-port=18481, --health-enabled=true]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${AP_ADMIN:?run agentproof init first}
+      JAVA_OPTS_APPEND: -XX:ActiveProcessorCount=2 -Xms128m -Xmx512m
+    ports: ["127.0.0.1:18481:18481"]
+    volumes: [kc:/opt/keycloak/data]
+    networks: [auth]
+    cpus: 1.5
+    mem_limit: 1152m
+  opa:
+    image: openpolicyagent/opa:1.8.0-static
+    command: [run, --server, --addr=0.0.0.0:8181, /controls.rego]
+    ports: ["127.0.0.1:18482:8181"]
+    networks: [policy]
+    volumes: [./agentproof/controls.rego:/controls.rego:ro]
+    cpus: 0.25
+    mem_limit: 96m
+networks:
+  db: {external: true, name: agentproof-db}
+  auth: {external: true, name: agentproof-auth}
+  policy: {external: true, name: agentproof-policy}
+volumes:
+  pg: {external: true, name: agentproof-postgres}
+  kc: {external: true, name: agentproof-keycloak}

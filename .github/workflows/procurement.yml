@@ -1,0 +1,46 @@
+name: AgentProof sandbox
+on:
+  push:
+    paths: ['agentproof/**', 'tests/**', 'terraform/identity/**', '.github/workflows/procurement.yml']
+  workflow_dispatch:
+    inputs:
+      grants:
+        description: Proposed assistant grants, space separated
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.9
+          terraform_wrapper: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - run: uv sync --frozen
+      - run: uv run --frozen agentproof init
+      - run: uv run --frozen pytest -q
+      - name: Verify candidate without inference
+        env:
+          PROPOSAL: ${{ inputs.grants }}
+        run: |
+          read -ra grants <<< "$PROPOSAL"
+          uv run --frozen agentproof verify A "${grants[@]}" > candidate.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agentproof-decision
+          path: |
+            candidate.json
+            .local/A.pub
+          include-hidden-files: true
+      - if: always()
+        run: docker compose down
