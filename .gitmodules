@@ -1,0 +1,6 @@
+[submodule "third_party/ImGit"]
+	path = third_party/ImGit
+	url = https://github.com/alt-orange/ImGit.git
+[submodule "third_party/aui"]
+	path = third_party/aui
+	url = https://github.com/luadebug/aui.git
