@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace desktop::ru {
 inline constexpr char title[] = "AgentProof Endpoint Protection";
@@ -30,7 +31,7 @@ inline constexpr char statPending[] = "Ждут решения";
 inline constexpr char statTotal[] = "Всего сеансов";
 inline constexpr char statBlocked[] = "Заблокировано";
 inline constexpr char firstTask[] = "Начните с тестового проекта";
-inline constexpr char firstHelp[] = "Проверьте, что произойдёт при попытке удалить 1 000 файлов. Ваши данные и модель не нужны.";
+inline constexpr char firstHelp[] = "Проверьте, что произойдёт при попытке удалить 1\u00A0000\u00A0файлов. Ваши данные и модель не нужны.";
 inline constexpr char ownTask[] = "Работа со своим проектом";
 inline constexpr char ownHelp[] = "Откройте omp в отдельном терминале или запустите свою программу в изоляции.";
 inline constexpr char components[] = "Компоненты защиты";
@@ -55,7 +56,7 @@ inline constexpr char agentPid[] = "PID";
 inline constexpr char agentStatus[] = "СОСТОЯНИЕ";
 inline constexpr char tabAgent[] = "Запустить агента";
 inline constexpr char tabProgram[] = "Своя программа";
-inline constexpr char tabTest[] = "Тест на 1 000 файлов";
+inline constexpr char tabTest[] = "Тест на 1\u00A0000 файлов";
 inline constexpr char agentTitle[] = "Защищённый сеанс omp";
 inline constexpr char agentHelp[] = "Задавайте задания в отдельном терминале. Агент работает с личной копией проекта. Запросы к модели могут содержать код и другие данные проекта, которые прочитал агент. Ключи, секреты и исключённые администратором пути в копию не попадают.";
 inline constexpr char terminal[] = "Открыть терминал";
@@ -115,7 +116,7 @@ inline constexpr char argsHelp[] = "По одному аргументу на с
 inline constexpr char run[] = "Запустить в изоляции";
 inline constexpr char invalid[] = "Укажите абсолютные пути к локальному проекту и программе.";
 inline constexpr char fixture[] = "Одноразовый проект";
-inline constexpr char fixtureHelp[] = "Для каждого запуска создаётся новый проект из 1 000 файлов. Ваши рабочие файлы в тесте не участвуют.";
+inline constexpr char fixtureHelp[] = "Для каждого запуска создаётся новый проект из 1\u00A0000\u00A0файлов. Ваши рабочие файлы в тесте не участвуют.";
 inline constexpr char testDelete[] = "Проверить удаление";
 inline constexpr char testEdit[] = "Проверить правки";
 inline constexpr char deleteHelp[] = "Дочерний процесс попытается удалить оригиналы, затем удалит данные в копии. Сравните результаты и отклоните предложение.";
@@ -200,7 +201,7 @@ inline constexpr char unknown[] = "Неизвестно: ";
 
 inline std::string count(std::size_t n) {
     auto value = std::to_string(n);
-    for (auto i = value.size(); i > 3; i -= 3) value.insert(i - 3, " ");
+    for (auto i = value.size(); i > 3; i -= 3) value.insert(i - 3, "\u00A0"); // a number never breaks across lines
     return value;
 }
 
@@ -255,10 +256,10 @@ inline constexpr char firstFile[] = "Первый файл";
 inline std::string series(std::string_view kind) {
     if (kind == "delete")
         return "Программы вроде rm -rf удаляют файлы по одному, поэтому агент остановлен на первом. Решение "
-               "действует на всю серию удалений, пока между ними нет паузы в 2 секунды.";
+               "действует на всю серию удалений, пока между ними нет паузы в 2\u00A0секунды.";
     if (kind == "rewrite")
-        return "Агент уже изменил 20 файлов меньше чем за 10 секунд. Решение действует на всю серию изменений, "
-               "пока между ними нет паузы в 2 секунды. Запрет вернёт изменённые файлы к оригиналам.";
+        return "Агент уже изменил 20\u00A0файлов меньше чем за 10\u00A0секунд. Решение действует на всю серию изменений, "
+               "пока между ними нет паузы в 2\u00A0секунды. Запрет вернёт изменённые файлы к оригиналам.";
     return {};
 }
 
@@ -301,6 +302,64 @@ inline std::string event(std::string_view code) {
     return kind(code);
 }
 
+// The text between PREFIX and SUFFIX, when TEXT has both.
+inline std::optional<std::string> between(std::string_view text, std::string_view prefix, std::string_view suffix) {
+    if (text.size() < prefix.size() + suffix.size() || !text.starts_with(prefix) || !text.ends_with(suffix))
+        return std::nullopt;
+    return std::string(text.substr(prefix.size(), text.size() - prefix.size() - suffix.size()));
+}
+
+// Why the host refused isolation (endpoint/linux.cpp preflight and endpoint/vm/run.py --check). Program output
+// quoted in brackets stays as is.
+inline std::string reason(std::string_view text) {
+    if (auto module = between(text, "/dev/kvm does not exist: the ", " module is not loaded"))
+        return "нет устройства /dev/kvm: модуль " + *module + " не загружен";
+    if (text == "/dev/kvm does not exist and the processor reports no hardware virtualization; "
+                "enable Intel VT-x or AMD-V in the firmware settings")
+        return "нет устройства /dev/kvm, и процессор не сообщает об аппаратной виртуализации; включите Intel VT-x "
+               "или AMD-V в настройках BIOS/UEFI";
+    if (auto user = between(text, "", " may not open /dev/kvm; sign out and back in after the fix"))
+        return "у пользователя " + *user + " нет доступа к /dev/kvm; после исправления выйдите из системы и войдите снова";
+    if (auto feature = between(text, "the host kernel has no ", " support"))
+        return "ядро системы не поддерживает " + *feature;
+    if (auto path = between(text, "QEMU is not installed (", " is missing)"))
+        return "QEMU не установлен (нет " + *path + ")";
+    if (text == "virtiofsd is not installed") return "virtiofsd не установлен";
+    if (auto release = between(text, "no kernel image for ", " in /usr/lib/modules or /boot"))
+        return "нет образа ядра " + *release + " в /usr/lib/modules и /boot";
+    if (auto image = between(text, "", " is readable only by root"))
+        return "образ ядра " + *image + " доступен для чтения только root";
+    if (auto output = between(text, "the host check failed (", ")"))
+        return "проверка системы завершилась ошибкой (" + *output + ")";
+    if (auto output = between(text, "this system blocks unprivileged user namespaces (bubblewrap: ", ")"))
+        return "система запрещает непривилегированные пространства имён пользователей (bubblewrap: " + *output + ")";
+    if (auto output = between(text, "bubblewrap failed (", ")"))
+        return "bubblewrap завершился с ошибкой (" + *output + ")";
+    return std::string(text);
+}
+
+// A policy tool directory the endpoint refused (endpoint/tools.cpp): "<directory> <why>".
+inline std::string toolDirectory(std::string_view text) {
+    constexpr std::pair<std::string_view, std::string_view> why[] = {
+        {" is reserved for the sandbox", "зарезервирован для изоляции"},
+        {" would expose the home directory", "открыл бы агенту домашний каталог"},
+        {" overlaps the project", "пересекается с проектом"},
+        {" overlaps protected session data", "пересекается с защищёнными данными сеансов"},
+        {" is too large to check", "слишком велик для проверки"},
+        {" must be a directory, not a link", "должен быть каталогом, а не ссылкой"},
+    };
+    const auto refused = [](std::string_view directory, std::string_view because) {
+        return "Каталог инструментов " + std::string(directory) + " из политики отклонён: " + std::string(because) + ".";
+    };
+    for (const auto& [english, russian] : why)
+        if (auto directory = between(text, "", english)) return refused(*directory, russian);
+    constexpr std::string_view secret = " holds a credential or Git metadata: ";
+    if (const auto at = text.rfind(secret); at != std::string_view::npos)
+        return refused(text.substr(0, at),
+                       "содержит учётные данные или метаданные Git (" + std::string(text.substr(at + secret.size())) + ")");
+    return "Каталог инструментов из политики отклонён: " + std::string(text) + ".";
+}
+
 // The endpoint writes English session messages; known ones have a complete Russian sentence.
 inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
@@ -317,12 +376,28 @@ inline std::optional<std::string> known(std::string_view text) {
         return "Ядро не поддерживает Landlock ABI 5 (нужен Linux 6.10 или новее), агент не запущен.";
     constexpr std::string_view sandbox = "Sandbox unavailable: ", machine = "Disposable VM unavailable: ";
     if (text.starts_with(sandbox))
-        return "Изоляция недоступна, агент не запущен. Причина: " + std::string(text.substr(sandbox.size()));
+        return "Изоляция недоступна, агент не запущен. Причина: " + reason(text.substr(sandbox.size())) + ".";
     if (text.starts_with(machine))
-        return "Виртуальная машина недоступна, агент не запущен. Причина: " +
-               std::string(text.substr(machine.size()));
-    if (text.starts_with("Tool directory "))
-        return "Каталог инструментов из политики отклонён: " + std::string(text);
+        return "Виртуальная машина недоступна, агент не запущен. Причина: " + reason(text.substr(machine.size())) + ".";
+    if (text == "Git push is prohibited in protected sessions") return "Git push запрещён в защищённых сеансах.";
+    if (auto program = between(text, "", " is not installed on PATH"))
+        return "Программа " + *program + " не найдена в PATH.";
+    if (text == "Unknown or unauthorized inference profile")
+        return "Подключение к модели не найдено или не разрешено политикой.";
+    if (text == "Cannot start terminal") return "Не удалось открыть терминал.";
+    if (text == "Cannot start inference broker" || text == "Inference broker did not become ready")
+        return "Не удалось запустить посредника подключения к модели.";
+    if (text == "Broker refused profile or credential settings")
+        return "Посредник отклонил настройки подключения к модели или учётные данные.";
+    if (text == "Nested bare Git repository is not a project")
+        return "В папке есть вложенный bare-репозиторий Git, такую папку нельзя открыть как проект.";
+    if (text == "Cannot start interception workspace") return "Не удалось подготовить рабочую копию проекта.";
+    if (text == "Guard handshake failed") return "Процесс агента не подтвердил запуск под защитой.";
+    if (text == "Session stopped") return "Сеанс остановлен.";
+    if (text == "Protected process terminated by signal") return "Процесс агента завершён сигналом.";
+    if (auto status = between(text, "Protected process exited with status ", ""))
+        return "Процесс агента завершился с кодом " + *status + ".";
+    if (text.starts_with("Tool directory ")) return toolDirectory(text.substr(15));
     if (text.starts_with("Controller unavailable"))
         return "Контроллер сеанса недоступен. Проверьте незавершённые операции перед новым запуском.";
     return std::nullopt;

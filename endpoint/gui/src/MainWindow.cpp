@@ -88,11 +88,13 @@ void interventionDetails(const Box& box, const Json& intervention, std::size_t l
     // Programs such as `rm -rf` wait on their first file, so a count of one says nothing about the scope.
     if (count > 1) title->addView(label(ru::affected + ru::count(count)));
     box->addView(title);
-    box->addView(label(count > 1 ? ru::samples : ru::firstFile, 13_dp, muted, true));
+    // The caption, the paths and the remainder read as one list.
+    auto list = column({label(count > 1 ? ru::samples : ru::firstFile, 13_dp, muted, true)}, 4_dp);
     const auto& paths = intervention.at("paths");
     const auto shown = std::min(limit, paths.size());
-    for (std::size_t i = 0; i < shown; ++i) box->addView(detail(paths.at(i).get_ref<const string&>()));
-    if (count > shown) box->addView(label(ru::more + ru::count(count - shown), 13_dp, muted));
+    for (std::size_t i = 0; i < shown; ++i) list->addView(detail(paths.at(i).get_ref<const string&>()));
+    if (count > shown) list->addView(label(ru::more + ru::count(count - shown), 13_dp, muted));
+    box->addView(list);
     box->addView(text(ru::series(kind), muted, 13_dp));
 }
 

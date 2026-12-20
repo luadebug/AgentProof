@@ -13,6 +13,9 @@ AUI_ENTRY {
     // Development builds only: lets aui-remote inspect and drive the window over a pinned loopback connection.
     auto remote = ARemoteDebug::start(ARemoteDebug::Options::fromEnvironment());
 #endif
+    // The CPU draws this window, so the GPU stays idle for local inference; OpenGL only when software fails.
+    ARenderingContextOptions::set({.initializationOrder = {ARenderingContextOptions::Software{},
+                                                           ARenderingContextOptions::OpenGL{}}});
     desktop::mainWindow(desktop::invoke)->show();
     return 0;
 }

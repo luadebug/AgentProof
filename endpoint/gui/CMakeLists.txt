@@ -13,7 +13,7 @@ else()
     # Keep source archives and non-recursive clones buildable without the submodule.
     set(AUI_REPOSITORY luadebug/aui)
     set(AUI_SOURCE "https://github.com/${AUI_REPOSITORY}")
-    set(AUI_VERSION 819723c79022f4783bc7436f214f1db5e9e5b857)
+    set(AUI_VERSION a2308489d2ba25d741c45589bb161909ed76d24a)
     set(AUI_BOOT_SHA256 b30de3a962c706c3f9845986dafe882c8f350c36a7ff9c8d64007912a5f5f615)
     file(DOWNLOAD "https://raw.githubusercontent.com/${AUI_REPOSITORY}/${AUI_VERSION}/aui.boot.cmake"
         "${CMAKE_BINARY_DIR}/aui.boot.cmake" EXPECTED_HASH "SHA256=${AUI_BOOT_SHA256}" TLS_VERIFY ON)

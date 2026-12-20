@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "ru.hpp"
 
 #include <AUI/Thread/AThread.h>
 #include <AUI/UITest.h>
@@ -336,7 +337,7 @@ TEST_F(DesktopTest, InterventionDialogAsksBeforeDangerousOperation) {
     await("Разрешить в изолированной копии");
     By::text("Агент остановлен: опасная операция").check(visible());
     By::text("Агент пытается: удалить файлы").check(visible());
-    By::text("Файлов: 1 000").check(visible());
+    By::text("Файлов: 1\u00A0000").check(visible());
     saveScreenshot("intervention");
     By::text("Запретить").perform(click());
     awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
@@ -346,7 +347,11 @@ TEST_F(DesktopTest, InterventionOnFirstFileShowsNoMisleadingCount) {
     // `rm -rf` deletes one file at a time and waits on the first, so the endpoint reports a count of one.
     auto stopped = agentSession("intervention");
     stopped["intervention"] = {
-        {"kind", "delete"}, {"paths", {"src/deep/nested/file.cpp"}}, {"count", 1}, {"revision", "c0ffee"},
+        // Wider than the dialog: the path breaks inside rather than widening the dialog.
+        {"kind", "delete"},
+        {"paths", {"node_modules/@scope/package-with-a-long-name/dist/esm/internal/generated/"
+                   "protocol_buffers_descriptor_registry.js"}},
+        {"count", 1}, {"revision", "c0ffee"},
     };
     open(Json::array({stopped}));
     show();
@@ -403,6 +408,46 @@ TEST_F(DesktopTest, UnavailableIsolationShowsTheReasonAndTheFix) {
     saveScreenshot("unavailable-paused");
 }
 
+// Every refusal the endpoint can report reads as Russian; names, paths and program output stay as they are.
+TEST(EndpointMessages, RefusalsReadInRussian) {
+    const std::pair<std::string, std::string> cases[] = {
+        {"Disposable VM unavailable: user may not open /dev/kvm; sign out and back in after the fix",
+         "Виртуальная машина недоступна, агент не запущен. Причина: у пользователя user нет доступа к /dev/kvm; "
+         "после исправления выйдите из системы и войдите снова."},
+        {"Disposable VM unavailable: /dev/kvm does not exist: the kvm_amd module is not loaded",
+         "Виртуальная машина недоступна, агент не запущен. Причина: нет устройства /dev/kvm: модуль kvm_amd не загружен."},
+        {"Disposable VM unavailable: /dev/kvm does not exist and the processor reports no hardware virtualization; "
+         "enable Intel VT-x or AMD-V in the firmware settings",
+         "Виртуальная машина недоступна, агент не запущен. Причина: нет устройства /dev/kvm, и процессор не сообщает "
+         "об аппаратной виртуализации; включите Intel VT-x или AMD-V в настройках BIOS/UEFI."},
+        {"Disposable VM unavailable: the host kernel has no virtiofs.ko support",
+         "Виртуальная машина недоступна, агент не запущен. Причина: ядро системы не поддерживает virtiofs.ko."},
+        {"Disposable VM unavailable: QEMU is not installed (/usr/bin/qemu-system-x86_64 is missing)",
+         "Виртуальная машина недоступна, агент не запущен. Причина: QEMU не установлен (нет /usr/bin/qemu-system-x86_64)."},
+        {"Disposable VM unavailable: virtiofsd is not installed",
+         "Виртуальная машина недоступна, агент не запущен. Причина: virtiofsd не установлен."},
+        {"Disposable VM unavailable: no kernel image for 6.18.2 in /usr/lib/modules or /boot",
+         "Виртуальная машина недоступна, агент не запущен. Причина: нет образа ядра 6.18.2 в /usr/lib/modules и /boot."},
+        {"Disposable VM unavailable: /boot/vmlinuz-6.18.2 is readable only by root",
+         "Виртуальная машина недоступна, агент не запущен. Причина: образ ядра /boot/vmlinuz-6.18.2 доступен для чтения "
+         "только root."},
+        {"Disposable VM unavailable: the host check failed (Traceback)",
+         "Виртуальная машина недоступна, агент не запущен. Причина: проверка системы завершилась ошибкой (Traceback)."},
+        {"Sandbox unavailable: this system blocks unprivileged user namespaces (bubblewrap: setting up uid map: denied)",
+         "Изоляция недоступна, агент не запущен. Причина: система запрещает непривилегированные пространства имён "
+         "пользователей (bubblewrap: setting up uid map: denied)."},
+        {"Sandbox unavailable: bubblewrap failed (No permissions)",
+         "Изоляция недоступна, агент не запущен. Причина: bubblewrap завершился с ошибкой (No permissions)."},
+        {"alacritty is not installed on PATH", "Программа alacritty не найдена в PATH."},
+        {"Protected process exited with status 3", "Процесс агента завершился с кодом 3."},
+        {"Tool directory /opt/my tools overlaps the project",
+         "Каталог инструментов /opt/my tools из политики отклонён: пересекается с проектом."},
+        {"Tool directory /opt/kit holds a credential or Git metadata: .git/config",
+         "Каталог инструментов /opt/kit из политики отклонён: содержит учётные данные или метаданные Git (.git/config)."},
+    };
+    for (const auto& [english, russian] : cases) EXPECT_EQ(ru::message(english), russian) << english;
+}
+
 TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     open(Json::array());
     auto event = [](const char* action, const char* outcome) {
@@ -420,7 +465,7 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     By::text("Доступ запрещён").check(visible());
     By::text("Опасная операция агента").check(visible());
     By::text("Разрешено в копии").check(visible());
-    By::text("Файлов: 1 000").check(visible());
+    By::text("Файлов: 1\u00A0000").check(visible());
     By::text("Подключение к модели").check(visible());
     By::text("Связь прервана").check(visible());
     By::text("Возобновлён").check(visible());

@@ -116,20 +116,9 @@ inline _<AText> text(const std::string& value, AColor color = ink, AMetric size 
     return view;
 }
 
-// Paths and identifiers wrap after separators. WordBreak::BREAK_ALL is not used: in this AUI revision it splits
-// UTF-8 text into bytes and garbles Cyrillic.
+// Text with paths and identifiers: lines break between words, and inside a word only when it is wider than a line.
 inline _<AText> detail(const std::string& value, AColor color = ink) {
-    AVector<std::variant<AString, _<AView>>> parts;
-    std::size_t start = 0;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        if (value[i] == '/' || value[i] == '_' || value[i] == '-' || value[i] == '.') {
-            parts << AString(value.substr(start, i + 1 - start));
-            start = i + 1;
-        }
-    }
-    if (start < value.size()) parts << AString(value.substr(start));
-    auto view = _new<AText>();
-    view->setItems(parts);
+    auto view = AText::fromString(AString(value), {WordBreak::BREAK_WORD});
     view->setCustomStyle({Expanding{1, 0}, font(), TextColor{color}, FontSize{14_dp}, Padding{0}, Margin{0}});
     return view;
 }
