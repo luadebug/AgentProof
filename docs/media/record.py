@@ -511,6 +511,8 @@ class Guest:
             raise ValueError('--guest-root must be an absolute native path')
         self.python = options.guest_python or ('C:\\Program Files\\Python314\\python.exe'
                                                if self.os == 'windows' else '/usr/local/bin/python3')
+        if not self.path_type(self.python).is_absolute():
+            raise ValueError('--guest-python must be an absolute native path inside the guest')
 
     def call(self, op, **arguments):
         payload = base64.b64encode(json.dumps(dict(op=op, **arguments)).encode()).decode()
