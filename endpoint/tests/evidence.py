@@ -148,13 +148,13 @@ class EvidenceTests(unittest.TestCase):
 
         def endpoint(*args):
             proc = subprocess.run([BIN, *args], env=dict(os.environ, **state),
-                                  capture_output=True, timeout=20)
+                                  capture_output=True, timeout=90 if sys.platform == 'win32' else 20)
             self.assertEqual(proc.returncode, 0, proc.stdout[:400])
             return proc.stdout
 
         def proposal(kind):
             run = json.loads(endpoint('demo', kind, 'part-0'))
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + (60 if sys.platform == 'win32' else 15)
             while run['state'] in ('starting', 'running') and time.monotonic() < deadline:
                 time.sleep(0.025)
                 run = json.loads(endpoint('show', run['id']))

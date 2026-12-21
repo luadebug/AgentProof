@@ -23,6 +23,8 @@ WINDOWS = sys.platform == 'win32'
 SH = '/bin/sh' if sys.platform == 'darwin' else '/usr/bin/sh'
 TRUE = [support.PYTHON, '-c', 'pass'] if WINDOWS else ['/usr/bin/true']
 GIT = shutil.which('git') if WINDOWS else '/usr/bin/git'
+# Copying and hashing a project of a thousand files is several times slower in the Windows guest.
+TIMEOUT = 90 if WINDOWS else 20
 
 
 def observe(project):
@@ -54,13 +56,13 @@ class SessionTests(unittest.TestCase):
                 os.set_handle_inheritable(handle, True)
             extra['startupinfo'] = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
             pass_fds = ()
-        proc = subprocess.run([*prefix, BIN, *args], env=self.env, capture_output=True, text=True, timeout=20,
+        proc = subprocess.run([*prefix, BIN, *args], env=self.env, capture_output=True, text=True, timeout=TIMEOUT,
                               pass_fds=pass_fds, preexec_fn=setup, **extra)
         self.assertEqual(proc.returncode == 0, ok, (proc.stdout[:400], proc.stderr[:400]))
         return json.loads(proc.stdout)
 
     def finish(self, run, state='review'):
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + TIMEOUT
         while run['state'] in ('starting', 'running') and time.monotonic() < deadline:
             time.sleep(0.025)
             run = self.cli('show', run['id'])

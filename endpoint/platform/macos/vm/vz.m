@@ -103,7 +103,8 @@ static void stop(void) {
 }
 
 static VZVirtioConsoleDeviceSerialPortConfiguration* console(int in, int out) {
-    VZVirtioConsoleDeviceSerialPortConfiguration* port = [VZVirtioConsoleDeviceSerialPortConfiguration new];
+    VZVirtioConsoleDeviceSerialPortConfiguration* port =
+        [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
     port.attachment = [[VZFileHandleSerialPortAttachment alloc]
         initWithFileHandleForReading:[[NSFileHandle alloc] initWithFileDescriptor:in closeOnDealloc:NO]
         fileHandleForWriting:[[NSFileHandle alloc] initWithFileDescriptor:out closeOnDealloc:NO]];
@@ -150,7 +151,7 @@ int main(int argc, const char** argv) {
             [shares addObject:device];
         }
         config.directorySharingDevices = shares;
-        config.entropyDevices = @[[VZVirtioEntropyDeviceConfiguration new]];
+        config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
         if (![config validateWithError:&error]) fail(@"configuration", error);
 
         if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved) == 0) {
@@ -164,7 +165,9 @@ int main(int argc, const char** argv) {
         machine.delegate = watcher;
 
         NSMutableArray* sources = [NSMutableArray array];
-        for (int number : (int[]){SIGTERM, SIGINT, SIGHUP}) {
+        const int numbers[] = {SIGTERM, SIGINT, SIGHUP};
+        for (int index = 0; index < 3; ++index) {
+            const int number = numbers[index];
             signal(number, SIG_IGN);
             dispatch_source_t source =
                 dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, number, 0, dispatch_get_main_queue());

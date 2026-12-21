@@ -95,6 +95,18 @@ elseif is_plat("macosx") then
         add_rules("agentproof.native")
         add_files("endpoint/platform/macos/guard.cpp")
         add_syslinks("sandbox")
+
+    -- Boots one disposable Linux guest with Apple Virtualization.framework for a protected session.
+    target("agentproof-vz")
+        set_kind("binary")
+        add_rules("agentproof.native")
+        add_files("endpoint/platform/macos/vm/vz.m")
+        add_frameworks("Virtualization", "Foundation", "Security")
+        after_build(function (target)
+            -- Virtualization.framework refuses a guest unless the helper carries this entitlement.
+            local entitlements = path.join(os.projectdir(), "endpoint/platform/macos/vm/vz.entitlements")
+            os.execv("codesign", {"--force", "--sign", "-", "--entitlements", entitlements, target:targetfile()})
+        end)
 elseif is_plat("windows") then
     target("agentproof-prepare")
         set_kind("binary")
@@ -141,7 +153,8 @@ target("agentproof-endpoint")
         add_sysincludedirs("/usr/local/include")
         add_rpathdirs("/usr/local/lib")
         add_frameworks("CoreFoundation")
-        add_deps("agentproof-guard")
+        add_deps("agentproof-guard", "agentproof-vz")
+        set_values("agentproof.vm", "endpoint/platform/macos/vm/vz.entitlements")
     elseif is_plat("windows") then
         add_files("endpoint/platform/windows/platform.cpp", "endpoint/platform/windows/isolation.cpp",
                   "endpoint/platform/windows/tree.cpp", "endpoint/platform/windows/winfsp.cpp",

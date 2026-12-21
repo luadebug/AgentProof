@@ -25,10 +25,14 @@ STATE_NAME = 'AgentProof' if sys.platform == 'win32' else 'agentproof'
 
 def private_directory(path):
     """A state directory the endpoint accepts: owned by and open only to the employee, like mode 0700."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if sys.platform == 'win32':
+        # Python 3.13's mkdir(mode=0o700) grants SYSTEM, Administrators and OWNER RIGHTS explicitly, which the
+        # endpoint refuses; a plain directory inherits them and /inheritance:r removes only inherited entries.
+        path.mkdir(parents=True, exist_ok=True)
         subprocess.run(['icacls', str(path), '/inheritance:r', '/grant:r', f'*{account()}:(OI)(CI)F'],
                        check=True, capture_output=True)
+        return
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def native(source):

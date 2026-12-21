@@ -321,6 +321,8 @@ TEST_F(DesktopTest, ConfigDemoBlocksLaunchUntilDecision) {
 // Findings of every family as the scanner reports the built-in demo.
 static Json demoFinding(const std::string& relative, const char* family, const char* object, const char* name,
                         const char* entry, Json hits) {
+    // MSVC list-initialises {one hit} as that object rather than an array; the scanner always reports a list.
+    if (hits.is_object()) hits = Json::array({std::move(hits)});
     Json rules = Json::array();
     for (const auto& hit : hits) rules.push_back(hit.at("rule"));
     return {{"family", family}, {"object", object}, {"name", name}, {"level", "danger"}, {"root", "/tmp/demo"},
