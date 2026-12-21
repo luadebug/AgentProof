@@ -158,16 +158,22 @@ def start_upstream(context=None):
 
 
 def make_ca(root):
-    openssl = shutil.which('openssl', path='/usr/bin:/bin') or shutil.which('openssl')
-    if not openssl and WINDOWS:
-        # Git for Windows ships a native (MinGW) OpenSSL CLI that does not rewrite /CN= arguments.
-        bundled = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Git/mingw64/bin/openssl.exe'
-        openssl = str(bundled) if bundled.is_file() else None
+    # The PATH OpenSSL (the pixi environment's OpenSSL 3) comes first: macOS's /usr/bin/openssl is LibreSSL,
+    # which has no -addext, and Git for Windows ships a MinGW OpenSSL CLI that does not rewrite /CN= arguments.
+    candidates = [shutil.which('openssl'), shutil.which('openssl', path='/usr/bin:/bin')]
+    if WINDOWS:
+        candidates.append(str(Path(os.environ.get('ProgramFiles', r'C:\Program Files')) /
+                              'Git/mingw64/bin/openssl.exe'))
+    openssl = next((path for path in candidates if path and Path(path).is_file()), None)
     if not openssl:
         return None
+    env = dict(os.environ)
+    if WINDOWS and not env.get('OPENSSL_CONF'):
+        # The conda Windows OpenSSL bakes an absolute default config path that does not exist on this guest.
+        env['OPENSSL_CONF'] = os.devnull
 
     def run(*args):
-        subprocess.run([openssl, *args], cwd=root, check=True, capture_output=True)
+        subprocess.run([openssl, *args], cwd=root, check=True, capture_output=True, env=env)
     run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2',
         '-subj', '/CN=AgentProof Test CA', '-addext', 'basicConstraints=critical,CA:TRUE',
         '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
