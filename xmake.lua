@@ -171,7 +171,6 @@ target("agentproof-endpoint")
             target:add("sysincludedirs", path.join(winfsp, "inc"))
             target:add("linkdirs", path.join(winfsp, "lib"))
             target:add("links", "winfsp-x64")
-            target:data_set("agentproof.winfsp_dll", path.join(winfsp, "bin", "winfsp-x64.dll"))
             local python = import("agentproof.suite").helper_python()
             if not os.isfile(python) then
                 raise("helper Python %s not found: install it or configure with --helper_python=<path>", python)
@@ -191,10 +190,8 @@ target("agentproof-endpoint")
                 os.cp(path.join(os.projectdir(), file), path.join(bindir, "vm") .. "/")
             end
         end
-        local dll = target:data("agentproof.winfsp_dll")
-        if dll then
-            os.cp(dll, bindir .. "/")
-        end
+        -- WinFsp's DLL is not copied beside the endpoint: loaded from its own install directory it resolves
+        -- the side-by-side driver, and a copy does not. The WinFsp installer puts its bin directory on PATH.
     end)
 
 local desktop_targets = {"agentproof-endpoint"}

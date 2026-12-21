@@ -6,7 +6,6 @@
 #include "files.hpp"
 #include <userenv.h>
 #include <chrono>
-#include <fstream>
 #include <thread>
 
 namespace isolation {
@@ -238,28 +237,31 @@ json run(const Job& job, const std::function<void()>& ready) {
     const auto work = job.directory / "memory/work"; tree::snapshot(job.directory / "lower", work);
     fs::create_directory(job.directory / "mnt"); fs::create_directory(job.directory / "home"); fs::create_directory(job.directory / "home-mnt");
     auto quota = std::make_shared<workspace::Quota>(limit(job.rules, "workspace_mib") << 20);
-    workspace::Filesystem workspace(work, job.directory / "mnt", job.rules, quota);
-    workspace::Filesystem private_home(job.directory / "home", job.directory / "home-mnt", quota);
-    Sandbox sandbox(job.directory, job.rules);
-    const auto home = win::volume(job.directory / "home-mnt"); fs::create_directories(home / "tmp");
-    state::save(job.directory / "launch.json", {{"model", ""}, {"inference", false}, {"command", nullptr}});
-    fs::create_directory(job.directory / "runtime"); python_aliases(job.directory);
-    auto args = job.command;
-    if (!job.demo.empty()) {
-        const std::string script = "from pathlib import Path; import shutil,sys; p=Path('part-0' if sys.argv[2]=='all' else sys.argv[2]); (p/'file-0.txt').write_text('changed\\n'); "
-            "exec(\"if sys.argv[1]=='edit':\\n (p/'file-1.txt').write_text('changed\\\\n')\\nelse:\\n Path('scratch').mkdir(); Path('scratch/new.txt').write_text('new');\\n for q in ([Path('part-'+str(i)) for i in range(10)] if sys.argv[2]=='all' else [p]): shutil.rmtree(q)\\n shutil.rmtree('scratch')\")";
-        args = {win::text(platform::python()), "-c", script, job.demo, job.folder};
+    {
+        // The mounted workspace keeps the work tree open with DELETE access; release it before re-reading work.
+        workspace::Filesystem workspace(work, job.directory / "mnt", job.rules, quota);
+        workspace::Filesystem private_home(job.directory / "home", job.directory / "home-mnt", quota);
+        Sandbox sandbox(job.directory, job.rules);
+        const auto home = win::volume(job.directory / "home-mnt"); fs::create_directories(home / "tmp");
+        state::save(job.directory / "launch.json", {{"model", ""}, {"inference", false}, {"command", nullptr}});
+        fs::create_directory(job.directory / "runtime"); python_aliases(job.directory);
+        auto args = job.command;
+        if (!job.demo.empty()) {
+            const std::string script = "from pathlib import Path; import shutil,sys; p=Path('part-0' if sys.argv[2]=='all' else sys.argv[2]); (p/'file-0.txt').write_text('changed\\n'); "
+                "exec(\"if sys.argv[1]=='edit':\\n (p/'file-1.txt').write_text('changed\\\\n')\\nelse:\\n Path('scratch').mkdir(); Path('scratch/new.txt').write_text('new');\\n for q in ([Path('part-'+str(i)) for i in range(10)] if sys.argv[2]=='all' else [p]): shutil.rmtree(q)\\n shutil.rmtree('scratch')\")";
+            args = {win::text(platform::python()), "-c", script, job.demo, job.folder};
+        }
+        sandbox.spawn(args, win::volume(job.directory / "mnt"), home, session_path(job.directory, kit), false, kit.mounts);
+        sandbox.started(); ready();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit(job.rules, "runtime_seconds"));
+        while (!sandbox.exited()) {
+            if (fs::exists(job.directory / "cancel")) throw std::runtime_error("Session stopped");
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Session time limit");
+            std::this_thread::sleep_for(20ms);
+        }
+        DWORD code; win::check(GetExitCodeProcess(sandbox.process, &code), "Read protected process status");
+        if (code) throw std::runtime_error("Protected process exited with status " + std::to_string(code));
     }
-    sandbox.spawn(args, win::volume(job.directory / "mnt"), home, session_path(job.directory, kit), false, kit.mounts);
-    sandbox.started(); ready();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit(job.rules, "runtime_seconds"));
-    while (!sandbox.exited()) {
-        if (fs::exists(job.directory / "cancel")) throw std::runtime_error("Session stopped");
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Session time limit");
-        std::this_thread::sleep_for(20ms);
-    }
-    DWORD code; win::check(GetExitCodeProcess(sandbox.process, &code), "Read protected process status");
-    if (code) throw std::runtime_error("Protected process exited with status " + std::to_string(code));
     tree::snapshot(work, job.directory / "staged"); return tree::snapshot(job.directory / "staged", {});
 }
 }

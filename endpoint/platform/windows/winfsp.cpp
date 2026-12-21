@@ -309,7 +309,10 @@ struct WinFsp final : Policy {
     }
     void serve(const fs::path& backing, const fs::path& source, const fs::path& at) {
         root = win::root(backing, GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL);
-        original = win::root(source, GENERIC_READ | READ_CONTROL); project = source;
+        // When both are the same directory, the second open is a sharing violation: the first one requests
+        // DELETE access and, being pinned, shares no delete.
+        original = source == backing ? win::duplicate(root) : win::root(source, GENERIC_READ | READ_CONTROL);
+        project = source;
         storage = at.parent_path().parent_path();
         PSID sid = nullptr; const auto result = DeriveAppContainerSidFromAppContainerName(win::profile(at.parent_path()).c_str(), &sid);
         if (FAILED(result)) throw std::runtime_error("Cannot derive AppContainer SID");
