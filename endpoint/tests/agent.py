@@ -295,6 +295,22 @@ class AgentSessionTests(unittest.TestCase):
         [event] = self.history(doc, 'intervention')
         self.assertEqual((event['outcome'], event['count']), ('denied', FILES))
 
+    def test_listing_moves_when_a_running_session_logs_an_event(self):
+        """`list` omits the history. The desktop reloads a session's events when a listed session changes."""
+        session = self.create('rm -rf sub; sleep 4')
+        proc = self.attach(session)
+        deadline = time.monotonic() + 20
+        while not self.history(session, 'intervention'):
+            self.assertLess(time.monotonic(), deadline)
+            doc = self.cli('show', session['id'])
+            if doc['state'] == 'intervention':
+                self.cli('intervene', session['id'], doc['intervention']['revision'], 'deny')
+            time.sleep(0.03)
+        listed, = self.cli('list')
+        self.assertEqual(listed['state'], 'running')
+        self.assertEqual(listed['events'], len([e for e in self.cli('events') if e['session'] == session['id']]))
+        self.assertEqual(proc.wait(timeout=20), 0)
+
     def test_admin_policy_denies_deletion_without_asking(self):
         (self.home / 'state').mkdir(mode=0o700)
         (self.home / 'state/agentproof').mkdir(mode=0o700)

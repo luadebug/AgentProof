@@ -58,7 +58,8 @@ class ResourceTests(unittest.TestCase):
         return json.loads(result.stdout.rstrip('\n').rpartition('\n')[2])
 
     def policy(self, rules):
-        (self.tmp / 'state/agentproof').mkdir(parents=True, exist_ok=True)
+        # The endpoint refuses a state directory others can open, whatever the caller's umask.
+        (self.tmp / 'state/agentproof').mkdir(mode=0o700, parents=True, exist_ok=True)
         (self.tmp / 'state/agentproof/policy.json').write_text(json.dumps(rules))
 
     def test_limits_cover_the_process_tree_but_not_the_controller(self):

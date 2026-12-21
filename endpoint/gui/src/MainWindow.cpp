@@ -82,25 +82,78 @@ AColor stateColor(const string& code) {
     return red;
 }
 
+// «MCP-сервер «helper»». Findings saved before the scanner named objects fall back to the family and the file.
+string subjectOf(const Json& hit) {
+    const auto& path = field(hit, "path");
+    return ru::subject(hit.value("object", field(hit, "family")), hit.value("name", path.substr(path.rfind('/') + 1)));
+}
+
+// One line of the dialog's summary: the object, its file and every distinct cause.
+string summaryLine(const Json& hit) {
+    auto line = subjectOf(hit);
+    const auto relative = hit.value("relative", string{});
+    if (!relative.empty() && relative != hit.value("name", string{})) line += " (" + relative + ")";
+    std::vector<string> causes;
+    for (const auto& issue : hit.at("hits")) {
+        auto cause = ru::cause(field(issue, "rule"));
+        if (std::find(causes.begin(), causes.end(), cause) == causes.end()) causes.push_back(std::move(cause));
+    }
+    if (causes.empty()) causes.push_back(ru::cause(""));
+    for (std::size_t i = 0; i < causes.size(); ++i) line += (i ? "; " : ": ") + causes[i];
+    return line;
+}
+
+// A muted caption in a fixed column beside its lines, as in a property sheet.
+Box captioned(const char* caption, Views lines) {
+    auto name = container<AVerticalLayout>({label(caption, 12_dp, muted)});
+    name->setCustomStyle({FixedSize{96_dp, {}}, Padding{1_dp, 0, 0}});
+    return row({name, column(std::move(lines), 4_dp)}, 12_dp);
+}
+
+// A finding as a card: what the object is, why it is dangerous, what the agent would do and the exact text.
 Box evidence(const Json& hit) {
     const bool danger = hit.at("level") == "danger";
-    auto box = column({}, 5_dp);
-    const auto entry = hit.value("entry", "");
-    box->addView(row({detail(ru::family(field(hit, "family")) + "   ·   " + field(hit, "harness") +
-                            (entry.empty() ? "" : "   " + entry), muted),
+    const auto object = hit.value("object", field(hit, "family"));
+    const auto name = hit.value("name", string{});
+    auto box = column({}, 7_dp);
+    box->addView(row({detail(subjectOf(hit), ink, true, 15_dp),
                       danger ? pill(ru::danger, red, redTint) : pill(ru::unreviewed, amber, amberTint)}));
+    auto about = field(hit, "harness");
+    if (const auto entry = hit.value("entry", string{}); !entry.empty()) about += "  ·  " + entry;
+    for (std::size_t i = 0; i < hit.at("rules").size(); ++i)
+        about += (i ? ", " : "  ·  " + string(ru::configRules)) + hit.at("rules").at(i).get_ref<const string&>();
+    box->addView(detail(about, muted, false, 12_dp));
     if (hit.contains("recurrence")) box->addView(label(ru::configRecurrence, 13_dp, red, true));
     if (!danger) box->addView(text(ru::configUnreviewed));
+    // Rules often agree on one command: say each reason, consequence and excerpt once.
+    std::vector<string> reasons, effects, shown;
+    auto once = [](std::vector<string>& list, string value) {
+        if (std::find(list.begin(), list.end(), value) != list.end()) return false;
+        list.push_back(std::move(value));
+        return true;
+    };
+    Views reasonLines, effectLines, code;
     for (const auto& issue : hit.at("hits")) {
+        if (once(reasons, field(issue, "reason"))) reasonLines << text(reasons.back());
+        if (once(effects, ru::consequence(field(issue, "rule"), object, name)))
+            effectLines << detail(effects.back(), ink, true);
+        const auto excerpt = issue.value("excerpt", string{});
+        if (excerpt.empty() || std::any_of(shown.begin(), shown.end(), [&](const string& s) {
+                return s.find(excerpt) != string::npos;
+            })) continue;
+        shown.push_back(excerpt);
         const auto number = issue.value("line", 0);
-        box->addView(text(field(issue, "rule") + "  " + field(issue, "reason")));
-        if (!issue.value("excerpt", "").empty()) {
-            auto code = row({label(number ? ru::configLine + ru::count(number) : "", 12_dp, muted),
-                             detail(field(issue, "excerpt"))});
-            code->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{6_dp}, LayoutSpacing{10_dp}});
-            box->addView(code);
-        }
+        Views parts;
+        if (number) parts << label(ru::configLine + ru::count(number), 12_dp, muted);
+        parts << detail(excerpt);
+        auto block = row(std::move(parts));
+        block->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{8_dp, 10_dp}, LayoutSpacing{12_dp},
+                               BorderRadius{3_dp}});
+        code << block;
     }
+    if (!reasonLines.empty()) box->addView(captioned(ru::configReason, std::move(reasonLines)));
+    if (!effectLines.empty()) box->addView(captioned(ru::configEffect, std::move(effectLines)));
+    for (auto& block : code) box->addView(block);
     return box;
 }
 
@@ -169,6 +222,7 @@ class Window final : public AWindow {
 public:
     explicit Window(Backend backend) : AWindow(ru::title, 1050_dp, 730_dp), backend(std::move(backend)) {
         setSlotsCallsOnlyOnMyThread(true);
+        ui::theme();
         setMinSize({int(960_dp), int(620_dp)});
         setIcon(IDrawable::fromUrl(asset("logo.svg"))->rasterize({64, 64}));
         setCustomStyle({Padding{0}, BackgroundSolid{canvas}});
@@ -178,7 +232,7 @@ public:
                                  Padding{14_dp, 10_dp}, LayoutSpacing{22_dp}, BorderRight{1_dp, line}});
         auto main = column({row({pageTitle, space(), busy, button(ru::refresh, [this] { refresh(); })}),
                             notices, viewport});
-        main->setCustomStyle({Expanding{}, BackgroundSolid{white}, Padding{18_dp, 24_dp}, LayoutSpacing{10_dp}});
+        main->setCustomStyle({Expanding{}, BackgroundSolid{surface}, Padding{18_dp, 24_dp}, LayoutSpacing{10_dp}});
         // Pages scroll vertically only, so text wraps to the window width.
         viewport->setCustomStyle({ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
         setContents(container<AHorizontalLayout>({sidebar, main}));
@@ -216,6 +270,9 @@ private:
     Json pendingConfigs = Json::array();
     Box configBody;
     Box configFooter;
+    _<AScrollArea> configScroll;
+    _<AView> scrollTarget;                // shown at the top of configScroll once the dialog is laid out
+    std::size_t configTarget = SIZE_MAX;  // the finding chosen in the summary
     string configMessage;
     string openedText;
     std::size_t textOffset = 0;
@@ -518,14 +575,14 @@ private:
         navigation->removeAllViews();
         for (const auto& s : sections) {
             const bool selected = s.page == returnPage;
-            auto item = row({icon(s.icon, 17_dp), label(s.name, 13_dp, selected ? blue : ink, selected)});
+            auto item = row({icon(s.icon, 17_dp), label(s.name, 13_dp, selected ? link : ink, selected)});
             if (s.page == Page::sessions && connected && pendingCount) {
                 item->addView(space());
-                item->addView(pill(ru::count(pendingCount), white, 0xe07b00_rgb));
+                item->addView(pill(ru::count(pendingCount), onAccent, 0xc26a00_rgb));
             }
             if (s.page == Page::threats && !findings.empty()) {
                 item->addView(space());
-                item->addView(pill(ru::count(findings.size()), white, red));
+                item->addView(pill(ru::count(findings.size()), onAccent, 0xc9303e_rgb));
             }
             item->setCustomStyle({Expanding{1, 0}, LayoutSpacing{9_dp}, Padding{7_dp, 9_dp}, BorderRadius{3_dp},
                                   BackgroundSolid{selected ? blueTint : canvas}, ACursor::POINTER,
@@ -728,7 +785,7 @@ private:
         auto args = _new<ATextArea>();
         auto editor = AScrollArea::Builder().withContents(args).build();
         editor->setCustomStyle({FixedSize{{}, 110_dp}, Expanding{1, 0}, Padding{7_dp}, BorderRadius{3_dp},
-                                Border{1_dp, 0xbdc3c7_rgb}, BackgroundSolid{white}});
+                                Border{1_dp, edge}, BackgroundSolid{canvas}});
         auto executable = input();
         auto run = button(ru::run, [this, project, executable, args] {
             Command command{"start", project->getText().toStdString(), executable->getText().toStdString()};
@@ -873,7 +930,7 @@ void Window::pollConfigs() {
 Box Window::findingRow(const Json& hit) {
     const bool danger = hit.at("level") == "danger";
     auto state = danger ? pill(ru::danger, red, redTint) : pill(ru::unreviewed, amber, amberTint);
-    auto name = ru::family(field(hit, "family")) + " · " + field(hit, "harness");
+    auto name = subjectOf(hit) + " · " + field(hit, "harness");
     if (hit.contains("recurrence")) name += " · " + string(ru::configRecurrence);
     return tableRow({cell(state, 110_dp), column({text(name), detail(field(hit, "path"), muted)}, 3_dp),
                      button(ru::inspect, [this, path = field(hit, "path")] {
@@ -917,6 +974,7 @@ void Window::configDialog(const char* title) {
     configOpen = true;
     alertIntervention = false;
     configOffset = textOffset = 0;
+    configTarget = SIZE_MAX;
     configMessage.clear();
     openedText.clear();
     readingConfig = false;
@@ -926,23 +984,28 @@ void Window::configDialog(const char* title) {
     // As in the main viewport, the spacer keeps short content at the top of the scroll area.
     auto contents = column({configBody, space()}, 0);
     contents->setCustomStyle({Expanding{1, 1}});
-    auto scroll = AScrollArea::Builder().withContents(contents).withExpanding().build();
+    auto scroll = configScroll = AScrollArea::Builder().withContents(contents).withExpanding().build();
     scroll->setCustomStyle({Expanding{}, MinSize{720_dp, 402_dp},
                             ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
     configBody->setCustomStyle({Expanding{1, 0}, Padding{10_dp, 22_dp}, LayoutSpacing{12_dp}});
     configFooter->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{12_dp, 22_dp}, LayoutSpacing{6_dp}});
     auto content = column({band, scroll, configFooter}, 0);
     // As in present(), a fixed width makes long lines wrap instead of widening the window.
-    content->setCustomStyle({FixedSize{760_dp, {}}, Expanding{0, 1}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{white},
+    content->setCustomStyle({FixedSize{760_dp, {}}, Expanding{0, 1}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{surface},
                              Border{1_dp, line}});
+    // The title bar repeats the banner, so the window list tells the dialogs apart.
     alert = _new<AWindow>(AWindow::Init{
-        .title = ru::threats, .width = 760_dp, .height = 610_dp,
+        .title = AString("AgentProof | ") + title, .width = 760_dp, .height = 610_dp,
         .parent = AWindow::Init::Parent{.window = *this, .modal = true},
         .decoration = AWindow::Init::DecorationDefault{.buttons = {.minimize = false, .maximize = false}},
         .resizable = false,
     });
     alert->setMinSize({int(760_dp), int(580_dp)});
     alert->setContents(content);
+    // A view gets its position only when the window lays it out, so scroll after the frame that drew it.
+    connect(alert->postRender, this, [this] {
+        if (auto view = std::exchange(scrollTarget, nullptr)) configScroll->scrollTo(view, false);
+    });
     renderConfigs();
     alert->show();
     alert->setPosition(getWindowPosition() + (getSize() - alert->getSize()) / 2);
@@ -997,6 +1060,15 @@ void Window::configAction(string action, const Json& hit) {
                         return item.at("path") == previous.at("path");
                     })) remaining.push_back(item);
             }
+            // The host lists findings in its own order; keep the order the user is reading, new findings last.
+            const auto rank = [this](const Json& item) {
+                const auto& previous = pendingConfigs.get_ref<const Json::array_t&>();
+                auto same = std::find_if(previous.begin(), previous.end(), [&](const Json& p) { return p.at("id") == item.at("id"); });
+                if (same == previous.end())
+                    same = std::find_if(previous.begin(), previous.end(), [&](const Json& p) { return p.at("path") == item.at("path"); });
+                return same - previous.begin();
+            };
+            std::stable_sort(remaining.begin(), remaining.end(), [&](const Json& a, const Json& b) { return rank(a) < rank(b); });
             pendingConfigs = std::move(remaining);
             if (pendingConfigs.empty() && retryLaunch.empty()) return alert->close();
         }
@@ -1054,16 +1126,51 @@ void Window::renderConfigs() {
     const bool launch = !retryLaunch.empty();
     if (pendingConfigs.empty()) configBody->addView(text(ru::configClear));
     else configBody->addView(text(configRoot.empty() ? ru::configHost : ru::configScope, muted));
+    if (!pendingConfigs.empty()) {
+        auto caption = row({label(ru::configSummary, 12_dp, muted)});
+        caption->setCustomStyle({Expanding{1, 0}, Padding{2_dp, 8_dp, 4_dp}});
+        auto summary = column({caption}, 2_dp);
+        summary->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, BorderRadius{4_dp}, Padding{8_dp, 6_dp},
+                                 LayoutSpacing{2_dp}});
+        for (std::size_t i = 0; i < pendingConfigs.size(); ++i) {
+            const auto& hit = pendingConfigs.at(i);
+            // The bullet sits on the first line of a wrapped summary, not between its lines.
+            auto bullet = container<AStackedLayout>({});
+            bullet->setCustomStyle({FixedSize{8_dp}, BorderRadius{4_dp}, Margin{6_dp, 0, 0},
+                                    BackgroundSolid{hit.at("level") == "danger" ? red : amber}});
+            auto line = row({bullet, detail(summaryLine(hit), link)});
+            line->setCustomStyle({Expanding{1, 0}, LayoutSpacing{9_dp}, Padding{5_dp, 8_dp}, BorderRadius{3_dp},
+                                  ACursor::POINTER, PropertyListConditional{t<AViewContainer>::hover(), BackgroundSolid{blueTint}}});
+            connect(line->clicked, this, [this, i] {
+                configOffset = i - i % pageSize;
+                configTarget = i;
+                renderConfigs();
+            });
+            summary->addView(line);
+        }
+        configBody->addView(summary);
+    }
     if (configOffset >= pendingConfigs.size()) configOffset = 0;
     string lastPath;
     for (auto i = configOffset; i < std::min(configOffset + pageSize, pendingConfigs.size()); ++i) {
         const auto& hit = pendingConfigs.at(i);
         const auto& path = field(hit, "path");
-        if (lastPath != path) configBody->addView(tableRow({detail(path, ink, true)}));
+        auto finding = column({evidence(hit)}, 12_dp);
+        if (lastPath != path) {
+            auto header = row({detail(path, muted, true)});
+            header->setCustomStyle({Expanding{1, 0}, Padding{14_dp, 0, 4_dp}, BorderTop{1_dp, edge}});
+            configBody->addView(header);
+            // The file name stays in view above the first card of its file.
+            if (i == configTarget) scrollTarget = header;
+        } else {
+            // Findings in one file are parted by a rule fainter than the file header's.
+            finding->setCustomStyle({Expanding{1, 0}, LayoutSpacing{12_dp}, BorderTop{1_dp, line}, Padding{16_dp, 0, 0}});
+            if (i == configTarget) scrollTarget = finding;
+        }
         lastPath = path;
-        configBody->addView(evidence(hit));
+        configBody->addView(finding);
         if (field(hit, "sha256").empty()) {
-            configBody->addView(text(ru::configUnavailable, red));
+            finding->addView(text(ru::configUnavailable, red));
             continue;
         }
         auto actions = row({}, 7_dp);
@@ -1081,8 +1188,9 @@ void Window::renderConfigs() {
                 renderConfigs();
             }, Tone::link));
         actions->addView(space());
-        configBody->addView(actions);
+        finding->addView(actions);
     }
+    configTarget = SIZE_MAX;
     if (pendingConfigs.size() > pageSize) {
         auto prev = button(ru::previous, [this] { configOffset -= pageSize; renderConfigs(); });
         auto next = button(ru::next, [this] { configOffset += pageSize; renderConfigs(); });
@@ -1319,10 +1427,10 @@ void Window::present(const char* title, AColor color, const Box& info, const Box
     main->setCustomStyle({Expanding{}, LayoutSpacing{16_dp}, Padding{18_dp, 22_dp}});
     auto content = column({band, main}, 0);
     // A fixed width makes the text wrap; the height follows the contents.
-    content->setCustomStyle({FixedSize{610_dp, {}}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{white},
+    content->setCustomStyle({FixedSize{610_dp, {}}, LayoutSpacing{0}, Padding{0}, BackgroundSolid{surface},
                              Border{1_dp, line}});
     alert = _new<AWindow>(AWindow::Init{
-        .title = ru::alertTitle,
+        .title = AString("AgentProof | ") + title,
         .width = 610_dp,
         .height = 200_dp,
         .parent = AWindow::Init::Parent{.window = *this, .modal = true},
@@ -1410,7 +1518,7 @@ void Window::showAlert(const Json& s, bool proposal) {
         }, Tone::primary));
     }
     // At most five change groups and three notes: the window grows to fit them.
-    present(title, canSelect ? blue : red, info, actions);
+    present(title, canSelect ? accent : red, info, actions);
 }
 
 void Window::pathList(const Box& body, const char* title, const Json& paths, std::size_t& offset) {
@@ -1633,7 +1741,7 @@ void Window::previewPage(const Box& body, const Json& s) {
         if (contents.empty()) value = change.at(key).is_null() ? ru::absent : ru::blank;
         return card({heading(title, 16_dp), detail(value)}, color);
     };
-    body->addView(row({pane(ru::before, "before", before, white), pane(ru::after, "after", after, greenTint)}));
+    body->addView(row({pane(ru::before, "before", before, surface), pane(ru::after, "after", after, greenTint)}));
     body->addView(text(ru::previewLimit, muted, 13_dp));
 }
 

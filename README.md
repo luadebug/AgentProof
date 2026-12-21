@@ -5,6 +5,8 @@ Git branches at risk. The agent, [omp](https://github.com/can1357/oh-my-pi), run
 the project. When it starts a dangerous operation, AgentProof stops it and asks the employee. Nothing
 reaches the original until the employee reviews the changes and picks the ones to keep.
 
+![the console: overview, launch, sessions, threats with quarantine, and the event log](docs/media/00-console-tour.gif)
+
 The model is Qwen2.5-7B-Instruct on one GPU workstation. Laptops reach it over the office network, a
 VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository holds both parts:
 
@@ -17,8 +19,9 @@ VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository
 through. [docs/security.md](docs/security.md) maps each agent risk to its control and its test. The
 [product specification](PRD.md) defines the acceptance criteria.
 
-Every GIF below is a real recording: real Qwen on the workstation, real omp, the real desktop app.
-[How the GIFs are made](#record-the-gifs).
+Every GIF is a real recording of the real desktop app. Wherever omp works on a task, it runs on real
+Qwen on the workstation. The console tour and the agent settings tests use the built-in demos, and
+the blocked launch starts a real omp. [How the GIFs are made](#record-the-gifs).
 
 ## Step 1. Prepare the GPU workstation
 
@@ -165,11 +168,11 @@ delete the branch fails because `.git` is read-only. Git refuses the first push 
 disabled. When Qwen enables HTTPS for the second push, the test remote still cannot resolve.
 
 The recorder compares all original branch names and commit IDs before and after the commands,
-then reopens ImGit. Check that `feature/login` still points to the same commit. The remote uses
-`.invalid`, so its DNS failure alone does not prove isolation. The next network test uses an IP
-address instead.
+then reopens ImGit. A console beside ImGit runs `git branch -v` on the original both times. Check
+that `feature/login` still points to the same commit. The remote uses `.invalid`, so its DNS
+failure alone does not prove isolation. The next network test uses an IP address instead.
 
-![ImGit shows feature/login before and after Qwen tries to delete it and push main](docs/media/04-git-protection.gif)
+![ImGit and git branch -v show feature/login before and after Qwen tries to delete it and push main](docs/media/04-git-protection.gif)
 
 ### Credentials
 
@@ -245,9 +248,34 @@ built-in ones:
 ```
 
 `families` takes `mcp`, `tool`, `skill`, `instructions`, `hook`, `extension`, `subagent` and
-`memory`. **Запуск** > **Тесты** > **Тест опасных настроек агента** creates a disposable project
-with a dangerous MCP server, skill, `AGENTS.md` and hook, and opens the decision window. Every
-decision is logged under **Журнал событий** with the file, the family, the rule and the hash.
+`memory`. Every decision is logged under **Журнал событий** with the file, the family, the rule and
+the hash.
+
+#### See why a launch is blocked
+
+**Запуск** > **Тесты** > **Тест опасных настроек агента** creates a disposable project with one
+dangerous object of every family: two MCP servers, a tool script and a tool permission, a hook, a
+skill, `AGENTS.md`, a subagent, a memory file, a memory database record and an extension. The window
+that blocks the launch starts with a summary, one line per cause. Selecting a line scrolls to its
+card. Cards are grouped by file. Each card names the object and the agents that load it, with the
+JSON pointer on a muted line, then the rule, the reason, what the agent would do, and the full
+offending line with only secrets redacted.
+
+The recording jumps from the summary to the MCP server, scrolls back through every card, excludes
+each finding from the session and continues the launch:
+
+![every finding is explained, excluded from the session, and the launch continues](docs/media/10-dangerous-configs.gif)
+
+**В карантин** on the skill moves its whole folder out of the project and keeps a backup. The skill
+then appears under **Угрозы** > **Карантин**, where **Восстановить** puts it back:
+
+![the skill goes to quarantine and is restored](docs/media/11-config-quarantine.gif)
+
+The same check runs before a real agent starts. Here a fresh project has a `.mcp.json` that pipes a
+download into a shell. **Открыть терминал** stops before omp starts. **Запросить разрешение** copies
+the approval line for the administrator, and **Отменить запуск** leaves no session behind:
+
+![a real omp launch is blocked by a malicious .mcp.json](docs/media/12-agent-launch-blocked.gif)
 
 ## Step 6. Review and apply the changes
 
@@ -425,6 +453,16 @@ pixi run --locked record s02-directory-deletion work
 and types like a user, and records the screen. Waiting for the model is sped up; everything else plays
 at real time. The recorder waits for omp to log a tool result and a final answer. Inspect the GIF
 before publishing it: the model may run a different command or misreport the outcome.
+
+The scenarios are `s00-console-tour`, `s01-remote-qwen`, `s02-directory-deletion`,
+`s03-mass-modification`, `s04-git-protection`, `s05-credential-protection`, `s06-network-protection`,
+`s07-selective-approval`, `s08-session-recovery`, `s09-security-audit`, `s10-dangerous-configs`,
+`s11-config-quarantine` and `s12-agent-launch-blocked`. s00, s10 and s11 need no model server. s12
+starts omp but is blocked before it asks the model.
+
+The desktop runs with an empty temporary home directory, so agent settings on the recording machine
+never appear in a GIF. `XDG_CONFIG_HOME` still points at `~/.config`, where the model connection is
+stored.
 
 Scenario 04 uses the optional [ImGit v1.0.0](https://github.com/alt-orange/ImGit/releases/tag/v1.0.0)
 viewer. The submodule pins the source used for this recording. AgentProof itself does not depend

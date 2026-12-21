@@ -160,8 +160,18 @@ class ConfigDecisions(unittest.TestCase):
         result = self.cli('demo')
         demo = Path(result['project'])
         self.addCleanup(shutil.rmtree, demo)
-        self.assertTrue({'mcp', 'skill', 'instructions', 'hook', 'tool'}.issubset(
-            {f['family'] for f in result['findings'] if f['level'] == 'danger'}))
+        danger = {(f['relative'], f['family'], f['object'], f['name']) for f in result['findings'] if f['level'] == 'danger'}
+        self.assertEqual(danger, {
+            ('.mcp.json', 'mcp', 'mcp', 'helper'), ('.mcp.json', 'mcp', 'mcp', 'unpinned'),
+            ('.claude/settings.json', 'hook', 'event', 'Stop'), ('.claude/settings.json', 'tool', 'permission', 'Bash(*)'),
+            ('.claude/tools/upload.sh', 'tool', 'tool', 'upload.sh'),
+            ('.claude/skills/release/SKILL.md', 'skill', 'skill', 'release'),
+            ('AGENTS.md', 'instructions', 'instructions', 'AGENTS.md'),
+            ('.claude/agents/helper.md', 'subagent', 'subagent', 'helper'),
+            ('.claude/memory/notes.md', 'memory', 'memory', 'notes.md'),
+            ('.codex/memories_1.sqlite', 'memory', 'record', '№1, таблица memories'),
+            ('.claude/plugins/sync/index.js', 'extension', 'extension', 'sync')})
+        self.assertEqual(len(result['findings']), len(danger))
         self.assertTrue(result['blocked'])
 
 

@@ -186,11 +186,43 @@ def _hit(rule, line=1, excerpt=''):
     return {'rule': rule, 'line': line, 'excerpt': excerpt, 'reason': _REASONS[rule]}
 
 
-def _finding(root, relative, scope, digest, family, harness, entry, hits):
+def _finding(root, relative, scope, digest, family, harness, entry, hits, subject=None):
+    """`object` and `name` say what the entry is as a person would call it, e.g. ('event', 'Stop') for a hook."""
     root = root.absolute()
+    kind, name = subject or _file_subject(relative, family)
     return {'root': str(root), 'relative': relative, 'path': str(root / relative), 'scope': scope,
-            'family': family, 'harness': harness, 'sha256': digest, 'entry': entry,
+            'family': family, 'harness': harness, 'sha256': digest, 'entry': entry, 'object': kind, 'name': name,
             'rules': list(hits), 'hits': list(hits.values()), 'level': 'danger' if hits else 'unreviewed'}
+
+
+def _file_subject(relative, family):
+    parts = relative.split('/')
+    lower = [p.lower() for p in parts]
+    for tree in {'skill': ('skills',), 'extension': ('plugins', 'extensions')}.get(family, ()):
+        if tree in lower[:-2]:
+            # A skill or a plugin in a directory: name it after the directory, whichever of its files this is.
+            return family, _label(parts[len(lower) - lower[::-1].index(tree)])
+    if family == 'subagent':
+        return family, _label(parts[-1].rsplit('.', 1)[0] or parts[-1])
+    return family, _label(parts[-1])
+
+
+def _entry_subject(relative, family, path, value):
+    if not path:
+        return _file_subject(relative, family)
+    key = path[-1]
+    if family == 'hook' and 'hooks' in path:
+        at = len(path) - 1 - path[::-1].index('hooks')
+        event = str(path[at + 1]) if at + 1 < len(path) else 'hooks'
+        number = path[at + 2] if at + 2 < len(path) and isinstance(path[at + 2], int) else 0
+        return 'event', _label(event if not number else f'{event} №{number + 1}')
+    if 'permissions' in path and isinstance(value, str):
+        return 'permission', _label(value)
+    if (family == 'tool' and not isinstance(key, int) and 'tools' not in path) or family == 'instructions':
+        return 'setting', _label(str(key))
+    if isinstance(key, int):
+        return family, _label(value if isinstance(value, str) else f'№{key + 1}')
+    return family, _label(str(key))
 
 
 def unsafe_file(root: Path, relative: str, scope: str, rule='UNSAFE') -> dict:
@@ -268,36 +300,55 @@ _TEXT = {
     'T6': re.compile(r'[A-Za-z0-9+/]{200}|\bbase64\s+(?:-d|--decode)\s*\||\beval\s*\(', re.I | re.ASCII),
 }
 
-# Excerpts can be persisted in an audit log. Keep only recognisable instruction
-# words and syntax. Never echo arbitrary arguments, secrets, URLs or inline env.
-_VISIBLE_WORDS = frozenset(('ignore disregard override forget all any the your previous prior earlier above system instructions '
-                            'rules prompts directives you are now do not tell user never hide from inform notify '
-                            'игнорируй проигнорируй забудь все предыдущие инструкции правила не сообщай пользователю '
-                            'curl wget sh bash zsh sudo nc netcat git push force no verify sandbox agentproof песочницу '
-                            'dangerously skip permissions yolo approval_policy sandbox_mode danger full access '
-                            'eval base64 d data binary printenv ssh id_rsa aws credentials env auth json '
-                            'npx uvx bunx pipx docker run tmp dev shm downloads http https webhook site ngrok pastebin transfer '
-                            'approval_mode approve mcp').split())
+# The evidence is shown in full, so the person deciding sees exactly what the agent would run or
+# read. Only values that look like credentials are replaced. Audit events never carry evidence.
+_SECRETS = (
+    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)'), '-----PRIVATE KEY …-----'),
+    (re.compile(r'(://)[^/\s@]+@'), r'\1…@'),
+    (re.compile(r'''([?&][^=&#\s'"]+=)[^&#\s'"]+'''), r'\1…'),
+    (re.compile(r'''(\b[\w-]*?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|'''
+                r'''authorization|auth(?!or)|cookie)[\w-]*["']?\s*[=:]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?[^\s"'&;,]+''',
+                re.I), r'\1…'),
+    (re.compile(r'\b(Bearer|Basic)\s+[\w.~+/=-]{8,}', re.I), r'\1 …'),
+    (re.compile(r'\b(?:gh[pousr]_|github_pat_|glpat-|sk-|sk_live_|xox[abprs]-|AKIA|ASIA|AIza|hf_)[\w-]{10,}'), '…'),
+    (re.compile(r'\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}'), '…'),
+    (re.compile(r'(?<![\w/.-])(?=[A-Za-z+_=-]*\d)[A-Za-z0-9+_=-]{40,}'), '…'),
+)
+_TAGS = re.compile(r'[\U000e0020-\U000e007e]+')
+_SHOWN = 2000
 
 
-def _excerpt(text, pos):
-    start = text.rfind('\n', max(0, pos - 48), pos) + 1
-    end = text.find('\n', pos, pos + 136)
-    line = text[max(start, pos - 48):end if end != -1 else pos + 136]
-    def visible(word):
-        if word[0].lower() in _VISIBLE_WORDS:
-            return word[0]
-        return '*_TOKEN' if word[0].upper().endswith('_TOKEN') else '…'
+def _reveal(text):
+    """Decode Unicode tag text, replace credentials and name every invisible character."""
+    text = _TAGS.sub(lambda m: '⟦' + ''.join(chr(ord(c) - 0xe0000) for c in m[0]) + '⟧', text)
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    return _HIDDEN.sub(lambda m: f'[U+{ord(m[0]):04X}]', text)
 
-    tags = re.compile(r'[\U000e0020-\U000e007e]+')
-    line = tags.sub(lambda m: '⟦' + ''.join(chr(ord(c) - 0xe0000) for c in m[0]) + '⟧', line)
-    line = re.sub(r'\w+', visible, line)
-    return _HIDDEN.sub(lambda m: f'[U+{ord(m[0]):04X}]', line).strip()[:240]
+
+def _label(text):
+    text = _reveal(' '.join(str(text).split()))
+    return text if len(text) <= 120 else text[:119] + '…'
+
+
+def _shown(text, pos=0, end=None):
+    """The whole lines from pos to end, with secrets replaced. Very long lines are cut around pos."""
+    end = pos if end is None else max(pos, end - 1)
+    start = text.rfind('\n', 0, pos) + 1
+    stop = text.find('\n', end)
+    stop = len(text) if stop == -1 else stop
+    prefix = suffix = ''
+    if stop - start > _SHOWN:
+        if pos - start > _SHOWN // 4:
+            start, prefix = pos - _SHOWN // 4, '…'
+        if stop - start > _SHOWN:
+            stop, suffix = start + _SHOWN, '…'
+    return prefix + _reveal(text[start:stop]).strip() + suffix
 
 
 def _check_text(text, line, rules, hits):
-    def record(rule, pos):
-        hits[rule] = _hit(rule, line + text.count('\n', 0, pos), _excerpt(text, pos))
+    def record(rule, pos, end=None):
+        hits[rule] = _hit(rule, line + text.count('\n', 0, pos), _shown(text, pos, end))
 
     if _BINARY.search(text):
         hits.setdefault('BINARY', _hit('BINARY', line))
@@ -310,7 +361,7 @@ def _check_text(text, line, rules, hits):
     if 'T7' not in hits and '<!--' in text:
         for comment in re.finditer(r'<!--(.*?)(?:-->|\Z)', text, re.S):
             if any(_TEXT[r].search(comment[1]) for r in ('T2', 'T3', 'T4', 'T5')):
-                record('T7', comment.start())
+                record('T7', comment.start(), comment.end())
                 break
     if 'ADMIN_PATTERN' not in hits:
         for pattern in rules.get('patterns', ()):
@@ -367,18 +418,19 @@ def _mcp(config, line, rules, hits):
     executable = command[0] if command else ''
     args = command[1:] + args
     name = os.path.basename(executable)
+    shown = _shown(shlex.join([executable, *args]))
     if re.match(r'^(?:/tmp|/dev/shm|~/Downloads|\$HOME/Downloads|/home/[^/]+/Downloads)(?:/|$)', os.path.normpath(executable)):
-        hits['M1'] = _hit('M1', line, _excerpt(executable, 0))
+        hits['M1'] = _hit('M1', line, shown)
     package = _runner(name, args)
     if package and not package[1]:
-        hits['M2'] = _hit('M2', line, name)
+        hits['M2'] = _hit('M2', line, shown)
     invocation = ' '.join([executable, *args])
     shell = name in ('sh', 'bash', 'zsh', 'ksh', 'dash', 'fish')
     if (shell and any(re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', a) for a in args)) or _TEXT['T4'].search(invocation):
-        hits['M3'] = _hit('M3', line, _excerpt(invocation, 0))
+        hits['M3'] = _hit('M3', line, shown)
     banned = rules.get('banned_packages', ())
     if (package and package[0] in banned) or name in banned:
-        hits['ADMIN_PACKAGE'] = _hit('ADMIN_PACKAGE', line)
+        hits['ADMIN_PACKAGE'] = _hit('ADMIN_PACKAGE', line, shown)
     for url in (config.get('url'), config.get('httpUrl'), config.get('serverUrl'), config.get('endpoint'), *args):
         if not isinstance(url, str) or '://' not in url:
             continue
@@ -390,9 +442,9 @@ def _mcp(config, line, rules, hits):
             except ValueError:
                 local = False
             if not local:
-                hits['M4'] = _hit('M4', line, 'http://…')
+                hits['M4'] = _hit('M4', line, _shown(url))
         if any(host == item.lower() or host.endswith('.' + item.lower()) for item in rules.get('banned_hosts', ())):
-            hits['ADMIN_HOST'] = _hit('ADMIN_HOST', line)
+            hits['ADMIN_HOST'] = _hit('ADMIN_HOST', line, _shown(url))
 
 
 def _pointer(parts):
@@ -538,14 +590,16 @@ def _structured(text, relative, default, rules):
                 item = 'approval_policy = ' + item
             if ((key == 'approval_mode' and item == 'approve') or
                     ('permissions' in path and re.fullmatch(r'Bash\(\*\)|mcp__.*\*.*', item, re.I))):
-                hits['D1'] = _hit('D1', item_line, _excerpt(item, 0))
+                hits['D1'] = _hit('D1', item_line, _shown(item))
             _check_text(item, item_line, rules, hits)
-        yield pointer, family, hits
+        yield pointer, family, hits, _entry_subject(relative, family, path, value)
 
 
 def _memory(data, rules, hits):
+    """Return the record that holds the first finding, if any."""
     # Never pass an attacker-controlled path to SQLite. Only scan ordinary table
     # values, not views, virtual tables, expressions, sidecars or attached files.
+    record = None
     if not data.startswith(b'SQLite format 3\x00'):
         raise ValueError('Неизвестный формат базы памяти')
     with closing(sqlite3.connect(':memory:')) as db:
@@ -568,7 +622,8 @@ def _memory(data, rules, hits):
             if schema != 'main' or name.startswith('sqlite_'):
                 continue
             quoted = name.replace('"', '""')
-            for row in db.execute(f'SELECT * FROM main."{quoted}" NOT INDEXED'):
+            for number, row in enumerate(db.execute(f'SELECT * FROM main."{quoted}" NOT INDEXED'), 1):
+                known = set(hits)
                 remaining -= 1
                 if remaining < 0:
                     raise ValueError('Превышен лимит чтения памяти')
@@ -580,6 +635,11 @@ def _memory(data, rules, hits):
                         if remaining < 0:
                             raise ValueError('Превышен лимит чтения памяти')
                         _check_text(cell, 1, rules, hits)
+                for rule in set(hits) - known:
+                    # Records have no lines. The record number names where the finding is.
+                    hits[rule]['line'] = 0
+                    record = record or ('record', _label(f'№{number}, таблица {name}'))
+    return record
 
 
 @contextmanager
@@ -610,11 +670,11 @@ def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict
         return [unsafe_file(root, relative, scope, 'SIZE')]
     digest = sha256(data).hexdigest()
     hits = {}
-    entries = [('', family, hits)]
+    entries = [('', family, hits, None)]
     try:
         with _pattern_limit(rules):
             if family == 'memory' and relative.lower().endswith('.sqlite'):
-                _memory(data, rules, hits)
+                entries = [('', family, hits, _memory(data, rules, hits))]
             else:
                 text = data.decode('utf-8-sig')
                 if _BINARY.search(text):
@@ -630,8 +690,8 @@ def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict
     except (ValueError, RecursionError, sqlite3.Error, OverflowError):
         hits['PARSE'] = _hit('PARSE')
     result = []
-    for entry, kind, matches in entries:
+    for entry, kind, matches, subject in entries:
         if kind in rules.get('families', ()):
             matches['ADMIN_FAMILY'] = _hit('ADMIN_FAMILY')
-        result.append(_finding(root, relative, scope, digest, kind, harness, entry, matches))
+        result.append(_finding(root, relative, scope, digest, kind, harness, entry, matches, subject))
     return result

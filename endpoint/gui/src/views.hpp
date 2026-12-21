@@ -5,10 +5,15 @@
 #include <AUI/Platform/ACursor.h>
 #include <AUI/Platform/AWindow.h>
 #include <AUI/Util/UIBuildingHelpers.h>
+#include <AUI/ASS/AStylesheet.h>
 #include <AUI/View/AButton.h>
+#include <AUI/View/ACheckBox.h>
 #include <AUI/View/ADrawableView.h>
 #include <AUI/View/AScrollArea.h>
+#include <AUI/View/AScrollbar.h>
+#include <AUI/Common/IStringable.h>
 #include <AUI/View/AText.h>
+#include <AUI/View/ATextArea.h>
 #include <AUI/View/ATextField.h>
 
 namespace desktop::ui {
@@ -16,19 +21,46 @@ using namespace ass;
 using Box = _<AViewContainer>;
 using Views = AVector<_<AView>>;
 
-inline constexpr auto blue = 0x0b68fc_rgb;
-inline constexpr auto ink = 0x232627_rgb;
-inline constexpr auto muted = 0x60676a_rgb;
-inline constexpr auto line = 0xdcdee0_rgb;
-inline constexpr auto canvas = 0xeff0f1_rgb;
-inline constexpr auto white = 0xfcfcfc_rgb;
-inline constexpr auto green = 0x187540_rgb;
-inline constexpr auto greenTint = 0xeaf5ee_rgb;
-inline constexpr auto blueTint = 0xe1ebfe_rgb;
-inline constexpr auto red = 0xb02b37_rgb;
-inline constexpr auto redTint = 0xfbe9eb_rgb;
-inline constexpr auto amber = 0x995000_rgb;
-inline constexpr auto amberTint = 0xfdefe0_rgb;
+// The console has one, dark, theme. Text colours keep at least 4.5:1 contrast on `surface` and `canvas`.
+inline constexpr auto canvas = 0x14161a_rgb;   // window, sidebar, footers, code excerpts
+inline constexpr auto surface = 0x1b1e24_rgb;  // pages, cards and dialogs
+inline constexpr auto line = 0x2f343d_rgb;     // rules between rows
+inline constexpr auto edge = 0x4a515d_rgb;     // outlines of buttons and fields
+inline constexpr auto ink = 0xe3e6ea_rgb;
+inline constexpr auto muted = 0x99a1ab_rgb;
+inline constexpr auto accent = 0x2563eb_rgb;   // primary buttons and dialog rules
+inline constexpr auto onAccent = 0xffffff_rgb; // text on accent and on badges
+inline constexpr auto link = 0x7eb2ff_rgb;     // links and the selected section
+inline constexpr auto blueTint = 0x1d2d4d_rgb;
+inline constexpr auto green = 0x56d08f_rgb;
+inline constexpr auto greenTint = 0x15301f_rgb;
+inline constexpr auto red = 0xff6f7b_rgb;
+inline constexpr auto redTint = 0x3d1b21_rgb;
+inline constexpr auto amber = 0xf0a84a_rgb;
+inline constexpr auto amberTint = 0x3a2a14_rgb;
+
+// AUI's default stylesheet is light; these rules recolour the widgets the console does not style itself.
+inline void theme() {
+    static const bool applied = [] {
+        AStylesheet::global().addRules({
+            // Labels inside buttons and text areas take their parent's colour, as in AUI's own stylesheet.
+            {t<AView>(), TextColor{ink}},
+            {t<AAbstractLabel>(), TextColor{ass::inherit}},
+            {t<AAbstractLabel>::disabled(), TextColor{ass::inherit}},
+            {t<ATextArea>(), TextColor{ass::inherit}},
+            {t<AWindow>(), BackgroundSolid{canvas}},
+            {t<ACheckBox::Box>(), BackgroundSolid{canvas}, Border{1_dp, edge}},
+            {t<ACheckBox::Box>::disabled(), BackgroundSolid{surface}, Border{1_dp, line}},
+            {t<AScrollbarHandle>(), BackgroundSolid{edge}},
+            {t<AScrollbarHandle>::hover(), BackgroundSolid{0x666e7b_rgb}},
+            {t<AScrollbarButton>(), BackgroundImage{{}, muted}},
+            {t<AScrollbarButton>::hover(), BackgroundSolid{line}},
+            {t<AScrollbarButton>::disabled(), BackgroundImage{{}, line}},
+        });
+        return true;
+    }();
+    (void)applied;
+}
 
 template <typename Layout>
 inline Box container(Views views) {
@@ -50,10 +82,10 @@ inline Box column(Views views = {}, AMetric gap = 10_dp) {
     return box;
 }
 
-inline Box card(Views views, AColor color = white) {
+inline Box card(Views views, AColor color = surface) {
     auto box = container<AVerticalLayout>(std::move(views));
     box->setCustomStyle({Expanding{1, 0}, BorderTop{1_dp, line}, BackgroundSolid{color},
-                         Padding{10_dp, color == white ? 0_dp : 12_dp}, LayoutSpacing{9_dp}});
+                         Padding{10_dp, color == surface ? 0_dp : 12_dp}, LayoutSpacing{9_dp}});
     return box;
 }
 
@@ -109,8 +141,18 @@ inline _<ALabel> heading(const std::string& value, AMetric size = 15_dp, AColor 
     return label(value, size, color, true);
 }
 
+// Wrapped text that reports its string, as labels do, so UI tests and aui-remote can find it by text.
+class Prose : public AText, public IStringable {
+public:
+    explicit Prose(AString value, WordBreak wrap) : mValue(std::move(value)) { setString(mValue, {wrap}); }
+    AString toString() const override { return mValue; }
+
+private:
+    AString mValue;
+};
+
 inline _<AText> text(const std::string& value, AColor color = ink, AMetric size = 13_dp) {
-    auto view = AText::fromString(AString(value), {WordBreak::BREAK_WORD});
+    _<AText> view = _new<Prose>(AString(value), WordBreak::BREAK_WORD);
     view->setCustomStyle({Expanding{1, 0}, font(), TextColor{color}, FontSize{size}, ATextAlign::LEFT, Padding{0}, Margin{0}});
     return view;
 }
@@ -123,9 +165,9 @@ inline Box section(const std::string& title) {
 }
 
 // Text with paths and identifiers: lines break between words, and inside a word only when it is wider than a line.
-inline _<AText> detail(const std::string& value, AColor color = ink, bool bold = false) {
-    auto view = AText::fromString(AString(value), {WordBreak::BREAK_WORD});
-    view->setCustomStyle({Expanding{1, 0}, font(bold), TextColor{color}, FontSize{13_dp}, ATextAlign::LEFT, Padding{0}, Margin{0}});
+inline _<AText> detail(const std::string& value, AColor color = ink, bool bold = false, AMetric size = 13_dp) {
+    _<AText> view = _new<Prose>(AString(value), WordBreak::BREAK_WORD);
+    view->setCustomStyle({Expanding{1, 0}, font(bold), TextColor{color}, FontSize{size}, ATextAlign::LEFT, Padding{0}, Margin{0}});
     return view;
 }
 
@@ -141,25 +183,25 @@ inline _<ATextField> input() {
     auto field = _new<ATextField>();
     // The minimum height keeps a field readable when a long form does not fit the window.
     field->setCustomStyle({Expanding{1, 0}, MinSize{{}, 32_dp}, font(), FontSize{15_dp}, TextColor{ink}, Padding{8_dp}, Margin{0},
-                            BorderRadius{3_dp}, Border{1_dp, 0xbdc3c7_rgb},
-                            PropertyListConditional{t<ATextField>::focus(), Border{1_dp, blue}}});
+                            BorderRadius{3_dp}, Border{1_dp, edge}, BackgroundSolid{canvas},
+                            PropertyListConditional{t<ATextField>::focus(), Border{1_dp, link}}});
     return field;
 }
 
 enum class Tone { normal, primary, danger, tab, active, link };
 inline _<AButton> button(const std::string& value, std::function<void()> action,
                           Tone tone = Tone::normal) {
-    const auto bg = tone == Tone::primary ? blue : tone == Tone::active ? blueTint : white;
-    const auto fg = tone == Tone::primary ? white : tone == Tone::danger ? red :
-                    tone == Tone::link || tone == Tone::active ? blue : ink;
-    const auto edge = tone == Tone::normal || tone == Tone::danger ? 0xbdc3c7_rgb : bg;
+    const auto bg = tone == Tone::primary ? accent : tone == Tone::active ? blueTint : surface;
+    const auto fg = tone == Tone::primary ? onAccent : tone == Tone::danger ? red :
+                    tone == Tone::link || tone == Tone::active ? link : ink;
+    const auto outline = tone == Tone::normal || tone == Tone::danger ? edge : bg;
     auto view = _new<AButton>(AString(value));
     view->setCustomStyle({font(tone == Tone::active), FontSize{13_dp}, BackgroundImage{nullptr},
                            BackgroundSolid{bg}, TextColor{fg}, BorderRadius{3_dp},
                            Padding{tone == Tone::link ? 3_dp : 8_dp, tone == Tone::link ? 3_dp : 12_dp},
-                           Margin{0}, Border{1_dp, edge}, BoxShadow{nullptr}, ATextAlign::CENTER, ACursor::POINTER,
+                           Margin{0}, Border{1_dp, outline}, BoxShadow{nullptr}, ATextAlign::CENTER, ACursor::POINTER,
                            PropertyListConditional{t<AButton>::hover(), BackgroundSolid{
-                               tone == Tone::primary ? 0x0957d6_rgb : tone == Tone::danger ? redTint : blueTint}},
+                               tone == Tone::primary ? 0x1d4ed8_rgb : tone == Tone::danger ? redTint : blueTint}},
                            PropertyListConditional{t<AButton>::disabled(), Opacity{0.5f}}});
     AObject::connect(view->clicked, view.get(), std::move(action));
     return view;

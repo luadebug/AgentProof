@@ -156,6 +156,9 @@ void event(json& doc, const std::string& action, const std::string& outcome, con
 }
 
 json visible(json doc) {
+    // Callers see the history through `events` only. The count makes a listed session change when it logs an
+    // event, so the desktop knows to reload its events.
+    doc["events"] = doc.contains("history") ? doc.at("history").size() : 0;
     doc.erase("history");
     for (auto& change : doc.at("changes")) {
         if (!change.value("control", false)) continue;

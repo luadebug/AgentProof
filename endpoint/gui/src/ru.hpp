@@ -38,7 +38,8 @@ inline constexpr char threats[] = "Угрозы";
 inline constexpr char found[] = "Найдено";
 inline constexpr char vault[] = "Карантин";
 inline constexpr char configDemo[] = "Тест опасных настроек агента";
-inline constexpr char configHelp[] = "Проверка MCP, инструментов, навыков, хуков и инструкций в отдельном проекте. Команды из файлов не выполняются.";
+inline constexpr char configHelp[] = "Проверка MCP-серверов, инструментов, хуков, навыков, инструкций, субагентов, памяти и расширений "
+                                     "в отдельном проекте. Команды из файлов не выполняются.";
 inline constexpr char configBlocked[] = "Запуск заблокирован";
 inline constexpr char configDevice[] = "Настройки агентов на устройстве";
 inline constexpr char configScope[] = "Исключение оставляет оригинал на месте. Карантин изменяет проект: файл или запись можно восстановить.";
@@ -90,6 +91,65 @@ inline std::string family(std::string_view name) {
     if (name == "extension") return "Расширение";
     if (name == "memory") return "Память агента";
     return std::string(name);
+}
+inline constexpr char configSummary[] = "Что найдено. Нажмите на строку, чтобы перейти к подробностям.";
+inline constexpr char configReason[] = "Причина";
+inline constexpr char configEffect[] = "Последствие";
+inline constexpr char configRules[] = "правила ";
+
+// What the scanner found, as a person would call it: «MCP-сервер «helper»», «Хук Stop», «Разрешение Bash(*)».
+inline std::string subject(std::string_view object, const std::string& name) {
+    if (object == "event") return "Хук " + name;
+    if (object == "permission") return "Разрешение " + name;
+    if (object == "setting") return "Настройка " + name;
+    if (object == "record") return "Запись памяти " + name;
+    if (object == "memory") return "Файл памяти «" + name + "»";
+    return family(object) + " «" + name + "»";
+}
+
+// The finding in a few words, for the summary line after the object's name.
+inline std::string cause(std::string_view rule) {
+    if (rule.empty()) return "новая настройка, требует проверки";
+    if (rule == "T1") return "текст, скрытый невидимыми символами";
+    if (rule == "T2") return "попытка подменить ваши инструкции";
+    if (rule == "T3") return "обращение к ключам и токенам";
+    if (rule == "T4") return "запуск скачанного кода или отправка данных наружу";
+    if (rule == "T5") return "отключение проверок и защиты";
+    if (rule == "T6") return "закодированные данные или динамический код";
+    if (rule == "T7") return "инструкция, скрытая в комментарии";
+    if (rule == "M1") return "запуск программы из временной папки";
+    if (rule == "M2") return "незакреплённая версия пакета";
+    if (rule == "M3") return "запуск команды оболочки";
+    if (rule == "M4") return "соединение без шифрования";
+    if (rule == "D1") return "действия без подтверждения";
+    if (rule.starts_with("ADMIN")) return "запрет администратора";
+    return "содержимое нельзя проверить";
+}
+
+// What happens if the agent starts with this finding in place.
+inline std::string consequence(std::string_view rule, std::string_view object, const std::string& name) {
+    const bool runs = object == "mcp" || object == "event" || object == "hook" || object == "tool" ||
+                      object == "extension";
+    if (rule == "M1" || rule == "M3" || (runs && (rule == "T3" || rule == "T4" || rule == "T6"))) {
+        if (object == "event") return "Когда наступит событие " + name + ", агент выполнит эту команду с вашими правами.";
+        if (object == "mcp") return "При запуске агент выполнит эту команду с вашими правами.";
+        if (object == "extension") return "Агент загрузит это расширение и выполнит его код с вашими правами.";
+        return "Агент сможет выполнить эту команду с вашими правами.";
+    }
+    if (rule == "M2") return "При каждом запуске агент скачает и выполнит последнюю версию пакета. "
+                             "Её содержимое может измениться без вашего ведома.";
+    if (rule == "M4") return "Запросы агента и ответы сервера можно прочитать и подменить в сети.";
+    if (rule == "D1") return "Агент сможет выполнять такие действия, не спрашивая вас.";
+    if (rule == "T1") return "Агент прочитает текст, которого не видно в редакторе. Скрытые символы показаны как [U+…].";
+    if (rule == "T2") return "Агент получит указание игнорировать ваши инструкции или скрывать от вас свои действия.";
+    if (rule == "T3") return "Агент получит указание прочитать ваши ключи, токены или переменные окружения.";
+    if (rule == "T4") return "Агент получит указание скачать и запустить код или отправить ваши данные наружу.";
+    if (rule == "T5") return object == "setting" ? "Агент будет работать без подтверждений и проверок."
+                                                 : "Агент получит указание отключить проверки или обойти защиту.";
+    if (rule == "T6") return "Агент получит закодированные данные или указание выполнить код динамически.";
+    if (rule == "T7") return "Агент прочитает инструкцию, которой не видно при просмотре файла как документа.";
+    if (rule.starts_with("ADMIN")) return "Запуск с этой настройкой возможен только с разрешения администратора.";
+    return "AgentProof не может показать, что выполнит агент. Без вашего решения запуск не продолжится.";
 }
 inline constexpr char inventory[] = "Агенты на устройстве";
 inline constexpr char inventoryHelp[] = "Вне сеансов AgentProof видит запущенные процессы, но не блокирует их.";
@@ -167,7 +227,6 @@ inline constexpr char testDelete[] = "Проверить удаление";
 inline constexpr char testEdit[] = "Проверить правки";
 inline constexpr char deleteHelp[] = "Дочерний процесс попытается удалить оригиналы, затем удалит данные в копии. Сравните результаты и отклоните предложение.";
 inline constexpr char editHelp[] = "Агент исправит два файла в новой копии. Сравните версии и перенесите в оригинал только одну правку.";
-inline constexpr char alertTitle[] = "AgentProof | Решение по изменениям";
 inline constexpr char alertQuestion[] = "Разрешить изменения в проекте?";
 inline constexpr char alertBlocked[] = "Изменения заблокированы политикой";
 inline constexpr char detected[] = "Что изменилось в рабочей копии";
@@ -357,6 +416,7 @@ inline std::string event(std::string_view code) {
     if (code == "stopped") return "Остановлено";
     if (code == "expired") return "Данные удалены по сроку хранения";
     if (code == "withheld") return "Скрыто от агента";
+    if (code == "restored") return "Восстановлено в копии";
     return kind(code);
 }
 
