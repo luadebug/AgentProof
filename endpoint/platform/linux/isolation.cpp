@@ -1,4 +1,7 @@
-#include "linux.hpp"
+// Linux isolation: bubblewrap namespaces, Landlock and seccomp in the guard, cgroup v2 limits
+// through systemd scopes, and the optional disposable VM tier.
+#include "isolation.hpp"
+#include "platform.hpp"
 #include "resources.hpp"
 #include "state.hpp"
 #include "tools.hpp"
@@ -17,65 +20,46 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 
 namespace isolation {
 namespace fs = std::filesystem;
+using std::string;
+
+const char* const setup_failed = "Sandbox, resource limit or Landlock setup failed before execution";
+
 namespace {
 void check(bool ok, const char* operation) {
     if (!ok) throw std::system_error(errno, std::generic_category(), operation);
 }
 
-std::string trim(std::string text) {
+string trim(string text) {
     const auto end = text.find_last_not_of(" \t\r\n");
-    text.erase(end == std::string::npos ? 0 : end + 1);
+    text.erase(end == string::npos ? 0 : end + 1);
     return text.substr(std::min(text.size(), text.find_first_not_of(" \t\r\n")));
 }
 
-std::string read_setting(const char* file) {
+string read_setting(const char* file) {
     std::ifstream in(file);
-    std::string value;
+    string value;
     std::getline(in, value);
     return trim(value);
 }
 
-std::string quote(const std::string& text) {
-    std::string result = "'";
-    for (char c : text) result += c == '\'' ? std::string("'\\''") : std::string(1, c);
+string quote(const string& text) {
+    string result = "'";
+    for (char c : text) result += c == '\'' ? string("'\\''") : string(1, c);
     return result + "'";
 }
 
-// Runs ARGS with no input and returns its exit status and combined output.
-std::pair<int, std::string> capture(const std::vector<std::string>& args) {
-    int pipefd[2];
-    check(pipe2(pipefd, O_CLOEXEC) == 0, "Host check");
-    const pid_t pid = fork();
-    check(pid >= 0, "Host check");
-    if (pid == 0) {
-        const int null = open("/dev/null", O_RDONLY);
-        if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(pipefd[1], STDOUT_FILENO) < 0 ||
-            dup2(pipefd[1], STDERR_FILENO) < 0) _exit(125);
-        std::vector<char*> argv;
-        for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-        argv.push_back(nullptr);
-        unsetenv("LD_LIBRARY_PATH");
-        execv(argv.front(), argv.data());
-        _exit(127);
-    }
-    close(pipefd[1]);
-    std::string output;
-    char buffer[4096];
-    while (output.size() < 65536) {
-        const auto n = read(pipefd[0], buffer, sizeof buffer);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        output.append(buffer, n);
-    }
-    close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return {WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), trim(output)};
+// Runs ARGS with no input and returns its exit status and trimmed combined output.
+std::pair<int, string> capture(const std::vector<string>& args) {
+    auto [status, text] = platform::run(args, platform::no_handle, true, 65536);
+    return {status, trim(std::move(text))};
 }
+
+fs::path bin() { return platform::program().parent_path(); }
 
 // The setting that blocks unprivileged user namespaces, and the command that lifts it.
 std::string userns_fix() {
@@ -83,7 +67,7 @@ std::string userns_fix() {
         // Ubuntu 24.04 and later: allow user namespaces for bubblewrap and this endpoint only.
         std::string command = "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>'";
         for (const auto& [name, path] : {std::pair<std::string, std::string>{"agentproof-bwrap", BWRAP},
-                                         {"agentproof-endpoint", state::program().string()}})
+                                         {"agentproof-endpoint", platform::program().string()}})
             command += " " + quote("profile " + name + " \"" + path + "\" flags=(unconfined) {") + " '  userns,' '}'";
         return command + " | sudo tee /etc/apparmor.d/agentproof >/dev/null"
                          " && sudo apparmor_parser -r /etc/apparmor.d/agentproof";
@@ -103,18 +87,65 @@ void mapping(const char* name, const std::string& value) {
     check(ok, name);
 }
 
-// Only the detached worker enters this namespace. Its memory-backed workspace
-// disappears on exit, including when the process is killed during a run.
-void private_mounts(const nlohmann::json& rules) {
+// A private user and mount namespace, so this process can mount its own views.
+void enter_namespace() {
     auto uid = std::to_string(getuid()), gid = std::to_string(getgid());
     check(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0, "Private user and mount namespaces unavailable");
     mapping("/proc/self/setgroups", "deny");
     mapping("/proc/self/uid_map", uid + " " + uid + " 1");
     mapping("/proc/self/gid_map", gid + " " + gid + " 1");
     check(mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr) == 0, "Private mounts");
+}
+
+// Only the detached worker mounts this. Its memory-backed workspace
+// disappears on exit, including when the process is killed during a run.
+void worker_mounts(const nlohmann::json& rules) {
+    enter_namespace();
     const auto mib = rules.at("workspace_mib").get<std::uint64_t>();
     const auto options = "size=" + std::to_string(mib) + "m,nr_inodes=" + std::to_string(mib * 64) + ",mode=0700";
     check(mount("tmpfs", "memory", "tmpfs", MS_NOSUID | MS_NODEV, options.c_str()) == 0, "Bounded workspace");
+}
+
+string terminal() {
+    const char* term = getenv("TERM");
+    return term && *term && string(term).find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == string::npos ? term : "xterm-256color";
+}
+
+std::vector<string> sandbox(const Launch& launch) {
+    const auto& [dir, doc, rules, resumed, kit] = launch;
+    std::vector<string> args{BWRAP, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+        "--cap-drop", "ALL", "--clearenv",
+        "--setenv", "PATH", kit.search_path(), "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
+        "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", terminal(), "--setenv", "COLORTERM", "truecolor",
+        // No Git transport, not even file://; the network namespace holds only loopback.
+        "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_TERMINAL_PROMPT", "0",
+        "--setenv", "GIT_OPTIONAL_LOCKS", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+        "--ro-bind", dir / "passwd", "/etc/passwd",
+        "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/tmp",
+        "--bind", dir / "home-mnt", "/home/agent",
+        "--bind", dir / "mnt", "/work", "--chdir", "/work",
+        "--ro-bind", bin() / "agentproof-guard", "/guard",
+        "--ro-bind", bin() / "launch.py", "/launch.py", "--ro-bind", bin() / "bridge.py", "/bridge.py",
+        "--ro-bind", bin() / "system.md", "/system.md", "--ro-bind", dir / "launch.json", "/launch.json",
+        "--ro-bind", doc.at("executable").get<string>(), "/agent"};
+    if (fs::exists("/lib64")) args.insert(args.end(), {"--ro-bind", "/lib64", "/lib64"});
+    for (const auto& tool : kit.mounts) args.insert(args.end(), {"--ro-bind", tool, tool});
+    if (!doc.at("profile").get<string>().empty())
+        args.insert(args.end(), {"--bind", dir / "api", "/run/inference.sock"});
+    if (resumed) args.insert(args.end(), {"--setenv", "AGENTPROOF_RESUME", "1"});
+    args.insert(args.end(), {"--", "/guard", "--agent", "/usr/bin/python3", "-I", "/launch.py"});
+    return args;
+}
+
+// The disposable virtual machine: the same private copy, home and guard, behind a separate kernel.
+std::vector<string> machine(const Launch& launch) {
+    const auto& rules = launch.rules;
+    auto number = [&](const char* key) { return std::to_string(rules.at(key).get<std::uint64_t>()); };
+    return {platform::python(), "-I", bin() / "vm/run.py", launch.dir, launch.doc.at("executable").get<string>(),
+            launch.resumed ? "1" : "0", number("tasks"), number("memory_mib"), number("cpu_percent"),
+            number("workspace_mib"), BWRAP, ZSTD, terminal(), launch.kit.describe().dump()};
 }
 
 std::vector<std::string> command(const Job& job, const fs::path& guard, const fs::path& work,
@@ -184,7 +215,7 @@ void execute(const std::vector<std::string>& args, const nlohmann::json& rules, 
         throw;
     }
     close(channel[0]);
-    if (!started) throw std::runtime_error("Sandbox, resource limit or Landlock setup failed before execution");
+    if (!started) throw std::runtime_error(setup_failed);
     if (!WIFEXITED(status)) throw std::runtime_error("Protected process terminated by signal");
     if (WEXITSTATUS(status)) throw std::runtime_error("Protected process exited with status " + std::to_string(WEXITSTATUS(status)));
 }
@@ -205,8 +236,7 @@ void preflight(const nlohmann::json& rules) {
         throw Unavailable("Sandbox unavailable: bubblewrap failed (" + said + ")", "");
     }
     if (rules.at("backend") != "vm") return;
-    const auto [code, reply] = capture({"/usr/bin/python3", "-I",
-                                        (state::program().parent_path() / "vm/run.py").string(), "--check"});
+    const auto [code, reply] = capture({platform::python().string(), "-I", (bin() / "vm/run.py").string(), "--check"});
     if (code == 0) return;
     const auto answer = nlohmann::json::parse(reply, nullptr, false);
     if (code == 125 && answer.is_object())
@@ -217,14 +247,14 @@ void preflight(const nlohmann::json& rules) {
 
 nlohmann::json run(const Job& job, const std::function<void()>& ready) {
     const auto kit = tools::resolve(job.rules, job.original, job.directory.parent_path());
-    const auto guard = state::program().parent_path() / "agentproof-guard";
+    const auto guard = bin() / "agentproof-guard";
     fs::current_path(job.directory);
     fs::create_directory("memory");
     fs::create_directory("staged");
     const auto lower = job.directory / "lower";
     const auto work = job.directory / "memory/work";
     const auto staged = job.directory / "staged";
-    private_mounts(job.rules);
+    worker_mounts(job.rules);
     fs::create_directory("memory/upper");
     fs::create_directory("memory/scratch");
     fs::create_directory("memory/work");
@@ -247,4 +277,77 @@ nlohmann::json run(const Job& job, const std::function<void()>& ready) {
     tree::snapshot(work, staged, overlay);
     return tree::snapshot(staged, {});
 }
+
+bool reserved(const fs::path& path) {
+    // Paths the sandboxes and the VM guest build for themselves, and shared scratch space.
+    static constexpr const char* trees[] = {"/proc", "/sys", "/dev", "/run", "/usr", "/bin", "/sbin", "/lib",
+        "/lib64", "/etc", "/boot", "/work", "/home/agent", "/original", "/guard", "/agent", "/launch.py", "/bridge.py",
+        "/system.md", "/launch.json", "/init", "/modules", "/share", "/sockets", "/vm"};
+    static constexpr const char* exact[] = {"/tmp", "/var/tmp", "/home"};
+    auto within = [&](const char* base) {
+        const auto relative = path.lexically_relative(base);
+        return !relative.empty() && *relative.begin() != "..";
+    };
+    return path == "/" || std::any_of(std::begin(trees), std::end(trees), within) ||
+           std::any_of(std::begin(exact), std::end(exact), [&](const char* name) { return path == name; });
 }
+
+string system_path() { return "/usr/bin:/bin"; }
+
+void private_mounts() { enter_namespace(); }
+
+struct Agent::Impl {
+    pid_t child = -1;
+    int channel = -1;
+    bool started = false;
+    nlohmann::json rules;
+};
+
+Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
+    impl->rules = launch.rules;
+    {
+        std::ofstream out(launch.dir / "passwd");
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        out << "agent:x:" << getuid() << ':' << getgid() << ":agent:/home/agent:/usr/bin/bash\n";
+    }
+    int channel[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) == 0, "Guard handshake");
+    try {
+        // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
+        impl->child = resources::spawn(launch.rules.at("backend") == "vm" ? machine(launch) : sandbox(launch),
+                                       channel[1], 3, launch.rules);
+    } catch (...) {
+        close(channel[0]);
+        close(channel[1]);
+        throw;
+    }
+    close(channel[1]);
+    impl->channel = channel[0];
+}
+
+bool Agent::started() {
+    if (impl->started) return true;
+    pollfd in{impl->channel, POLLIN, 0};
+    char marker = 0;
+    if (poll(&in, 1, 0) > 0 && (in.revents & (POLLIN | POLLHUP)) && read(impl->channel, &marker, 1) == 1 &&
+        marker == 'R') {
+        // The agent runs only after its scope is confirmed to enforce the limits.
+        resources::release(impl->child, impl->channel, impl->rules);
+        impl->started = true;
+    }
+    return impl->started;
+}
+
+bool Agent::exited() {
+    if (impl->child > 0 && waitpid(impl->child, nullptr, WNOHANG) == impl->child) impl->child = -1;
+    return impl->child <= 0;
+}
+
+Agent::~Agent() {
+    if (impl->child > 0) {
+        kill(impl->child, SIGKILL);
+        while (waitpid(impl->child, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+    if (impl->channel >= 0) close(impl->channel);
+}
+} // namespace isolation

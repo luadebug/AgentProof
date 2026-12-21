@@ -1,36 +1,20 @@
 #include "agent.hpp"
 #include "configs.hpp"
-#include "linux.hpp"
+#include "isolation.hpp"
 #include "state.hpp"
 #include "supervisor.hpp"
 #include "tree.hpp"
 #include <algorithm>
 #include <chrono>
-#include <fcntl.h>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 
 namespace {
 using namespace state;
 using std::string;
-
-fs::path storage() {
-    const char* base = getenv("XDG_STATE_HOME");
-    const char* home = getenv("HOME");
-    require((base && *base) || home, "No user state directory");
-    fs::path root = base && *base ? fs::path(base) : fs::path(home) / ".local/state";
-    require(root.is_absolute(), "State directory must be absolute");
-    root /= "agentproof";
-    fs::create_directories(root);
-    struct stat st{};
-    require(lstat(root.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
-            !(st.st_mode & 0077), "State directory must be private and owned by the current user");
-    return fs::canonical(root);
-}
 
 bool valid_id(const string& id) {
     return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == string::npos;
@@ -172,9 +156,9 @@ json start(const fs::path& home, const Args& args) {
                 "Expected start ABSOLUTE_PROJECT ABSOLUTE_EXECUTABLE [arguments]");
         job.original = project(home, args[1]);
         configs::preflight(home, job.original, job.rules);
-        require(fs::is_regular_file(args[2]) && access(args[2].c_str(), X_OK) == 0, "Executable unavailable");
+        require(platform::executable_file(args[2]), "Executable unavailable");
         job.command.assign(args.begin() + 2, args.end());
-        job.command[0] = fs::canonical(args[2]);
+        job.command[0] = fs::canonical(args[2]).string();
     }
     require(fs::create_directory(job.directory), "Failed to create private session");
     Lock lock(job.directory / "lock");
@@ -190,7 +174,7 @@ json start(const fs::path& home, const Args& args) {
     }
     json doc{{"id", id}, {"agent", agent},
              {"executable", demo ? "internal" : job.command[0]}, {"demo", job.demo}, {"project", job.original.string()},
-             {"created", now()}, {"owner", getuid()}, {"policy", rules["version"]}, {"state", "starting"},
+             {"created", now()}, {"owner", platform::account()}, {"policy", rules["version"]}, {"state", "starting"},
              {"committed", json::array()}, {"pending", json::array()}, {"uncertain", ""}, {"denied", false},
              {"message", ""}, {"revision", ""}, {"changes", json::array()}, {"history", json::array()}};
     doc["backend"] = rules.at("backend");
@@ -215,26 +199,38 @@ json start(const fs::path& home, const Args& args) {
         save(job.directory / "session.json", doc);
         return visible(std::move(doc));
     }
+    save(job.directory / "baseline.json", baseline);
+    save(job.directory / "job.json", {{"original", job.original.string()}, {"command", job.command},
+                                      {"demo", job.demo}, {"folder", job.folder}, {"rules", job.rules}});
     save(job.directory / "session.json", doc);
-    pid_t pid = fork();
-    require(pid >= 0, "Cannot start session worker");
-    if (pid == 0) {
-        if (setsid() == -1) _exit(1);
-        int null = open("/dev/null", O_RDWR);
-        if (null < 0) _exit(1);
-        for (int i = 0; i < 3; ++i) if (dup2(null, i) < 0) _exit(1);
-        if (lock.fd != 3 && dup2(lock.fd, 3) < 0) _exit(1);
-        if (close_range(4, ~0U, 0)) _exit(1);
-        try {
-            worker(job, std::move(doc), std::move(baseline));
-            fs::remove_all(job.directory / "lower");
-            if (load(job.directory / "session.json")["state"] != "review") discard_data(job.directory);
-        } catch (...) {
-            _exit(1); // The next reader detects an abandoned, nonterminal session.
-        }
-        _exit(0);
-    }
+    // The worker outlives this command and holds the session lock until it finishes.
+    platform::detach({platform::program().string(), "__worker", job.directory.string()}, lock.handle);
     return visible(doc);
+}
+
+// The detached half of `start`, in the process `platform::detach` started.
+int detached(const fs::path& home, const fs::path& dir) {
+    try {
+        require(dir.parent_path() == home && valid_id(dir.filename().string()), "Invalid session worker");
+        Lock lock(platform::inherited());
+        isolation::Job job;
+        job.directory = dir;
+        const auto spec = load(dir / "job.json");
+        job.original = spec.at("original").get<string>();
+        job.command = spec.at("command").get<Args>();
+        job.demo = spec.at("demo");
+        job.folder = spec.at("folder");
+        job.rules = spec.at("rules");
+        auto baseline = load(dir / "baseline.json");
+        fs::remove(dir / "job.json");
+        fs::remove(dir / "baseline.json");
+        worker(job, load(dir / "session.json"), std::move(baseline));
+        fs::remove_all(dir / "lower");
+        if (load(dir / "session.json")["state"] != "review") discard_data(dir);
+        return 0;
+    } catch (...) {
+        return 1; // The next reader detects an abandoned, nonterminal session.
+    }
 }
 
 json review(const fs::path& dir, const Args& args) {
@@ -242,7 +238,7 @@ json review(const fs::path& dir, const Args& args) {
     Lock session(dir / "lock", true);
     const fs::path file = dir / "session.json";
     json doc = load(file);
-    require(doc["state"] == "review" && doc["owner"] == getuid(), "Session is not awaiting your review");
+    require(doc["state"] == "review" && doc["owner"] == platform::account(), "Session is not awaiting your review");
     require(args.size() >= 3, "Missing review revision or path");
     const fs::path root = doc.at("project").get<string>();
     auto& changes = doc.at("changes");
@@ -253,7 +249,7 @@ json review(const fs::path& dir, const Args& args) {
     auto sealed = [&] {
         auto seal = load(dir / "seal.json");
         require(doc.at("revision") == digest(seal.dump()) && seal.at("session") == args[1] &&
-                seal.at("owner") == getuid() && seal.at("project") == root.string() &&
+                seal.at("owner") == platform::account() && seal.at("project") == root.string() &&
                 seal.at("changes") == changes && seal.at("policy") == doc.at("policy"),
                 "Review no longer matches the sealed proposal");
         return seal;
@@ -363,13 +359,13 @@ json run(const fs::path& home, const Args& args) {
 }
 
 json dispatch(const Args& args) {
-    require(getuid() != 0 && getuid() == geteuid(), "Run as an ordinary user");
+    require(!platform::privileged(), "Run as an ordinary user");
     require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
                            "preview, decide, stop, events, policy, connections, configure, probe, inventory, configs");
     const auto& cmd = args.front();
     // Inference profiles and secrets belong to the broker; this process never sees credentials.
     if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
-    const auto home = storage();
+    const auto home = platform::state_root();
     if (cmd == "policy") return policy(home);
     if (cmd == "configs") return configs::command(home, Args(args.begin() + 1, args.end()));
     if (cmd == "inventory") return agent::inventory(home);
@@ -383,7 +379,7 @@ json dispatch(const Args& args) {
         require(args.size() == 3, "Expected launch ABSOLUTE_PROJECT PROFILE_ID");
         sweep(home, policy(home));
         const auto id = supervisor::create(home, args).at("id").get<string>();
-        agent::terminal({"attach", id});
+        platform::open_terminal({"attach", id});
         return {{"id", id}, {"launched", true}};
     }
     if (cmd == "list" || cmd == "events") {
@@ -420,7 +416,7 @@ json dispatch(const Args& args) {
             auto rules = policy(home);
             configs::resume(dir, load(dir / "session.json"), rules);
         }
-        agent::terminal({"attach", args[1]});
+        platform::open_terminal({"attach", args[1]});
         return {{"id", args[1]}, {"launched", true}};
     }
     if (cmd == "finish") return visible(supervisor::finish(home, dir));
@@ -438,12 +434,16 @@ json dispatch(const Args& args) {
 } // namespace
 
 int main(int argc, char** argv) {
-    umask(0077);
+    platform::private_files();
     try {
-        auto result = dispatch(Args(argv + 1, argv + argc));
+        const auto all = platform::arguments(argc, argv);
+        const Args args(all.begin() + 1, all.end());
+        if (args.size() == 2 && args[0] == "__worker" && !platform::privileged())
+            return detached(platform::state_root(), args[1]);
+        auto result = dispatch(args);
         std::cout << result.dump() << '\n';
         return result.is_object() && (result.value("state", "") == "conflict" || result.value("state", "") == "interrupted") &&
-               argc >= 2 && std::string(argv[1]) == "decide" ? 1 : 0;
+               !args.empty() && args[0] == "decide" ? 1 : 0;
     } catch (const configs::Blocked& blocked) {
         std::cout << blocked.report.dump() << '\n';
         return 3;

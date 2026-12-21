@@ -1,7 +1,7 @@
 #pragma once
-// The interactive agent's view of its private project copy. A FUSE file system
-// served from outside the sandbox sees every operation as it happens, so the
-// first destructive operation on an original file blocks until the employee decides.
+// The interactive agent's view of its private project copy. A user-space file system
+// (FUSE, FUSE-T or WinFsp) served from outside the sandbox sees every operation as it happens,
+// so the first destructive operation on an original file blocks until the employee decides.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +14,8 @@
 #include <vector>
 
 namespace workspace {
+struct Policy;
+
 struct Prompt {
     std::string kind; // "delete", "rewrite" or "instructions"
     std::vector<std::string> paths;
@@ -61,9 +63,8 @@ public:
     // When the agent last touched this file system.
     std::chrono::steady_clock::time_point active() const;
 
-    struct Impl;
-
 private:
-    std::unique_ptr<Impl> impl;
+    // The OS backend, which derives from Policy.
+    std::unique_ptr<Policy> impl;
 };
 } // namespace workspace

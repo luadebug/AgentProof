@@ -10,7 +10,7 @@ namespace fs = std::filesystem;
 using state::require;
 using std::string;
 
-json command(const path& home, state::Args args, int input) {
+json command(const path& home, state::Args args, platform::Handle input) {
     args.insert(args.begin(), home.string());
     auto reply = agent::helper("configs.py", args, input);
     require(reply.is_object(), "Invalid configuration response");
@@ -109,7 +109,7 @@ bool dangerous(const json& findings) {
     return std::any_of(findings.begin(), findings.end(), [](const json& item) { return item.at("level") == "danger"; });
 }
 
-json inspect(const path& home, const path& root, const string& relative, const path& file, int input, bool private_home) {
+json inspect(const path& home, const path& root, const string& relative, const path& file, platform::Handle input, bool private_home) {
     state::Args args{"inspect", root, relative, file};
     if (private_home) args.emplace_back("home");
     auto result = command(home, std::move(args), input);

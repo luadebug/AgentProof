@@ -1,23 +1,17 @@
 #include "tools.hpp"
 #include "agent.hpp"
+#include "isolation.hpp"
 #include "state.hpp"
 
 #include <algorithm>
-#include <cstdlib>
-#include <pwd.h>
-#include <unistd.h>
 
 namespace tools {
 namespace fs = std::filesystem;
 using nlohmann::json;
 using state::require;
+using isolation::reserved;
 
 namespace {
-// Paths the sandboxes and the VM guest build for themselves, and shared scratch space.
-constexpr const char* reserved_trees[] = {"/proc", "/sys", "/dev", "/run", "/usr", "/bin", "/sbin", "/lib",
-    "/lib64", "/etc", "/boot", "/work", "/home/agent", "/original", "/guard", "/agent", "/launch.py", "/bridge.py",
-    "/system.md", "/launch.json", "/init", "/modules", "/share", "/sockets", "/vm"};
-constexpr const char* reserved_exact[] = {"/tmp", "/var/tmp", "/home"};
 constexpr std::size_t scan_limit = 200000;
 
 // PATH lies inside BASE or is BASE.
@@ -26,22 +20,7 @@ bool within(const fs::path& path, const fs::path& base) {
     return !relative.empty() && *relative.begin() != "..";
 }
 
-bool reserved(const fs::path& path) {
-    return path == "/" ||
-        std::any_of(std::begin(reserved_trees), std::end(reserved_trees), [&](const char* tree) { return within(path, tree); }) ||
-        std::any_of(std::begin(reserved_exact), std::end(reserved_exact), [&](const char* exact) { return path == exact; });
-}
-
-fs::path home() {
-    const char* value = getenv("HOME");
-    fs::path path = value && *value ? value : "";
-    if (!path.is_absolute()) {
-        const auto* entry = getpwuid(getuid());
-        require(entry && fs::path(entry->pw_dir).is_absolute(), "No home directory for ~/ tool directories");
-        path = entry->pw_dir;
-    }
-    return fs::weakly_canonical(path);
-}
+fs::path home() { return fs::weakly_canonical(platform::home()); }
 
 // A link into a Node package reaches files beside it, so the whole package is lent.
 fs::path install_root(const fs::path& target) {
@@ -77,7 +56,8 @@ void admit(const fs::path& dir, const fs::path& project, const fs::path& state) 
 } // namespace
 
 bool valid(const std::string& entry) {
-    if (entry.empty() || entry.find_first_of(std::string("\0:\n", 3)) != std::string::npos) return false;
+    if (entry.empty() || entry.find_first_of(std::string{'\0', '\n', platform::path_list_separator}) != std::string::npos)
+        return false;
     if (entry.starts_with("~/")) {
         const fs::path relative(entry.substr(2));
         return relative.is_relative() && relative.has_filename() && relative.lexically_normal() == relative &&
@@ -89,8 +69,8 @@ bool valid(const std::string& entry) {
 
 std::string Mounts::search_path() const {
     std::string result;
-    for (const auto& dir : path) result += dir.string() + ':';
-    return result + "/usr/bin:/bin";
+    for (const auto& dir : path) result += dir.string() + platform::path_list_separator;
+    return result + isolation::system_path();
 }
 
 json Mounts::describe() const {

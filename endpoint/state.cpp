@@ -4,19 +4,15 @@
 #include "tools.hpp"
 #include "tree.hpp"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
-#include <fcntl.h>
 #include <fstream>
 #include <openssl/sha.h>
 #include <stdexcept>
-#include <sys/file.h>
-#include <sys/random.h>
-#include <unistd.h>
 
 namespace state {
 namespace {
-const fs::path started = fs::read_symlink("/proc/self/exe");
 std::string hex(const unsigned char* data, size_t size) {
     constexpr char digits[] = "0123456789abcdef";
     std::string text;
@@ -28,15 +24,13 @@ std::string hex(const unsigned char* data, size_t size) {
 }
 } // namespace
 
-const fs::path& program() { return started; }
-
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
 std::string random_id() {
     unsigned char bytes[16];
-    require(getrandom(bytes, sizeof bytes, 0) == sizeof bytes, "Session ID unavailable");
+    platform::random_bytes(bytes, sizeof bytes);
     return hex(bytes, sizeof bytes);
 }
 
@@ -51,7 +45,7 @@ std::string now() {
     auto t = system_clock::now();
     auto seconds = system_clock::to_time_t(t);
     char stamp[32];
-    std::strftime(stamp, sizeof stamp, "%FT%T", std::gmtime(&seconds));
+    std::strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%S", std::gmtime(&seconds));
     auto fraction = duration_cast<microseconds>(t.time_since_epoch()).count() % 1000000;
     return std::string(stamp) + "." + std::to_string(1000000 + fraction).substr(1) + "Z";
 }
@@ -62,29 +56,7 @@ json load(const fs::path& file) {
     return json::parse(in);
 }
 
-void save(const fs::path& file, const json& value) {
-    const auto bytes = value.dump();
-    const auto temp = file.string() + ".new";
-    const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    require(fd >= 0, "Cannot create session record");
-    bool ok = write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) && fsync(fd) == 0;
-    require(close(fd) == 0 && ok, "Cannot persist session record");
-    fs::rename(temp, file);
-    int parent = open(file.parent_path().c_str(), O_DIRECTORY | O_CLOEXEC);
-    require(parent >= 0, "Cannot open state directory");
-    ok = fsync(parent) == 0;
-    close(parent);
-    require(ok, "Cannot persist session record");
-}
-
-Lock::Lock(const fs::path& file, bool wait) {
-    fd = open(file.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    require(fd >= 0, "Cannot open session lock");
-    held = flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) == 0;
-    require(held || (!wait && errno == EWOULDBLOCK), "Cannot lock session");
-}
-
-Lock::~Lock() { close(fd); }
+void save(const fs::path& file, const json& value) { platform::save_file(file, value.dump()); }
 
 json policy(const fs::path& home) {
     json result{{"edit", "employee"}, {"delete", "employee"}, {"device", "deny"},
@@ -94,7 +66,7 @@ json policy(const fs::path& home) {
                 {"workspace_mib", 2048u}, {"idle_seconds", 600u}, {"runtime_seconds", 3600u},
                 {"retention_seconds", 7u * 24 * 3600}};
     const Args levels{"employee", "admin", "deny"};
-    for (const auto& file : {fs::path("/etc/agentproof/policy.json"), home / "policy.json"}) {
+    for (const auto& file : {platform::system_config() / "policy.json", home / "policy.json"}) {
         if (!fs::exists(file)) continue;
         auto current = load(file);
         require(current.is_object(), "Invalid protection policy");
@@ -117,7 +89,7 @@ json policy(const fs::path& home) {
                     const auto& text = value.get_ref<const std::string&>();
                     const fs::path path(text);
                     require(!text.empty() && text.find('\0') == std::string::npos && path.is_relative() &&
-                            path.has_filename() && path.lexically_normal().native() == text &&
+                            path.has_filename() && path.lexically_normal().generic_string() == text &&
                             *path.begin() != ".." && path != ".", "Invalid project-relative exclusion");
                     if (std::find(effective.begin(), effective.end(), value) == effective.end())
                         effective.push_back(value);
@@ -147,12 +119,11 @@ json policy(const fs::path& home) {
 }
 
 void event(json& doc, const std::string& action, const std::string& outcome, const std::string& path, bool reviewed) {
-    char hostname[256]{};
-    gethostname(hostname, sizeof hostname - 1);
-    doc["history"].push_back({{"time", now()}, {"endpoint", hostname}, {"employee", getuid()},
+    const auto employee = platform::account();
+    doc["history"].push_back({{"time", now()}, {"endpoint", platform::host()}, {"employee", employee},
         {"agent", doc.at("agent")}, {"session", doc.at("id")}, {"policy", doc.at("policy")},
         {"action", action}, {"outcome", outcome}, {"path", path},
-        {"reviewer", reviewed ? json(getuid()) : json(nullptr)}});
+        {"reviewer", reviewed ? employee : json(nullptr)}});
 }
 
 json visible(json doc) {
@@ -170,7 +141,12 @@ json visible(json doc) {
 }
 
 bool git_metadata(const fs::path& path) {
-    return std::any_of(path.begin(), path.end(), [](const auto& part) { return part == ".git"; });
+    return std::any_of(path.begin(), path.end(), [](const fs::path& part) {
+        if constexpr (!platform::case_insensitive_names) return part == ".git";
+        auto name = part.string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+        return name == ".git";
+    });
 }
 
 // A bare repository has no .git component. Never treat a ref database as
@@ -228,7 +204,7 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
     }
     json seal{{"original", std::move(baseline)}, {"staged", std::move(proposal)},
               {"session", doc.at("id")}, {"policy", rules.at("version")}, {"project", doc.at("project")},
-              {"changes", changes}, {"owner", getuid()}};
+              {"changes", changes}, {"owner", platform::account()}};
     save(dir / "seal.json", seal);
     doc["revision"] = digest(seal.dump());
     doc["changes"] = std::move(changes);
@@ -254,8 +230,8 @@ void withheld(json& doc, const json& baseline, const json& rules) {
 void discard_data(const fs::path& dir) {
     for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm"})
         fs::remove_all(dir / name);
-    for (const char* name : {"seal.json", "baseline.json", "launch.json", "profile.json", "passwd", "decision",
-                             "finish", "api", "api.offline", "cancel"}) {
+    for (const char* name : {"seal.json", "baseline.json", "job.json", "launch.json", "profile.json", "passwd",
+                             "decision", "finish", "api", "api.offline", "cancel"}) {
         fs::remove(dir / name);
         fs::remove(dir / (std::string(name) + ".new"));
     }

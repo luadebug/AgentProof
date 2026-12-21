@@ -18,15 +18,18 @@ find_program(BWRAP NAMES bwrap REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
 # Decompresses the host kernel's modules for the disposable virtual machine.
 find_program(ZSTD NAMES zstd REQUIRED NO_CMAKE_ENVIRONMENT_PATH)
 
-add_executable(agentproof-guard endpoint/guard.cpp)
+add_executable(agentproof-guard endpoint/platform/linux/guard.cpp)
 target_link_libraries(agentproof-guard PRIVATE PkgConfig::SECCOMP)
-add_executable(agentproof-endpoint endpoint/session.cpp endpoint/state.cpp endpoint/linux.cpp endpoint/tree.cpp
-    endpoint/agent.cpp endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/resources.cpp endpoint/tools.cpp
-    endpoint/configs.cpp)
+# Portable core, then the services each operating system provides behind platform.hpp and isolation.hpp.
+add_executable(agentproof-endpoint endpoint/session.cpp endpoint/state.cpp endpoint/tree.cpp endpoint/agent.cpp
+    endpoint/supervisor.cpp endpoint/workspace.cpp endpoint/tools.cpp endpoint/configs.cpp
+    endpoint/platform/posix/platform.cpp endpoint/platform/posix/fuse.cpp endpoint/platform/posix/tree.cpp
+    endpoint/platform/linux/platform.cpp endpoint/platform/linux/isolation.cpp endpoint/platform/linux/resources.cpp)
+target_include_directories(agentproof-endpoint PRIVATE endpoint endpoint/platform/linux)
 target_link_libraries(agentproof-endpoint PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::FUSE3)
 target_compile_definitions(agentproof-endpoint PRIVATE BWRAP="${BWRAP}" ZSTD="${ZSTD}")
 # The guest's first process: it needs nothing from the guest until /usr is mounted.
-add_executable(agentproof-vm-init endpoint/vm/init.c)
+add_executable(agentproof-vm-init endpoint/platform/linux/vm/init.c)
 target_link_options(agentproof-vm-init PRIVATE -static)
 set_target_properties(agentproof-vm-init PROPERTIES OUTPUT_NAME init RUNTIME_OUTPUT_DIRECTORY
     "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm")
@@ -37,7 +40,7 @@ foreach(helper endpoint/broker.py endpoint/bridge.py endpoint/inventory.py integ
     get_filename_component(name ${helper} NAME)
     configure_file(${helper} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${name} COPYONLY)
 endforeach()
-foreach(helper endpoint/vm/run.py endpoint/vm/guest.py)
+foreach(helper endpoint/platform/linux/vm/run.py endpoint/platform/linux/vm/guest.py)
     get_filename_component(name ${helper} NAME)
     configure_file(${helper} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm/${name} COPYONLY)
 endforeach()
@@ -67,7 +70,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/broker.py -v)
     add_test(NAME resource-limits COMMAND Python3::Interpreter
         ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/tests/resources.py $<TARGET_FILE:agentproof-endpoint> -v)
-    add_test(NAME disposable-vm COMMAND /usr/bin/python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/vm/test_vm.py
+    add_test(NAME disposable-vm COMMAND /usr/bin/python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/endpoint/platform/linux/vm/test_vm.py
         ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vm/run.py ${BWRAP} ${ZSTD} -v)
     set_tests_properties(protected-sessions evidence agent-sessions inference-broker resource-limits disposable-vm
         PROPERTIES TIMEOUT 180)

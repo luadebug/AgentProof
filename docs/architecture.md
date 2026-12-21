@@ -30,10 +30,11 @@ flowchart LR
 | Component | Source | Role |
 | --- | --- | --- |
 | Desktop | `endpoint/gui/src/MainWindow.cpp` | AUI window in Russian. Starts sessions, shows interventions, pauses and reviews. Talks to the endpoint only through its JSON CLI. |
-| Endpoint CLI | `endpoint/main.cpp`, `endpoint/session.cpp` | Session records in `$XDG_STATE_HOME/agentproof`, policy, review and apply, audit history. |
+| Endpoint CLI | `endpoint/session.cpp` | Session records in `$XDG_STATE_HOME/agentproof`, policy, review and apply, audit history. |
 | Supervisor | `endpoint/supervisor.cpp` | One process per session. Starts the broker, the FUSE workspace and the sandbox; owns the session lock and state transitions. |
-| Workspace | `endpoint/workspace.cpp` | FUSE file system over the session copy. Hides credentials, makes `.git` read-only, detects deletion and mass rewrite bursts and holds them for a decision. |
-| Guard | `endpoint/guard.cpp` | Runs inside the sandbox before the agent: Landlock, seccomp, resource limits. |
+| Workspace | `endpoint/workspace.cpp`, `endpoint/platform/posix/fuse.cpp` | FUSE file system over the session copy. Hides credentials, makes `.git` read-only, detects deletion and mass rewrite bursts and holds them for a decision. |
+| Platform | `endpoint/platform.hpp`, `endpoint/isolation.hpp`, `endpoint/platform/` | Operating system services behind two headers: processes, identity and files (`platform.hpp`), sandbox and resource limits (`isolation.hpp`). |
+| Guard | `endpoint/platform/linux/guard.cpp` | Runs inside the sandbox before the agent: Landlock, seccomp, resource limits. |
 | Launcher | `integrations/omp/launch.py` | Writes omp's private configuration in the session home and starts omp with one bash tool. |
 | Broker | `endpoint/broker.py` | Host side. Holds the approved connection and its credentials, checks every request, forwards it over verified TLS. |
 | Bridge | `endpoint/bridge.py` | Inside the sandbox. Relays `127.0.0.1:18471` to the broker's Unix socket. |

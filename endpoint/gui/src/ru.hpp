@@ -358,7 +358,7 @@ inline std::string intervention(std::string_view code) {
 
 inline constexpr char firstFile[] = "Первый файл";
 
-// What one decision covers; the numbers are the endpoint's burst rules (endpoint/workspace.cpp).
+// What one decision covers; the numbers are the endpoint's burst rules (endpoint/workspace_policy.hpp).
 inline std::string series(std::string_view kind) {
     if (kind == "instructions") return configDangerCopy;
     if (kind == "delete")
@@ -427,8 +427,8 @@ inline std::optional<std::string> between(std::string_view text, std::string_vie
     return std::string(text.substr(prefix.size(), text.size() - prefix.size() - suffix.size()));
 }
 
-// Why the host refused isolation (endpoint/linux.cpp preflight and endpoint/vm/run.py --check). Program output
-// quoted in brackets stays as is.
+// Why the host refused isolation (endpoint/platform/linux/isolation.cpp preflight and
+// endpoint/platform/linux/vm/run.py --check). Program output quoted in brackets stays as is.
 inline std::string reason(std::string_view text) {
     if (auto module = between(text, "/dev/kvm does not exist: the ", " module is not loaded"))
         return "нет устройства /dev/kvm: модуль " + *module + " не загружен";
