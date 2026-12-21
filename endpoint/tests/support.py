@@ -35,6 +35,69 @@ def private_directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
+def allow_desktop(sid):
+    """Let an AppContainer initialise user32/ole32: they need its inherited window station and desktop.
+
+    Without the grant user32/gdi32 fail DllMain (error 1114), and anything linking ole32 - python's
+    _ctypes and _ssl - cannot load inside the container.
+    """
+    from ctypes import wintypes as W
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+
+    class Trustee(ctypes.Structure):
+        _fields_ = [('MultipleTrustee', ctypes.c_void_p), ('MultipleTrusteeOperation', W.DWORD),
+                    ('TrusteeForm', W.DWORD), ('TrusteeType', W.DWORD), ('ptstrName', ctypes.c_void_p)]
+
+    class ExplicitAccess(ctypes.Structure):
+        _fields_ = [('AccessPermissions', W.DWORD), ('AccessMode', W.DWORD), ('Inheritance', W.DWORD),
+                    ('Trustee', Trustee)]
+
+    text = ctypes.c_wchar_p()
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    psid = ctypes.c_void_p()
+    advapi.ConvertStringSidToSidW.argtypes = [W.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    try:
+        if not advapi.ConvertStringSidToSidW(text.value, ctypes.byref(psid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(text)
+    entry = ExplicitAccess()
+    entry.AccessPermissions = 0x10000000  # GENERIC_ALL
+    entry.AccessMode = 2  # GRANT_ACCESS
+    entry.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+    entry.Trustee.TrusteeType = 0
+    entry.Trustee.ptstrName = psid
+    user32.GetProcessWindowStation.restype = W.HANDLE
+    user32.GetThreadDesktop.restype = W.HANDLE
+    user32.GetThreadDesktop.argtypes = [W.DWORD]
+    kernel.GetCurrentThreadId.restype = W.DWORD
+    advapi.GetSecurityInfo.argtypes = [W.HANDLE, W.DWORD, W.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                                       ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetSecurityInfo.restype = W.DWORD
+    advapi.SetEntriesInAclW.argtypes = [W.ULONG, ctypes.POINTER(ExplicitAccess), ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_void_p)]
+    advapi.SetEntriesInAclW.restype = W.DWORD
+    advapi.SetSecurityInfo.argtypes = [W.HANDLE, W.DWORD, W.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_void_p]
+    advapi.SetSecurityInfo.restype = W.DWORD
+    for obj in (user32.GetProcessWindowStation(), user32.GetThreadDesktop(kernel.GetCurrentThreadId())):
+        if not obj:
+            continue
+        descriptor, dacl, acl = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        if advapi.GetSecurityInfo(obj, 7, 0x4, None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor)) != 0:
+            continue
+        if advapi.SetEntriesInAclW(1, ctypes.byref(entry), dacl, ctypes.byref(acl)) == 0:
+            advapi.SetSecurityInfo(obj, 7, 0x4, None, None, acl, None)
+        kernel.LocalFree(acl)
+        kernel.LocalFree(descriptor)
+    kernel.LocalFree(psid)
+
+
 def native(source):
     """A real native workload, including helpers for assertions inside the sandbox."""
     prelude = '''
@@ -160,6 +223,7 @@ class Container:
         # Traverse only our disposable ancestors, read only the fixture runtime.
         acl(self.runtime.parent, self.principal, 'RX')
         acl(self.runtime, self.principal, '(OI)(CI)RX')
+        allow_desktop(self.sid)
 
     def run(self, source, *, data=b'', env=None, timeout=20):
         """Run one AppContainer process to completion with file-backed standard handles."""
@@ -181,7 +245,10 @@ class Container:
             _, output_file, error_file = files
             output_file.seek(0)
             error_file.seek(0)
-            return subprocess.CompletedProcess(source, status.value, output_file.read(), error_file.read())
+            # Python 3.14's getpath warns when GetFinalPathNameByHandleW is denied, as it is in an AppContainer.
+            stderr = b''.join(line for line in error_file.read().splitlines(keepends=True)
+                              if not line.startswith(b'Failed to find real location of '))
+            return subprocess.CompletedProcess(source, status.value, output_file.read(), stderr)
 
     def start(self, source, *, env=None):
         """Start a long-lived AppContainer process whose stdout is a real pipe."""

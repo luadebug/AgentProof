@@ -254,7 +254,12 @@ class BrokerTest(unittest.TestCase):
         self.system = self.root / 'etc' / 'agentproof' / 'connections.json'
         # On Windows the run directory names the session, whose AppContainer alone may open the pipe.
         self.run_dir = self.root / (secrets.token_hex(16) if WINDOWS else 'run')
-        self.run_dir.mkdir(mode=0o700)
+        if WINDOWS:
+            # Python 3.13's mkdir(mode=0o700) leaves SYSTEM/Administrators/OWNER RIGHTS entries that
+            # winfiles.secure rejects; the private ACL helper writes an owner-only DACL.
+            support.private_directory(self.run_dir)
+        else:
+            self.run_dir.mkdir(mode=0o700)
         self.admin = 0
         if WINDOWS:
             self.container = support.Container(self.run_dir.name, self.root / 'client')
@@ -286,9 +291,12 @@ class BrokerTest(unittest.TestCase):
                    'constants': self.constants, 'host': HOST}
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root)}
         if WINDOWS:
-            # Windows Python needs SystemRoot for sockets and the system certificate store.
-            env = {'SYSTEMROOT': os.environ['SYSTEMROOT'], 'PATH': os.path.join(os.environ['SYSTEMROOT'], 'System32'),
-                   'USERPROFILE': str(self.root)}
+            # Windows Python needs SystemRoot for sockets and the system certificate store; the shell known
+            # folders expand %SYSTEMDRIVE% and locations.user_config reads APPDATA.
+            env = {'SYSTEMROOT': os.environ['SYSTEMROOT'], 'SYSTEMDRIVE': os.environ.get('SYSTEMDRIVE', 'C:'),
+                   'PATH': os.path.join(os.environ['SYSTEMROOT'], 'System32'), 'USERPROFILE': str(self.root),
+                   'APPDATA': str(self.root / 'AppData' / 'Roaming'),
+                   'LOCALAPPDATA': str(self.root / 'AppData' / 'Local')}
         if trust and self.ca:
             env['SSL_CERT_FILE'] = str(self.ca)
         return [sys.executable, '-I', '-c', RUNNER, str(ENDPOINT), json.dumps(options)], env
@@ -329,7 +337,7 @@ class BrokerTest(unittest.TestCase):
         if WINDOWS:
             # Owned by the test account standing in for Administrators; nobody else may write it.
             self.admin = support.account()
-            self.system.parent.mkdir(parents=True)
+            support.private_directory(self.system.parent)
             self.system.write_text(json.dumps({'profiles': profiles}))
             return
         self.admin = os.getuid()
@@ -344,7 +352,7 @@ class BrokerTest(unittest.TestCase):
         process = subprocess.Popen([*argv, 'serve', profile_id, str(path)], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.processes.append(process)
-        self.assertEqual(process.stdout.readline(), b'{"ready":true}\n')
+        self.assertEqual(process.stdout.readline().rstrip(b'\r\n'), b'{"ready":true}')
         return path
 
     def channel(self, path):

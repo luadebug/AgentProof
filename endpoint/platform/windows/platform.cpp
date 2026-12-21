@@ -90,7 +90,7 @@ fs::path home() {
     return path.is_absolute() ? path : win::known(FOLDERID_Profile);
 }
 fs::path system_config() { return win::known(FOLDERID_ProgramData) / L"AgentProof"; }
-fs::path python() { return win::path(AGENTPROOF_HELPER_PYTHON); }
+fs::path python() { fs::path p = win::path(AGENTPROOF_HELPER_PYTHON); p.make_preferred(); return p; }
 fs::path state_root() {
     const auto base = _wgetenv(L"LOCALAPPDATA");
     fs::path root = base && *base ? fs::path(base) : win::known(FOLDERID_LocalAppData);
