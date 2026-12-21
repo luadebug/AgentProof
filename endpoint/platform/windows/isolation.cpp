@@ -141,8 +141,10 @@ struct Sandbox {
             {L"GIT_CONFIG_NOSYSTEM", L"1"}, {L"GIT_CONFIG_COUNT", L"1"}, {L"GIT_CONFIG_KEY_0", L"safe.directory"},
             {L"GIT_CONFIG_VALUE_0", cwd.generic_wstring()}, {L"AGENTPROOF_RESUME", resumed ? L"1" : L"0"}};
         auto block = win::environment(env); auto command = win::command(args); PROCESS_INFORMATION pi{};
+        // CREATE_NO_WINDOW: the worker is DETACHED_PROCESS (no console), and an AppContainer child
+        // started without a console fails to initialise with STATUS_DLL_INIT_FAILED (0xC0000142).
         win::check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             block.data(), cwd.c_str(), &info.StartupInfo, &pi), "Create AppContainer process");
         process.reset(pi.hProcess); thread.reset(pi.hThread);
         win::check(AssignProcessToJobObject(job, process), "Contain protected process tree");
