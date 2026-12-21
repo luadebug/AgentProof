@@ -100,11 +100,21 @@ inline void remove(HANDLE file) {
     FILE_DISPOSITION_INFO info{TRUE}; check(SetFileInformationByHandle(file, FileDispositionInfo, &info, sizeof info), "Remove project entry");
 }
 inline void rename(HANDLE file, HANDLE parent, const std::wstring& name, bool replace) {
-    std::vector<unsigned char> bytes(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+    // SetFileInformationByHandle(FileRenameInfo) rejects a RootDirectory handle with ERROR_INVALID_PARAMETER
+    // on Windows 11, so resolve the directory and pass the full target path instead.
+    std::vector<wchar_t> directory(32768);
+    const auto n = GetFinalPathNameByHandleW(parent, directory.data(), static_cast<DWORD>(directory.size()), FILE_NAME_NORMALIZED);
+    check(n && n < directory.size(), "Resolve rename directory");
+    std::wstring target(directory.data(), n);
+    if (target.starts_with(L"\\\\?\\")) target.erase(0, 4);
+    if (!target.empty() && target.back() != L'\\') target += L'\\';
+    target += name;
+    const auto length = static_cast<DWORD>(target.size() * sizeof(wchar_t));
+    std::vector<unsigned char> bytes(sizeof(FILE_RENAME_INFO) + length + sizeof(wchar_t));
     auto info = reinterpret_cast<FILE_RENAME_INFO*>(bytes.data());
-    info->ReplaceIfExists = replace; info->RootDirectory = parent;
-    info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
-    memcpy(info->FileName, name.data(), info->FileNameLength);
+    info->ReplaceIfExists = replace; info->RootDirectory = nullptr;
+    info->FileNameLength = length;
+    memcpy(info->FileName, target.data(), length);
     check(SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(bytes.size())), "Publish project entry");
 }
 }

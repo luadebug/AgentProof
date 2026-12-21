@@ -17,7 +17,7 @@ std::uint64_t ticks(const FILETIME& time) { return (static_cast<std::uint64_t>(t
 json metadata(HANDLE file) {
     BY_HANDLE_FILE_INFORMATION st{}; FILE_BASIC_INFO basic{};
     win::check(GetFileInformationByHandle(file, &st) && GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic), "Inspect project entry");
-    if (st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) fail("Only regular files and directories are supported");
+    if (st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) fail("Links and nested mounts are not supported");
     const bool dir = (st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (!dir && st.nNumberOfLinks != 1) fail("Hard links are not supported");
     if (GetFileType(file) != FILE_TYPE_DISK) fail("Only regular files and directories are supported");
@@ -183,7 +183,9 @@ json snapshot(const path& root, const path& destination, bool, const json* polic
         copy = win::root(destination, GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
         win::children(copy, [](const auto&) { fail("Workspace destination is not empty"); });
         const auto rel = destination.lexically_normal().lexically_relative(root.lexically_normal());
-        if (rel.empty() || *rel.begin() != ".." || metadata(copy).at("id") == info.at("id")) fail("Workspace must be outside the project");
+        // An empty relative path here means the paths share no root (another drive), which is outside the project.
+        const bool outside = rel.empty() || *rel.begin() == "..";
+        if (!outside || metadata(copy).at("id") == info.at("id")) fail("Workspace must be outside the project");
     }
     Scanner scanner{policy, destination}; scanner.walk(source, info, "", copy.value, 0);
     current(metadata(win::root(root, GENERIC_READ | READ_CONTROL)) == info);

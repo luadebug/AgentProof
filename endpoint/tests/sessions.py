@@ -552,7 +552,8 @@ class SessionTests(unittest.TestCase):
         last.write_text('not changed')
         if WINDOWS:
             # The ACL form of 0500: the directory and its file deny the employee every write.
-            support.acl(locked, support.account(), '(OI)(CI)W', deny=True)
+            # Deny only write rights: icacls W also denies READ_CONTROL and SYNCHRONIZE, which stops any read.
+            support.acl(locked, support.account(), '(OI)(CI)(WD,AD,WEA,WA)', deny=True)
             self.addCleanup(support.revoke, locked, support.account())
         else:
             locked.chmod(0o500)

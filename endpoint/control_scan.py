@@ -263,6 +263,9 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None):
                     continue
                 try:
                     directory = child.is_dir(follow_symlinks=False)
+                    if directory and sys.platform == 'win32' and os.path.isjunction(fd / name):
+                        # A junction is a nested mount/link: not followed here, the project tree check refuses it.
+                        directory = False
                     if host and not _host_branch(parent, name, directory):
                         continue
                     if directory:
