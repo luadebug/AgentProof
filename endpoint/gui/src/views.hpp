@@ -1,7 +1,20 @@
 #pragma once
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <knownfolders.h>
+#include <shlobj.h>
+#elif !defined(__APPLE__)
 #include <fontconfig/fontconfig.h>
+#endif
 #include <AUI/ASS/Property/Font.h>
+#include <AUI/IO/APath.h>
 #include <AUI/Platform/ACursor.h>
 #include <AUI/Platform/AWindow.h>
 #include <AUI/Util/UIBuildingHelpers.h>
@@ -89,7 +102,32 @@ inline Box card(Views views, AColor color = surface) {
     return box;
 }
 
+// The interface font, with Cyrillic: Segoe UI on Windows, Arial on macOS (Font loads the first face of a file, and
+// the system faces with static bold weights ship as collections), the fontconfig match for sans elsewhere.
 inline const Font& font(bool bold = false) {
+#if defined(_WIN32)
+    auto load = [](const wchar_t* name) {
+        PWSTR folder = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &folder))) {
+            CoTaskMemFree(folder);
+            throw std::runtime_error("Cannot locate the Windows fonts folder");
+        }
+        const std::wstring file = std::wstring(folder) + L"\\" + name;
+        CoTaskMemFree(folder);
+        const AString path(reinterpret_cast<const char16_t*>(file.c_str()));
+        if (!APath(path).isRegularFileExists()) throw std::runtime_error("Install the Segoe UI font");
+        return Font{AUrl::file(path)};
+    };
+    static const Font regular = load(L"segoeui.ttf");
+    static const Font heavy = load(L"segoeuib.ttf");
+#elif defined(__APPLE__)
+    auto load = [](const char* path) {
+        if (!APath(path).isRegularFileExists()) throw std::runtime_error("Install the Arial font");
+        return Font{AUrl::file(path)};
+    };
+    static const Font regular = load("/System/Library/Fonts/Supplemental/Arial.ttf");
+    static const Font heavy = load("/System/Library/Fonts/Supplemental/Arial Bold.ttf");
+#else
     auto load = [](const char* query) {
         auto pattern = FcNameParse(reinterpret_cast<const FcChar8*>(query));
         FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
@@ -108,6 +146,7 @@ inline const Font& font(bool bold = false) {
     };
     static const Font regular = load("sans:lang=ru:weight=regular");
     static const Font heavy = load("sans:lang=ru:weight=bold");
+#endif
     return bold ? heavy : regular;
 }
 

@@ -1,7 +1,3 @@
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    message(FATAL_ERROR "The AgentProof desktop requires Linux x86_64")
-endif()
-
 set(AUI_SOURCE "${PROJECT_SOURCE_DIR}/third_party/aui")
 if(EXISTS "${AUI_SOURCE}/.git")
     # AUI.Boot keys its build cache by VERSION, including for local sources.
@@ -28,14 +24,21 @@ endif()
 auib_import(aui "${AUI_SOURCE}" VERSION ${AUI_VERSION} COMPONENTS ${aui_components})
 
 find_package(Threads REQUIRED)
-find_package(Fontconfig REQUIRED)
 aui_executable(agentproof-desktop)
 add_dependencies(agentproof-desktop agentproof-endpoint)
-aui_link(agentproof-desktop PRIVATE aui::core aui::views aui::image
-    nlohmann_json::nlohmann_json Threads::Threads Fontconfig::Fontconfig)
+aui_link(agentproof-desktop PRIVATE aui::core aui::views aui::image nlohmann_json::nlohmann_json Threads::Threads)
+# Fonts come from fontconfig on Linux and from fixed system font files elsewhere; FSEvents watches macOS configs.
+if(AGENTPROOF_OS STREQUAL "linux")
+    find_package(Fontconfig REQUIRED)
+    aui_link(agentproof-desktop PRIVATE Fontconfig::Fontconfig)
+elseif(AGENTPROOF_OS STREQUAL "macos")
+    find_library(CORE_SERVICES CoreServices REQUIRED)
+    aui_link(agentproof-desktop PRIVATE ${CORE_SERVICES})
+endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     aui_link(agentproof-desktop PRIVATE aui::dev_extras)
-    file(CREATE_LINK "${aui_ROOT}/bin/aui-remote" "${CMAKE_BINARY_DIR}/bin/aui-remote" SYMBOLIC)
+    file(CREATE_LINK "${aui_ROOT}/bin/aui-remote${CMAKE_EXECUTABLE_SUFFIX}"
+        "${CMAKE_BINARY_DIR}/bin/aui-remote${CMAKE_EXECUTABLE_SUFFIX}" SYMBOLIC COPY_ON_ERROR)
 endif()
 aui_compile_assets(agentproof-desktop)
 aui_enable_tests(agentproof-desktop)

@@ -13,7 +13,22 @@ inline constexpr char sessions[] = "Сеансы";
 inline constexpr char launch[] = "Запуск";
 inline constexpr char history[] = "Журнал событий";
 inline constexpr char active[] = "Защита активна";
-inline constexpr char platform[] = "Linux  ·  x86_64";
+#if defined(_WIN32)
+#define AGENTPROOF_OS_NAME "Windows"
+#elif defined(__APPLE__)
+#define AGENTPROOF_OS_NAME "macOS"
+#else
+#define AGENTPROOF_OS_NAME "Linux"
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define AGENTPROOF_ARCH_NAME "arm64"
+#else
+#define AGENTPROOF_ARCH_NAME "x86_64"
+#endif
+inline constexpr char platform[] = AGENTPROOF_OS_NAME "  ·  " AGENTPROOF_ARCH_NAME;
+// The isolation the host provides for native sessions; "vm" sessions run in a disposable virtual machine.
+inline constexpr char nativeIsolation[] = "Песочница " AGENTPROOF_OS_NAME;
+inline constexpr char vmIsolation[] = "Виртуальная машина";
 inline constexpr char protectedHelp[] = "В сеансах AgentProof агенты работают с копиями проектов.";
 inline constexpr char attentionTitle[] = "Требуется ваше решение";
 inline constexpr char offlineTitle[] = "Состояние защиты не подтверждено";

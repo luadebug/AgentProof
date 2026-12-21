@@ -686,7 +686,7 @@ private:
         const auto add = [&](const char* title, const string& value) {
             rules->addView(tableRow({cell(label(title, 13_dp), 270_dp), label(value, 13_dp), space()}));
         };
-        add(ru::isolation, policy.value("backend", "native") == "vm" ? "Виртуальная машина" : "Песочница Linux");
+        add(ru::isolation, policy.value("backend", "native") == "vm" ? ru::vmIsolation : ru::nativeIsolation);
         add(ru::editRule, ru::rule(field(policy, "edit")));
         add(ru::deleteRule, ru::rule(field(policy, "delete")));
         add(ru::deviceRule, ru::rule(field(policy, "device")));
@@ -1538,7 +1538,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
                                      label(timestamp(field(s, "created")), 13_dp, muted)})});
     if (s.contains("policy")) summary->addView(row({
         label(ru::version + field(s, "policy").substr(0, 12), 13_dp, muted), space(),
-        label(s.value("backend", "native") == "vm" ? "Виртуальная машина" : "Песочница Linux", 13_dp)}));
+        label(s.value("backend", "native") == "vm" ? ru::vmIsolation : ru::nativeIsolation, 13_dp)}));
     body->addView(summary);
     if (s.at("denied")) summary->addView(text(ru::denial, green));
     else if (s.at("demo") == "delete" && !active(s)) summary->addView(text(ru::notVerified, amber));
