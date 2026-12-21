@@ -15,18 +15,25 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <linux/fs.h>
-#include <linux/magic.h>
-#include <linux/openat2.h>
 #include <openssl/evp.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include "darwin.hpp"
+#include <cstring>
+#include <sys/mount.h>
+#include <sys/types.h>
+#else
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <linux/openat2.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#endif
 
 namespace tree {
 namespace {
@@ -60,6 +67,54 @@ struct Fd {
     ~Fd() { if (fd >= 0) ::close(fd); }
 };
 
+#ifdef __APPLE__
+// Anchor all untrusted lookups below a pinned directory, one component at a time, never
+// following a link and never crossing onto another device.
+Fd open_path(int parent, const std::string& name, int flags, mode_t mode = 0,
+             bool missing_ok = false) {
+    const int fd = parent == AT_FDCWD ? ::open(name.c_str(), flags | O_CLOEXEC | O_NOFOLLOW_ANY, mode)
+                                      : open_beneath(parent, name, flags, mode);
+    if (fd < 0 && errno == EOPNOTSUPP) fail("Only regular files and directories are supported");
+    if (fd < 0 && !(missing_ok && errno == ENOENT)) io_error("Cannot open project entry safely");
+    return Fd(fd);
+}
+
+// Local APFS or HFS+ only: network, FUSE and removable FAT volumes lack stable identities.
+Fd open_root(const path& root, bool = false) {
+    if (!root.is_absolute() || root.native().find('\0') != std::string::npos ||
+        std::find(root.begin(), root.end(), "..") != root.end()) fail("Expected an absolute project directory");
+    auto dir = open_path(AT_FDCWD, root.native(), directory_flags);
+    struct statfs fs{};
+    if (::fstatfs(dir.fd, &fs) < 0) io_error("Cannot identify project storage");
+    if (!(fs.f_flags & MNT_LOCAL) || (std::strcmp(fs.f_fstypename, "apfs") && std::strcmp(fs.f_fstypename, "hfs")))
+        fail("Unsupported storage. Select a local project directory");
+    return dir;
+}
+
+// The pinned regular file, reopened for reading from its start.
+Fd reader(int pinned) {
+    const int fd = reopen(pinned, O_RDONLY);
+    if (fd < 0) io_error("Cannot read project file");
+    return Fd(fd);
+}
+
+json metadata(int fd) {
+    struct stat st{};
+    if (::fstat(fd, &st) < 0) io_error("Cannot inspect project entry");
+    const bool directory = S_ISDIR(st.st_mode);
+    if (!directory && !S_ISREG(st.st_mode)) fail("Only regular files and directories are supported");
+    if (!directory && st.st_nlink != 1) fail("Hard links are not supported");
+    if (st.st_uid != ::geteuid()) fail("Project entries must belong to the current user");
+    if (st.st_mode & (S_ISUID | S_ISGID)) fail("Set-ID entries are not supported");
+    return {{"type", directory ? "directory" : "file"},
+            {"size", directory ? json(nullptr) : json(st.st_size)},
+            {"id", {{major(st.st_dev), minor(st.st_dev)}, st.st_ino,
+                    st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec}},
+            {"mode", st.st_mode & 0777}, {"group", st.st_gid},
+            {"mtime", {st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec}},
+            {"ctime", {st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec}}};
+}
+#else
 // Anchor all untrusted lookups below a pinned directory. NO_XDEV also rejects
 // bind mounts whose device number is identical to that of their parent.
 Fd open_path(int parent, const std::string& name, int flags, mode_t mode = 0,
@@ -123,6 +178,7 @@ json metadata(int fd) {
             {"mtime", {st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec}},
             {"ctime", {st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec}}};
 }
+#endif
 
 bool is_dir(const json& entry) { return entry.at("type") == "directory"; }
 
@@ -191,11 +247,16 @@ std::string transfer(int pinned, std::uint64_t size, int destination = -1) {
     auto source = reader(pinned);
     int input = source.fd;
     if (destination >= 0) {
+#ifdef __APPLE__
+        // APFS clones only into a new name (clonefileat); the destination is already open, so copy.
+        {
+#else
         if (::ioctl(destination, FICLONE, source.fd) == 0) {
             input = destination;
         } else {
             if (errno != EXDEV && errno != EOPNOTSUPP && errno != EINVAL && errno != ENOTTY && errno != ENOSYS)
                 io_error("Cannot clone project file");
+#endif
             struct statvfs fs{};
             if (::fstatvfs(destination, &fs) < 0) io_error("Cannot determine available storage");
             if (!fs.f_frsize || (size + fs.f_frsize - 1) / fs.f_frsize > fs.f_bavail)

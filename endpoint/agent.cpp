@@ -48,7 +48,18 @@ bool protected_path(const fs::path& path, const json& rules) {
     const auto relative = path.generic_string();
     for (const auto& value : rules.at("exclude")) {
         const auto& prefix = value.get_ref<const std::string&>();
-        if (relative == prefix || (relative.starts_with(prefix) && relative[prefix.size()] == '/')) return true;
+        if constexpr (!platform::case_insensitive_names) {
+            if (relative == prefix || (relative.starts_with(prefix) && relative[prefix.size()] == '/')) return true;
+        } else {
+            const fs::path excluded(prefix);
+            auto name = path.begin(), part = excluded.begin();
+            while (name != path.end() && part != excluded.end() &&
+                   platform::same_name(name->generic_string(), part->generic_string())) {
+                ++name;
+                ++part;
+            }
+            if (part == excluded.end()) return true;
+        }
     }
     for (const auto& part : path) {
         auto s = part.string();

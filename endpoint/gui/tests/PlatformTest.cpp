@@ -104,6 +104,24 @@ TEST(ConfigWatchTest, ReplacementWatchesOnlyTheNewDirectories) {
     EXPECT_TRUE(reported(watch));
 }
 
+TEST(EndpointPaths, NativeAbsolutePathsCanBeLaunched) {
+#ifdef _WIN32
+    EXPECT_TRUE(absolutePath(R"(C:\Users\employee\project)"));
+    EXPECT_TRUE(absolutePath(R"(C:/Users/employee/project)"));
+    EXPECT_TRUE(absolutePath(R"(\\server\share\project)"));
+    EXPECT_TRUE(absolutePath("C:\\Users\\employee\\проект"));
+    EXPECT_FALSE(absolutePath(R"(C:project)"));
+    EXPECT_FALSE(absolutePath(R"(\project)"));
+    EXPECT_FALSE(absolutePath("/project"));
+#else
+    EXPECT_TRUE(absolutePath("/home/employee/project"));
+    EXPECT_TRUE(absolutePath("/home/employee/проект"));
+#endif
+    EXPECT_FALSE(absolutePath("project"));
+    EXPECT_FALSE(absolutePath(""));
+    EXPECT_FALSE(absolutePath(std::string("/project\0hidden", 15)));
+}
+
 // The endpoint refuses an unknown command without reading its input. A large input must neither block the desktop
 // on a full pipe nor end it with a broken-pipe signal; the refusal arrives as usual.
 TEST(EndpointTest, UnreadInputStillYieldsTheRefusal) {

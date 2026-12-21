@@ -24,15 +24,15 @@ void include_exclusions(json& rules, const json& paths) {
         const auto& text = value.get_ref<const string&>();
         const path name(text);
         require(name.is_relative() && name.has_filename() && name != "." && *name.begin() != ".." &&
-                name.lexically_normal().native() == text && text.find('\0') == string::npos,
+                name.lexically_normal().generic_string() == text && text.find('\0') == string::npos,
                 "Invalid configuration exclusion");
         if (std::find(excluded.begin(), excluded.end(), value) == excluded.end()) excluded.push_back(value);
     }
 }
 
 void preflight(const path& home, const path& root, json& rules, const path& copy) {
-    state::Args args{"project", root};
-    if (!copy.empty()) args.push_back(copy);
+    state::Args args{"project", root.string()};
+    if (!copy.empty()) args.push_back(copy.string());
     auto report = command(home, std::move(args));
     include_exclusions(rules, report.at("excluded"));
     require(report.at("findings").is_array(), "Missing configuration findings");
@@ -60,8 +60,8 @@ json snapshot(const path& home, const path& root, const path& copy, json& rules)
     for (const auto& [name, entry] : entries.items()) {
         if (!name.ends_with("/HEAD")) continue;
         const auto folder = path(name).parent_path();
-        require(folder.filename() == ".git" || !entries.contains((folder / "refs").native()) ||
-                !entries.contains((folder / "objects").native()), "Nested bare Git repository is not a project");
+        require(folder.filename() == ".git" || !entries.contains((folder / "refs").generic_string()) ||
+                !entries.contains((folder / "objects").generic_string()), "Nested bare Git repository is not a project");
     }
     preflight(home, root, rules, copy);
     return baseline;
@@ -110,7 +110,7 @@ bool dangerous(const json& findings) {
 }
 
 json inspect(const path& home, const path& root, const string& relative, const path& file, platform::Handle input, bool private_home) {
-    state::Args args{"inspect", root, relative, file};
+    state::Args args{"inspect", root.string(), relative, file.string()};
     if (private_home) args.emplace_back("home");
     auto result = command(home, std::move(args), input);
     require(result.at("control").is_boolean() && result.at("findings").is_array(), "Invalid configuration inspection");

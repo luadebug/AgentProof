@@ -29,6 +29,12 @@ inline constexpr char platform[] = AGENTPROOF_OS_NAME "  ·  " AGENTPROOF_ARCH_N
 // The isolation the host provides for native sessions; "vm" sessions run in a disposable virtual machine.
 inline constexpr char nativeIsolation[] = "Песочница " AGENTPROOF_OS_NAME;
 inline constexpr char vmIsolation[] = "Виртуальная машина";
+#if defined(__APPLE__)
+inline constexpr char nativeWarning[] =
+    "Лимиты ресурсов и остановка дерева процессов контролируются наблюдателем; гарантии слабее, чем в Linux и Windows.";
+#else
+inline constexpr char nativeWarning[] = "";
+#endif
 inline constexpr char protectedHelp[] = "В сеансах AgentProof агенты работают с копиями проектов.";
 inline constexpr char attentionTitle[] = "Требуется ваше решение";
 inline constexpr char offlineTitle[] = "Состояние защиты не подтверждено";
@@ -442,7 +448,7 @@ inline std::optional<std::string> between(std::string_view text, std::string_vie
     return std::string(text.substr(prefix.size(), text.size() - prefix.size() - suffix.size()));
 }
 
-// Why the host refused isolation (endpoint/platform/linux/isolation.cpp preflight and
+// Why the host refused isolation (endpoint/platform/<os>/isolation.cpp preflight and
 // endpoint/platform/linux/vm/run.py --check). Program output quoted in brackets stays as is.
 inline std::string reason(std::string_view text) {
     if (auto module = between(text, "/dev/kvm does not exist: the ", " module is not loaded"))
@@ -468,6 +474,13 @@ inline std::string reason(std::string_view text) {
         return "система запрещает непривилегированные пространства имён пользователей (bubblewrap: " + *output + ")";
     if (auto output = between(text, "bubblewrap failed (", ")"))
         return "bubblewrap завершился с ошибкой (" + *output + ")";
+    if (text == "AppContainer sandboxes may not open the NUL device")
+        return "песочницы AppContainer не могут открыть устройство NUL";
+    if (text == "WinFsp is not installed") return "WinFsp не установлен";
+    if (auto error = between(text, "Windows refused to create the AppContainer profile (error ", ")"))
+        return "Windows не создала профиль AppContainer (ошибка " + *error + ")";
+    if (text == "disposable VMs require Linux with KVM")
+        return "одноразовые виртуальные машины работают только в Linux с KVM";
     return std::string(text);
 }
 
@@ -496,6 +509,8 @@ inline std::string toolDirectory(std::string_view text) {
 // The endpoint writes English session messages; known ones have a complete Russian sentence.
 inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
+    if (text == "Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof")
+        return "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof.";
     if (text == "Sandbox, resource limit or Landlock setup failed before execution")
         return "Не удалось подготовить изоляцию, агент не запущен.";
     if (text == "Controller closed") return "Контроллер сеанса закрыт.";

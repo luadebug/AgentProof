@@ -23,6 +23,11 @@ struct Refusal : std::runtime_error {
 std::wstring wide(const std::string& text);
 #endif
 
+// Native absolute paths, encoded as UTF-8 at the GUI/endpoint boundary.
+bool absolutePath(const std::string& path);
+// Harmless command to continue the config-review demo in its disposable project.
+Command configDemoCommand(std::string project);
+
 // Runs agentproof-endpoint from the directory of this executable.
 Json invoke(Command args, std::string input);
 } // namespace desktop

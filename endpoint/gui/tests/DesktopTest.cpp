@@ -23,6 +23,12 @@ const Json policy = {
 
 const std::string sessionId = "5f2c1e0a9b8d7c6e";
 
+#ifdef _WIN32
+constexpr char launchProject[] = "C:\\Users\\employee\\release";
+#else
+constexpr char launchProject[] = "/home/user/release";
+#endif
+
 const Json gpu = {
     {"id", "gpu"}, {"name", "GPU-сервер"}, {"host", "qwen.example.com"}, {"port", 443},
     {"model", "qwen3-coder"}, {"auth", "cloudflare"},
@@ -233,6 +239,10 @@ TEST_F(DesktopTest, OverviewShowsProtectionComponents) {
     By::text("Запустить тест").check(visible());
     By::text("Компоненты защиты").check(visible());
     By::text("Изоляция проекта").check(visible());
+    By::text(ru::nativeIsolation).check(visible());
+#if defined(__APPLE__)
+    By::text(ru::nativeWarning).check(visible());
+#endif
     By::text("Отправка в Git и данные .git").check(visible());
     By::text("Защита активна").check(visible());
     saveScreenshot("welcome");
@@ -304,7 +314,8 @@ TEST_F(DesktopTest, ConfigDemoBlocksLaunchUntilDecision) {
     awaitCommand({"configs", "exclude", "bad"});
     EXPECT_FALSE(endpoint->receivedAny("start"));
     press("Продолжить запуск");
-    awaitCommand({"start", "/tmp/demo", "/usr/bin/true"});
+    awaitCommand(configDemoCommand("/tmp/demo"));
+    await("В изоляции");
 }
 
 // Findings of every family as the scanner reports the built-in demo.
@@ -515,7 +526,7 @@ TEST_F(DesktopTest, AgentLaunchNeedsProjectAndOpensTerminal) {
     By::name("#failure").check(visible());
     EXPECT_FALSE(endpoint->receivedAny("launch"));
 
-    By::name("#project").perform(type("/home/user/release"));
+    By::name("#project").perform(type(launchProject));
     By::text("Проверить подключение").perform(click());
     await("Доступные модели");
     EXPECT_TRUE(endpoint->received({"probe", "gpu"}));
@@ -523,7 +534,7 @@ TEST_F(DesktopTest, AgentLaunchNeedsProjectAndOpensTerminal) {
     saveScreenshot("agent");
 
     By::text("Открыть терминал").perform(click());
-    awaitCommand({"launch", "/home/user/release", "gpu"});
+    awaitCommand({"launch", launchProject, "gpu"});
     // The terminal runs omp; the window follows the new session through its regular poll.
     await("Подготовка изоляции");
     By::text("Подготовка изоляции").check(visible());
@@ -653,9 +664,9 @@ TEST_F(DesktopTest, UnavailableIsolationShowsTheReasonAndTheFix) {
     open(Json::array());
     endpoint->refusal = {reason, fix};
     openAgentTab();
-    By::name("#project").perform(type("/home/user/release"));
+    By::name("#project").perform(type(launchProject));
     By::text("Открыть терминал").perform(click());
-    awaitCommand({"launch", "/home/user/release", "gpu"});
+    awaitCommand({"launch", launchProject, "gpu"});
     By::name("#failure").check(visible());
     saveScreenshot("unavailable-launch");
 
@@ -704,6 +715,17 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
          "пользователей (bubblewrap: setting up uid map: denied)."},
         {"Sandbox unavailable: bubblewrap failed (No permissions)",
          "Изоляция недоступна, агент не запущен. Причина: bubblewrap завершился с ошибкой (No permissions)."},
+        {"Sandbox unavailable: AppContainer sandboxes may not open the NUL device",
+         "Изоляция недоступна, агент не запущен. Причина: песочницы AppContainer не могут открыть устройство NUL."},
+        {"Sandbox unavailable: WinFsp is not installed",
+         "Изоляция недоступна, агент не запущен. Причина: WinFsp не установлен."},
+        {"Sandbox unavailable: Windows refused to create the AppContainer profile (error 5)",
+         "Изоляция недоступна, агент не запущен. Причина: Windows не создала профиль AppContainer (ошибка 5)."},
+        {"Disposable VM unavailable: disposable VMs require Linux with KVM",
+         "Виртуальная машина недоступна, агент не запущен. Причина: одноразовые виртуальные машины работают только в "
+         "Linux с KVM."},
+        {"Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof",
+         "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof."},
         {"alacritty is not installed on PATH", "Программа alacritty не найдена в PATH."},
         {"Protected process exited with status 3", "Процесс агента завершился с кодом 3."},
         {"Tool directory /opt/my tools overlaps the project",

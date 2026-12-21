@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -312,6 +313,36 @@ std::pair<std::string, Exit> run(const Command& args, const std::string& input) 
 }
 #endif
 } // namespace
+
+bool absolutePath(const std::string& path) {
+    if (path.find('\0') != std::string::npos) return false;
+#ifdef _WIN32
+    return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()))
+        .is_absolute();
+#else
+    return path.starts_with('/');
+#endif
+}
+
+Command configDemoCommand(std::string project) {
+#ifdef _WIN32
+    std::wstring directory(MAX_PATH, L'\0');
+    const UINT size = GetSystemDirectoryW(directory.data(), static_cast<UINT>(directory.size()));
+    if (size == 0) fail();
+    if (size >= directory.size()) {
+        directory.resize(size);
+        const UINT actual = GetSystemDirectoryW(directory.data(), static_cast<UINT>(directory.size()));
+        if (actual == 0 || actual >= directory.size()) fail();
+        directory.resize(actual);
+    } else {
+        directory.resize(size);
+    }
+    const auto path = (std::filesystem::path(directory) / L"cmd.exe").u8string();
+    return {"start", std::move(project), std::string(path.begin(), path.end()), "/d", "/c", "exit", "0"};
+#else
+    return {"start", std::move(project), "/usr/bin/true"};
+#endif
+}
 
 Json invoke(Command args, std::string input) {
     const auto [output, exit] = run(args, input);

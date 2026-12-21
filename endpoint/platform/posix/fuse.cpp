@@ -9,18 +9,25 @@
 #include <fcntl.h>
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_log.h>
-#include <linux/openat2.h>
 #include <set>
 #include <stdexcept>
 #include <sys/mman.h>
-#include <sys/sendfile.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#ifdef __APPLE__
+#include "darwin.hpp"
+#include <csignal>
+// FUSE-T exports the 3.12 loop but its header leaves it undeclared.
+extern "C" int fuse_loop_mt_312(struct fuse* f, struct fuse_loop_config* config);
+#else
+#include <linux/openat2.h>
+#include <sys/sendfile.h>
+#include <sys/syscall.h>
+#endif
 
 namespace workspace {
 namespace fs = std::filesystem;
@@ -29,12 +36,17 @@ using json = nlohmann::json;
 namespace {
 // Never follow links, never leave the pinned directory, never cross mounts.
 int beneath(int dir, const std::string& rel, int flags, mode_t mode = 0) {
+#ifdef __APPLE__
+    const int fd = open_beneath(dir, rel.empty() ? "." : rel, flags, mode);
+    return fd < 0 ? -errno : fd;
+#else
     open_how how{};
     how.flags = static_cast<__u64>(flags | O_CLOEXEC);
     how.mode = mode;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
     const int fd = static_cast<int>(syscall(SYS_openat2, dir, rel.empty() ? "." : rel.c_str(), &how, sizeof how));
     return fd < 0 ? -errno : fd;
+#endif
 }
 
 struct Fd {
@@ -62,7 +74,11 @@ struct Fuse final : Policy {
 
     ~Fuse() override {
         // The sandbox is gone; dropping the last mount reference aborts the connection and ends the loop.
+#ifdef __APPLE__
+        if (session) ::unmount(mountpoint.c_str(), MNT_FORCE);
+#else
         if (session) ::umount2(mountpoint.c_str(), MNT_DETACH);
+#endif
         if (loop.joinable()) loop.join();
         if (session) fuse_destroy(session);
         if (root >= 0) ::close(root);
@@ -98,7 +114,11 @@ struct Fuse final : Policy {
         after = std::min<off_t>(after, 1024 * 1024 + 1);
         count = offset < after ? std::min(count, static_cast<size_t>(after - offset)) : 0;
         if (before && (offset != 0 || static_cast<off_t>(count) < after)) {
+#ifdef __APPLE__
+            Fd input(reopen(fd, O_RDONLY));
+#else
             Fd input(::open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC));
+#endif
             if (input.fd < 0) return errno;
             auto remaining = std::min(before, after);
             while (remaining > 0) {
@@ -117,7 +137,11 @@ struct Fuse final : Policy {
     // swaps into a harness's rules, skills or hooks tree.
     int inspect_move(const std::string& from, const std::string& to) {
         if (int e = guarded(to)) return e;
+#ifdef __APPLE__
+        Fd path(beneath(root, from, O_PATH | O_SYMLINK)); // the link itself, as O_PATH | O_NOFOLLOW on Linux
+#else
         Fd path(beneath(root, from, O_PATH | O_NOFOLLOW));
+#endif
         if (path.fd < 0) return -path.fd;
         struct stat info{};
         if (::fstat(path.fd, &info)) return errno;
@@ -592,6 +616,21 @@ void Fuse::serve(const fs::path& backing, const fs::path& source, const fs::path
     }();
     // libfuse writes diagnostics to stderr, which is the employee's terminal.
     fuse_set_log_func([](fuse_log_level, const char*, va_list) {});
+#ifdef __APPLE__
+    // FUSE-T serves the mount over a local NFS connection. A write after the kernel drops it
+    // must fail with EPIPE instead of killing the endpoint; children restore the default.
+    ::signal(SIGPIPE, SIG_IGN);
+    // nobrowse keeps the volume out of Finder; noattrcache shows host restores at once.
+    char name[] = "agentproof", flag[] = "-o", options[] = "nobrowse,noattrcache";
+    char* argv[] = {name, flag, options, nullptr};
+    fuse_args args = FUSE_ARGS_INIT(3, argv);
+    session = fuse_new(&args, &ops, sizeof ops, this);
+    if (!session || fuse_mount(session, mountpoint.c_str())) {
+        if (session) fuse_destroy(session);
+        session = nullptr;
+        throw std::runtime_error("Cannot start interception workspace");
+    }
+#else
     const int device = ::open("/dev/fuse", O_RDWR | O_CLOEXEC);
     check(device >= 0, "FUSE device");
     const auto options = "fd=" + std::to_string(device) + ",rootmode=40000,user_id=" + std::to_string(getuid()) +
@@ -612,6 +651,7 @@ void Fuse::serve(const fs::path& backing, const fs::path& source, const fs::path
         session = nullptr;
         throw std::runtime_error("Cannot start interception workspace");
     }
+#endif
     loop = std::thread([session = session] {
         auto* config = fuse_loop_cfg_create();
         fuse_loop_cfg_set_max_threads(config, 32);
@@ -639,6 +679,11 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, cons
     auto& fuse = *backend;
     impl = std::move(backend);
     fuse.interactive = false;
+#ifdef __APPLE__
+    // macOS needs a quota mount even without exclusions, unlike Linux's bounded tmpfs.
+    // In that case retain the unfiltered offline-copy semantics; reviewed Git edits are never applied.
+    fuse.plain = rules.at("exclude").empty();
+#endif
     fuse.rules = rules;
     fuse.quota = std::move(quota);
     fuse.serve(backing, backing, mountpoint);

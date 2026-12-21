@@ -653,6 +653,8 @@ private:
                            outside ? ru::outside + ru::count(outside) : string(ru::active);
         body->addView(row({dot(!connected ? red : outside ? amber : green), heading(title),
                            text(ru::protectedHelp, muted)}, 12_dp));
+        if (ru::nativeWarning[0] && !policy.is_null() && policy.value("backend", "native") != "vm")
+            body->addView(text(ru::nativeWarning, amber));
         auto pending = section(ru::attentionTitle);
         for (std::size_t i = 0; i < std::min<std::size_t>(3, findings.size()); ++i)
             pending->addView(findingRow(findings.at(i)));
@@ -763,6 +765,8 @@ private:
         }
         bar->addView(space());
         body->addView(bar);
+        if (ru::nativeWarning[0] && !policy.is_null() && policy.value("backend", "native") != "vm")
+            body->addView(text(ru::nativeWarning, amber));
         if (launchTab == Launch::agent) return agentPage(body);
         if (launchTab == Launch::test) {
             auto run = [this](const char* help, const char* caption, const char* operation) {
@@ -774,7 +778,7 @@ private:
                 row({button(ru::firstRun, [this] {
                     request({"configs", "demo"}, [this](Json result) {
                         auto project = field(result, "project");
-                        showConfigs(std::move(result.at("findings")), {"start", project, "/usr/bin/true"});
+                        showConfigs(std::move(result.at("findings")), configDemoCommand(std::move(project)));
                     });
                 }, Tone::primary), space()})}));
             body->addView(column({heading(ru::fixture), text(ru::fixtureHelp, muted)}));
@@ -789,7 +793,7 @@ private:
         auto executable = input();
         auto run = button(ru::run, [this, project, executable, args] {
             Command command{"start", project->getText().toStdString(), executable->getText().toStdString()};
-            if (!command[1].starts_with('/') || !command[2].starts_with('/')) {
+            if (!absolutePath(command[1]) || !absolutePath(command[2])) {
                 failure = ru::invalid;
                 notice();
                 return;
@@ -1264,7 +1268,7 @@ void Window::agentPage(const Box& body) {
     }
     box->addView(row({button(ru::terminal, [this] {
         const auto project = trimmed(agentProject);
-        if (!project.starts_with('/')) return fail(ru::projectRequired);
+        if (!absolutePath(project)) return fail(ru::projectRequired);
         if (profileId.empty()) return fail(ru::profileRequired);
         terminalCommand({"launch", project, profileId});
     }, Tone::primary), space()}));
@@ -1540,6 +1544,8 @@ void Window::sessionPage(const Box& body, const Json& s) {
         label(ru::version + field(s, "policy").substr(0, 12), 13_dp, muted), space(),
         label(s.value("backend", "native") == "vm" ? ru::vmIsolation : ru::nativeIsolation, 13_dp)}));
     body->addView(summary);
+    if (ru::nativeWarning[0] && s.value("backend", "native") != "vm")
+        summary->addView(text(ru::nativeWarning, amber));
     if (s.at("denied")) summary->addView(text(ru::denial, green));
     else if (s.at("demo") == "delete" && !active(s)) summary->addView(text(ru::notVerified, amber));
     const bool omp = s.at("agent") == "omp";

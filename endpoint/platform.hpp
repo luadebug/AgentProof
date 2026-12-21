@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace platform {
@@ -30,6 +31,9 @@ inline constexpr bool case_insensitive_names = true;
 #else
 inline constexpr bool case_insensitive_names = false;
 #endif
+
+// One UTF-8 filename component: exact bytes on Linux, native case/canonical comparison elsewhere.
+bool same_name(std::string_view a, std::string_view b);
 
 // This program's command line as UTF-8.
 Args arguments(int argc, char** argv);

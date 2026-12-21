@@ -1,6 +1,7 @@
 // Process, identity and file services shared by Linux and macOS.
 #include "platform.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -17,6 +18,9 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#endif
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 
 extern char** environ;
@@ -63,6 +67,10 @@ struct Exec {
         env.push_back(nullptr);
     }
     [[noreturn]] void operator()() {
+#ifdef __APPLE__
+        // The endpoint ignores the disconnected FUSE-T transport, not the programs it launches.
+        signal(SIGPIPE, SIG_DFL);
+#endif
         execve(argv.front(), argv.data(), env.data());
         _exit(126);
     }
@@ -81,6 +89,35 @@ void ignore(int) {}
 Args arguments(int argc, char** argv) { return Args(argv, argv + argc); }
 
 nlohmann::json account() { return getuid(); }
+
+bool same_name(std::string_view a, std::string_view b) {
+#ifdef __APPLE__
+    if (a == b) return true;
+    const auto ascii = [](unsigned char c) { return c < 128; };
+    if (std::all_of(a.begin(), a.end(), ascii) && std::all_of(b.begin(), b.end(), ascii)) {
+        const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+            [&](unsigned char x, unsigned char y) { return lower(x) == lower(y); });
+    }
+    // CoreFoundation handles Unicode case folding and canonical equivalence. This deliberately
+    // protects names on case-sensitive volumes too; it does not query a volume's collation rules.
+    const auto left = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(a.data()),
+                                              static_cast<CFIndex>(a.size()), kCFStringEncodingUTF8, false);
+    const auto right = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(b.data()),
+                                               static_cast<CFIndex>(b.size()), kCFStringEncodingUTF8, false);
+    if (!left || !right) {
+        if (left) CFRelease(left);
+        if (right) CFRelease(right);
+        throw std::runtime_error("Cannot compare UTF-8 path names");
+    }
+    const bool equal = CFStringCompare(left, right, kCFCompareCaseInsensitive | kCFCompareNonliteral) == kCFCompareEqualTo;
+    CFRelease(left);
+    CFRelease(right);
+    return equal;
+#else
+    return a == b;
+#endif
+}
 
 std::string host() {
     char name[256]{};
@@ -116,12 +153,16 @@ fs::path state_root() {
 }
 
 void random_bytes(void* data, std::size_t size) {
+#ifdef __APPLE__
+    arc4random_buf(data, size);
+#else
     auto* bytes = static_cast<unsigned char*>(data);
     for (std::size_t done = 0; done < size;) {
         const auto chunk = std::min<std::size_t>(size - done, 256);
         require(getentropy(bytes + done, chunk) == 0, "Random source unavailable");
         done += chunk;
     }
+#endif
 }
 
 void private_files() { umask(0077); }
