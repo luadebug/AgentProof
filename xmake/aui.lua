@@ -127,6 +127,10 @@ aui_module("aui.core")
 aui_module("aui.crypt")
     add_deps("aui.core", {public = true})
     set_values("binaries", "mbedtls")
+    if is_plat("windows") then
+        -- mbedtls' entropy_poll.c calls BCryptGenRandom.
+        add_syslinks("bcrypt")
+    end
 
 aui_module("aui.image")
     add_files(path.join(aui_root, "aui.image", "3rdparty", "**.c"))

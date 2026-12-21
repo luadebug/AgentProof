@@ -140,6 +140,7 @@ target("agentproof-endpoint")
         add_values("binaries", "fuse-t")
         add_sysincludedirs("/usr/local/include")
         add_rpathdirs("/usr/local/lib")
+        add_frameworks("CoreFoundation")
         add_deps("agentproof-guard")
     elseif is_plat("windows") then
         add_files("endpoint/platform/windows/platform.cpp", "endpoint/platform/windows/isolation.cpp",

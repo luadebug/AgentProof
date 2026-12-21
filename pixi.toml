@@ -21,10 +21,11 @@ headers = { features = ["uapi"], no-default-feature = true }
 # prebuilt binaries only: conda-forge packages from this environment and Conan Center packages that
 # `deps` downloads with --build=never (conan/). Nothing third-party is compiled from source.
 [tasks]
-build = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure"] }
-test = { cmd = "xmake test -y -j1 --output-on-failure 'agentproof/*'", depends-on = ["build"] }
-desktop = { cmd = "xmake run -y agentproof-desktop", depends-on = ["build"] }
-build-dev = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure-dev"] }
+# The xmake env is per task: pixi expands $VAR in activation.env on Unix only, task env expands it everywhere.
+build = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+test = { cmd = "xmake test -y -j1 --output-on-failure 'agentproof/*'", depends-on = ["build"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+desktop = { cmd = "xmake run -y agentproof-desktop", depends-on = ["build"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+build-dev = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure-dev"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 # Destructive agent tests run only in the disposable Terraform sandbox under build/sandbox, never in `test`.
 sandbox = 'terraform -chdir=terraform/sandbox init -input=false && terraform -chdir=terraform/sandbox apply -auto-approve -input=false'
 sandbox-destroy = "terraform -chdir=terraform/sandbox destroy -auto-approve -input=false"
@@ -35,11 +36,7 @@ omp-demo = { cmd = 'build/xmake/bin/agentproof-endpoint launch "$PIXI_PROJECT_RO
 record = { cmd = 'env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY xvfb-run -n 3 -s "-screen 0 1920x760x24 -nolisten tcp" python -I docs/media/record.py {{ scenario }} {{ profile }}', args = ["scenario", "profile"], depends-on = ["build", "sandbox"] }
 
 # The Conan cache stays inside the project, so `deps` sees only Conan Center and the pinned recipe revisions.
-# xmake keeps its global and project configuration under build/xmake too.
-[activation.env]
-CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan"
-XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global"
-XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake"
+# xmake keeps its global and project configuration under build/xmake too. Each task sets its own env (see above).
 
 [dependencies]
 # Windows needs 3.13: only from 3.13 does os.mkdir(mode=0o700) give the new directory an owner-only ACL.
@@ -102,22 +99,22 @@ python-xlib = ">=0.33,<0.34"
 zstd = ">=1.6.0,<2"
 
 [target.linux-64.tasks]
-deps = 'conan install conan --profile:all=conan/linux-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan'
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }] }
+deps = { cmd = 'conan install conan --profile:all=conan/linux-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 # Debug build with AUI's remote agent (aui.dev_extras) and the aui-remote client in build/xmake/bin.
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }] }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # FUSE-T and the macOS SDK come from the host; the compiler and its C++ library from conda-forge.
 [target.osx-64.dependencies]
 clangxx_osx-64 = "19.*"
 
 [target.osx-64.tasks]
-deps = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan'
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0" } }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0" } }
+deps = { cmd = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # xmake finds MSVC from Visual Studio Build Tools itself.
 [target.win-64.tasks]
-deps = 'conan install conan --profile:all=conan/win-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan'
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"] }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"] }
+deps = { cmd = 'conan install conan --profile:all=conan/win-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
