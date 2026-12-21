@@ -38,6 +38,25 @@ void grant(const fs::path& path, const std::wstring& sid, DWORD access, bool inh
     LocalFree(acl); LocalFree(principal); LocalFree(descriptor);
     if (applied != ERROR_SUCCESS) throw std::system_error(applied, std::system_category(), "Grant sandbox tool access");
 }
+// user32's initialisation needs the AppContainer to reach the window station and desktop it inherits,
+// otherwise loading user32 (and through it ole32, which python's _ctypes links) fails with 1114.
+void allow_desktop(PSID sid) {
+    auto add = [&](HANDLE object) {
+        if (!object) return;
+        PSECURITY_DESCRIPTOR descriptor = nullptr; PACL old = nullptr;
+        const auto error = GetSecurityInfo(object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor);
+        if (error != ERROR_SUCCESS) return;
+        EXPLICIT_ACCESSW entry{}; entry.grfAccessPermissions = GENERIC_ALL; entry.grfAccessMode = GRANT_ACCESS;
+        entry.grfInheritance = NO_INHERITANCE;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID; entry.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+        PACL acl = nullptr;
+        const auto composed = SetEntriesInAclW(1, &entry, old, &acl);
+        if (composed == ERROR_SUCCESS) SetSecurityInfo(object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
+        LocalFree(acl); LocalFree(descriptor);
+    };
+    add(GetProcessWindowStation());
+    add(GetThreadDesktop(GetCurrentThreadId()));
+}
 void readonly_profile(PSID sid) {
     PWSTR raw = nullptr; const auto name = win::sid(sid);
     const auto status = GetAppContainerFolderPath(name.c_str(), &raw);
@@ -71,6 +90,7 @@ struct Sandbox {
                                              std::to_string(static_cast<unsigned long>(status)) + ")", "");
         try {
             readonly_profile(sid);
+            allow_desktop(sid);
             job.reset(CreateJobObjectW(nullptr, nullptr)); win::check(job.valid(), "Create protected process tree");
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY |
