@@ -231,6 +231,9 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
             }
             if (old) { previous = open(target, leaf, GENERIC_READ | DELETE | READ_CONTROL); check_old(previous, *old, false); }
             if (old && next && !directory(*old) && !directory(*next)) {
+                // ReplaceFile opens the replaced and replacement files itself, so close our handles (which request
+                // DELETE access) first, or its opens fail with a sharing violation.
+                previous.reset(); prepared.reset();
                 const auto base = full(target) + L"\\";
                 win::check(ReplaceFileW((base + win::wide(leaf)).c_str(), (base + win::wide(temp)).c_str(),
                                        (base + win::wide(backup)).c_str(), 0, nullptr, nullptr), "Cannot safely publish reviewed change");
