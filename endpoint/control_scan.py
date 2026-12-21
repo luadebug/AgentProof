@@ -6,13 +6,19 @@ from itertools import chain
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import signal
 import sqlite3
 import stat
+import sys
 import tomllib
 from urllib.parse import urlsplit
+
+if sys.platform == 'win32':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import winfiles
 
 MAX_BYTES = 1024 * 1024
 _SHARED = 'Codex, omp, Pi, Cursor, OpenCode'
@@ -118,13 +124,17 @@ def _withheld(name):
             name.endswith(('.key', '.pem', '.p12', '.pfx', '.credentials.json', '.tfstate', '.tfplan')))
 
 
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIR_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
 
 
 @contextmanager
 def _directory(path):
     # O_NOFOLLOW only protects the final component of a single openat call.
     path = path.absolute()
+    if sys.platform == 'win32':
+        with winfiles.pinned(path, directory=True):
+            yield path
+        return
     fd = os.open(path.anchor, _DIR_FLAGS)
     try:
         for part in path.parts[1:]:
@@ -139,6 +149,11 @@ def _directory(path):
 
 
 def _read_at(fd, name):
+    if sys.platform == 'win32':
+        data = winfiles.read_bytes(fd / name, MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError('Файл слишком большой')
+        return data
     if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
         raise OSError('Не обычный файл')
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
@@ -254,11 +269,15 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None):
                         if rel.count('/') >= 128:
                             yield unsafe_file(root, rel, scope)
                             continue
-                        child_fd = os.open(name, _DIR_FLAGS, dir_fd=fd)
-                        try:
-                            yield from walk(child_fd, rel)
-                        finally:
-                            os.close(child_fd)
+                        if sys.platform == 'win32':
+                            with _directory(fd / name) as child_fd:
+                                yield from walk(child_fd, rel)
+                        else:
+                            child_fd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                            try:
+                                yield from walk(child_fd, rel)
+                            finally:
+                                os.close(child_fd)
                     elif classify(rel):
                         try:
                             data = _read_at(fd, name)
@@ -407,6 +426,10 @@ def _runner(command, args):
     return package[:1] + re.split(r'@|==', package[1:])[0], False
 
 
+_WINDOWS_TEMPORARY = (r'(?i)^(?:%(?:temp|tmp)%|\$env:(?:temp|tmp)|(?:%userprofile%|\$env:userprofile|~)/downloads|'
+                      r'(?:[a-z]:)?/(?:windows/temp|users/[^/]+/(?:downloads|appdata/local/temp)))(?:/|$)')
+
+
 def _mcp(config, line, rules, hits):
     if not isinstance(config, dict):
         raise ValueError('MCP')
@@ -419,14 +442,25 @@ def _mcp(config, line, rules, hits):
     args = command[1:] + args
     name = os.path.basename(executable)
     shown = _shown(shlex.join([executable, *args]))
-    if re.match(r'^(?:/tmp|/dev/shm|~/Downloads|\$HOME/Downloads|/home/[^/]+/Downloads)(?:/|$)', os.path.normpath(executable)):
+    temporary = r'^(?:/tmp|/dev/shm|~/Downloads|\$HOME/Downloads|/home/[^/]+/Downloads)(?:/|$)'
+    if sys.platform == 'win32':
+        # Configurations on Windows hold native, POSIX-style and environment-relative paths.
+        target = posixpath.normpath(executable.replace('\\', '/'))
+        temporary = re.match(temporary, target) or re.match(_WINDOWS_TEMPORARY, target)
+        name = re.sub(r'(?i)\.(?:exe|cmd|bat)$', '', name).lower()
+        native_shell = (name == 'cmd' and any(a.lower() in ('/c', '/k') for a in args)) or \
+            (name in ('powershell', 'pwsh') and any(re.fullmatch(r'(?i)-(?:c|command|encodedcommand|e|ec)', a) for a in args))
+    else:
+        temporary = re.match(temporary, os.path.normpath(executable))
+        native_shell = False
+    if temporary:
         hits['M1'] = _hit('M1', line, shown)
     package = _runner(name, args)
     if package and not package[1]:
         hits['M2'] = _hit('M2', line, shown)
     invocation = ' '.join([executable, *args])
     shell = name in ('sh', 'bash', 'zsh', 'ksh', 'dash', 'fish')
-    if (shell and any(re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', a) for a in args)) or _TEXT['T4'].search(invocation):
+    if (shell and any(re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', a) for a in args)) or native_shell or _TEXT['T4'].search(invocation):
         hits['M3'] = _hit('M3', line, shown)
     banned = rules.get('banned_packages', ())
     if (package and package[0] in banned) or name in banned:
@@ -653,6 +687,10 @@ def _pattern_limit(rules):
     def expired(*_):
         raise TimeoutError
 
+    if sys.platform == 'win32':
+        # inspect_file runs administrator patterns in a disposable worker on Windows.
+        yield
+        return
     previous = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, 1)
     try:
@@ -662,7 +700,33 @@ def _pattern_limit(rules):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _pattern_worker(channel, root, relative, data, scope, rules):
+    channel.send(None)
+    try:
+        channel.send(inspect_file(root, relative, data, scope, dict(rules, _pattern_worker=True)))
+    finally:
+        channel.close()
+
+
 def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict) -> list:
+    if sys.platform == 'win32' and rules.get('patterns') and not rules.get('_pattern_worker'):
+        import multiprocessing
+        context = multiprocessing.get_context('spawn')
+        parent, child = context.Pipe(duplex=False)
+        process = context.Process(target=_pattern_worker, args=(child, root, relative, data, scope, rules))
+        process.start()
+        child.close()
+        try:
+            if parent.poll(10) and parent.recv() is None and parent.poll(1):
+                return parent.recv()
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join()
+            parent.close()
+        family, harness = _classify(relative)
+        return [_finding(root, relative, scope, sha256(data).hexdigest(), family, harness, '',
+                         {'ADMIN_PATTERN': _hit('ADMIN_PATTERN')}, None)] if family else []
     family, harness = _classify(relative)
     if not family:
         return []

@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import ssl
@@ -21,6 +22,12 @@ import time
 import unittest
 
 ENDPOINT = Path(__file__).resolve().parents[1]
+WINDOWS = sys.platform == 'win32'
+if WINDOWS:
+    # The broker test runs with -I; the fixtures sit beside it.
+    sys.path[:0] = [str(Path(__file__).resolve().parent), str(ENDPOINT)]
+    import support
+    import winipc
 MODEL = 'qwen2.5-7b'
 HOST = 'qwen.test'
 CLIENT_ID = 'a1b2c3d4e5f6.access'
@@ -40,6 +47,42 @@ for key, value in o['constants'].items():
 real = socket.getaddrinfo
 socket.getaddrinfo = lambda host, *a, **k: real('127.0.0.1' if host == o['host'] else host, *a, **k)
 sys.exit(broker.run(sys.argv[3:]))
+'''
+# The session's own AppContainer client: one request over the broker pipe or the bridge's loopback port.
+CLIENT = '''
+import json, socket, sys, time
+from pathlib import Path
+sys.path.insert(0, '.')
+request = json.loads(sys.stdin.buffer.read())
+raw = bytes.fromhex(request['raw'])
+started = time.monotonic()
+try:
+    if 'port' in request:
+        channel = socket.create_connection(('127.0.0.1', request['port']))
+    else:
+        import winipc
+        channel = winipc.connect(Path(request['marker']))
+except OSError as error:
+    print(json.dumps({'error': getattr(error, 'winerror', None) or error.errno}))
+    sys.exit()
+with channel:
+    channel.settimeout(request['timeout'])
+    try:
+        channel.sendall(raw)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    data = b''
+    try:
+        while chunk := channel.recv(65536):
+            data += chunk
+    except ConnectionResetError:
+        pass
+print(json.dumps({'data': data.hex(), 'elapsed': time.monotonic() - started}))
+'''
+BRIDGE = '''
+import runpy, sys
+sys.argv = ['bridge.py', *{args!r}]
+runpy.run_path('bridge.py', run_name='__main__')
 '''
 
 
@@ -116,6 +159,10 @@ def start_upstream(context=None):
 
 def make_ca(root):
     openssl = shutil.which('openssl', path='/usr/bin:/bin') or shutil.which('openssl')
+    if not openssl and WINDOWS:
+        # Git for Windows ships a native (MinGW) OpenSSL CLI that does not rewrite /CN= arguments.
+        bundled = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Git/mingw64/bin/openssl.exe'
+        openssl = str(bundled) if bundled.is_file() else None
     if not openssl:
         return None
 
@@ -133,16 +180,27 @@ def make_ca(root):
     return root / 'ca.pem'
 
 
-def exchange(connect, raw, timeout=15):
-    with connect() as sock:
-        sock.settimeout(timeout)
-        try:
-            sock.sendall(raw)
-        except BrokenPipeError:
-            pass  # the broker answered and closed before reading an oversized body
-        data = b''
-        while chunk := sock.recv(65536):
-            data += chunk
+def stream(connect):
+    """A transport over a socket this process may open itself."""
+    def send(raw, timeout):
+        started = time.monotonic()
+        with connect() as sock:
+            sock.settimeout(timeout)
+            try:
+                sock.sendall(raw)
+            except BrokenPipeError:
+                pass  # the broker answered and closed before reading an oversized body
+            data = b''
+            while chunk := sock.recv(65536):
+                data += chunk
+        return data, time.monotonic() - started
+    return send
+
+
+def exchange(send, raw, timeout=15, timing=None):
+    data, elapsed = send(raw, timeout)
+    if timing is not None:
+        timing.append(elapsed)
     head, _, body = data.partition(b'\r\n\r\n')
     lines = head.decode().split('\r\n')
     headers = dict((k.lower(), v.strip()) for k, v in (line.split(':', 1) for line in lines[1:]))
@@ -188,9 +246,15 @@ class BrokerTest(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix='agentproof-broker-'))
         self.user = self.root / 'config' / 'agentproof'
         self.system = self.root / 'etc' / 'agentproof' / 'connections.json'
-        self.run_dir = self.root / 'run'
+        # On Windows the run directory names the session, whose AppContainer alone may open the pipe.
+        self.run_dir = self.root / (secrets.token_hex(16) if WINDOWS else 'run')
         self.run_dir.mkdir(mode=0o700)
         self.admin = 0
+        if WINDOWS:
+            self.container = support.Container(self.run_dir.name, self.root / 'client')
+            self.addCleanup(self.container.close)
+            for name in ('winipc.py', 'bridge.py'):
+                shutil.copyfile(ENDPOINT / name, self.container.runtime / name)
         self.constants = {}
         self.processes = []
         for server in (self.plain, self.tls):
@@ -215,6 +279,10 @@ class BrokerTest(unittest.TestCase):
         options = {'user': str(self.user), 'system': str(self.system), 'admin': self.admin,
                    'constants': self.constants, 'host': HOST}
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root)}
+        if WINDOWS:
+            # Windows Python needs SystemRoot for sockets and the system certificate store.
+            env = {'SYSTEMROOT': os.environ['SYSTEMROOT'], 'PATH': os.path.join(os.environ['SYSTEMROOT'], 'System32'),
+                   'USERPROFILE': str(self.root)}
         if trust and self.ca:
             env['SSL_CERT_FILE'] = str(self.ca)
         return [sys.executable, '-I', '-c', RUNNER, str(ENDPOINT), json.dumps(options)], env
@@ -252,6 +320,12 @@ class BrokerTest(unittest.TestCase):
                 'model': MODEL, 'auth': 'bearer'}
 
     def manage(self, profiles, mode=0o644):
+        if WINDOWS:
+            # Owned by the test account standing in for Administrators; nobody else may write it.
+            self.admin = support.account()
+            self.system.parent.mkdir(parents=True)
+            self.system.write_text(json.dumps({'profiles': profiles}))
+            return
         self.admin = os.getuid()
         self.system.parent.mkdir(parents=True)
         self.system.parent.chmod(0o755)
@@ -259,7 +333,7 @@ class BrokerTest(unittest.TestCase):
         self.system.chmod(mode)
 
     def serve(self, profile_id):
-        path = self.run_dir / 'inference.sock'
+        path = self.run_dir / ('api' if WINDOWS else 'inference.sock')
         argv, env = self.command()
         process = subprocess.Popen([*argv, 'serve', profile_id, str(path)], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -267,12 +341,56 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(process.stdout.readline(), b'{"ready":true}\n')
         return path
 
-    def unix(self, path):
+    def channel(self, path):
+        if WINDOWS:
+            return self.contained(marker=path)
+
         def connect():
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(str(path))
             return sock
-        return connect
+        return stream(connect)
+
+    def contained(self, marker=None, port=None, token=None, container=None):
+        """Send from inside the session AppContainer, as the agent does; peer checks stay real."""
+        container = container or self.container
+
+        def send(raw, timeout):
+            request = {'raw': (raw.replace(b'\r\n', b'\r\nAuthorization: Bearer ' + token.encode() + b'\r\n', 1)
+                               if token else raw).hex(), 'timeout': timeout}
+            if port is not None:
+                request['port'] = port
+            elif marker.exists():
+                shutil.copyfile(marker, container.runtime / 'api')
+                request['marker'] = 'api'
+            else:
+                request['marker'] = marker.name
+            result = container.run(CLIENT, data=json.dumps(request).encode(), timeout=timeout + 15)
+            self.assertEqual((result.returncode, result.stderr), (0, b''))
+            reply = json.loads(result.stdout)
+            if 'error' in reply:
+                raise OSError(reply['error'], 'AppContainer client could not connect')
+            return bytes.fromhex(reply['data']), reply['elapsed']
+        return send
+
+    def assert_private(self, path, mode):
+        if WINDOWS:
+            support.private_acl(self, path)
+        else:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+
+    def broaden(self, path, rights):
+        """Give everyone access: chmod on POSIX, an Everyone grant on NTFS."""
+        if WINDOWS:
+            support.acl(path, 'S-1-1-0', rights)
+        else:
+            path.chmod({'R': 0o644, 'RX': 0o755, 'M': 0o666}[rights])
+
+    def restrict(self, path, mode):
+        if WINDOWS:
+            support.revoke(path, 'S-1-1-0')
+        else:
+            path.chmod(mode)
 
     # Configuration
 
@@ -280,9 +398,9 @@ class BrokerTest(unittest.TestCase):
         self.require_tls()
         entry = self.cloudflare() | {'clientId': CLIENT_ID, 'clientSecret': CLIENT_SECRET}
         self.assertEqual(self.ok('configure', stdin=entry), {'id': 'office'})
-        self.assertEqual(stat.S_IMODE(self.user.stat().st_mode), 0o700)
+        self.assert_private(self.user, 0o700)
         for name in ('connections.json', 'office.credentials.json'):
-            self.assertEqual(stat.S_IMODE((self.user / name).stat().st_mode), 0o600)
+            self.assert_private(self.user / name, 0o600)
         saved = json.loads((self.user / 'office.credentials.json').read_text())
         self.assertEqual(saved, {'host': HOST, 'port': self.tls.server_port, 'auth': 'cloudflare',
                                  'clientId': CLIENT_ID, 'clientSecret': CLIENT_SECRET})
@@ -320,10 +438,11 @@ class BrokerTest(unittest.TestCase):
 
     def test_user_config_permissions_enforced(self):
         self.ok('configure', stdin=self.local())
-        (self.user / 'connections.json').chmod(0o644)
+        self.broaden(self.user / 'connections.json', 'R')
         self.fails('connections')
-        (self.user / 'connections.json').chmod(0o600)
-        self.user.chmod(0o755)
+        self.restrict(self.user / 'connections.json', 0o600)
+        self.ok('connections')
+        self.broaden(self.user, 'RX')
         self.fails('connections')
 
     def test_managed_allowlist_is_mandatory(self):
@@ -342,9 +461,9 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.ok('probe', stdin=self.cloudflare() | creds), {'models': [MODEL, 'other']})
         self.ok('configure', stdin=self.cloudflare() | creds)
         self.assertEqual(self.ok('probe', 'office'), {'models': [MODEL, 'other']})
-        self.assertEqual(stat.S_IMODE((self.user / 'office.credentials.json').stat().st_mode), 0o600)
+        self.assert_private(self.user / 'office.credentials.json', 0o600)
         # A writable policy is fatal, never a fallback to user profiles.
-        self.system.chmod(0o666)
+        self.broaden(self.system, 'M')
         self.fails('connections')
 
     # Probe and TLS
@@ -377,15 +496,31 @@ class BrokerTest(unittest.TestCase):
     def test_streaming_passthrough_strips_client_headers(self):
         self.ok('configure', stdin=self.local())
         path = self.serve('lab')
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        status, _, body = exchange(self.unix(path), GET_MODELS)
+        self.assert_private(path, 0o600)
+        status, _, body = exchange(self.channel(path), GET_MODELS)
         self.assertEqual((status, json.loads(body)['data']), (200, [{'object': 'model', 'id': MODEL}]))
         self.assertEqual(self.plain.log, [])  # answered by the broker itself
+        if WINDOWS:
+            # Peer credentials: an ordinary process of the same user gets no answer at all, and another
+            # session's AppContainer cannot even open the pipe.
+            with winipc.connect(path) as pipe:
+                try:
+                    pipe.sendall(GET_MODELS)
+                except BrokenPipeError:
+                    pass
+                self.assertEqual(pipe.recv(65536), b'')
+            other = support.Container(secrets.token_hex(16), self.root / 'other')
+            self.addCleanup(other.close)
+            shutil.copyfile(ENDPOINT / 'winipc.py', other.runtime / 'winipc.py')
+            with self.assertRaises(OSError) as refused:
+                exchange(self.contained(marker=path, container=other), GET_MODELS)
+            self.assertEqual(refused.exception.errno, 5)  # ERROR_ACCESS_DENIED from the pipe DACL
+            self.assertEqual(self.plain.log, [])
         request = chat(preserve_thinking=True, chat_template_kwargs={'preserve_thinking': True},
                        enable_thinking=False, max_completion_tokens=256)
         extra = (b'Authorization: Bearer none\r\nCookie: a=b\r\nX-Forwarded-For: 1.2.3.4\r\n'
                  b'Accept-Encoding: gzip, br\r\nx-session-id: abc\r\n')
-        status, headers, body = exchange(self.unix(path), post(request, extra))
+        status, headers, body = exchange(self.channel(path), post(request, extra))
         self.assertEqual((status, headers['content-type']), (200, 'text/event-stream'))
         events = [e for e in body.split(b'\n\n') if e]
         self.assertEqual(events[0], b': loading')
@@ -405,7 +540,7 @@ class BrokerTest(unittest.TestCase):
         self.require_tls()
         self.ok('configure', stdin=self.bearer() | {'token': TOKEN})
         path = self.serve('lan')
-        status, _, body = exchange(self.unix(path), post(chat(stream=False)))
+        status, _, body = exchange(self.channel(path), post(chat(stream=False)))
         self.assertEqual((status, json.loads(body)['choices'][0]['message']['content']), (200, 'hi'))
         self.assertEqual(self.tls.log[-1]['headers']['authorization'], 'Bearer ' + TOKEN)
 
@@ -430,12 +565,12 @@ class BrokerTest(unittest.TestCase):
         ]
         for raw in rejected:
             with self.subTest(raw=raw[:60]):
-                status, headers, body = exchange(self.unix(path), raw)
+                status, headers, body = exchange(self.channel(path), raw)
                 self.assertEqual((status, headers['x-should-retry']), (403, 'false'))
                 self.assertEqual(json.loads(body)['error']['type'], 'invalid_request')
         self.assertEqual(self.plain.log, [])
         # Rejections are local and do not take the connection offline.
-        status, _, _ = exchange(self.unix(path), post(chat()))
+        status, _, _ = exchange(self.channel(path), post(chat()))
         self.assertEqual(status, 200)
 
     def test_credential_material_never_leaves(self):
@@ -450,11 +585,11 @@ class BrokerTest(unittest.TestCase):
         }
         for kind, text in leaks.items():
             with self.subTest(kind=kind):
-                status, _, body = exchange(self.unix(path), post(chat('see this: ' + text)))
+                status, _, body = exchange(self.channel(path), post(chat('see this: ' + text)))
                 error = json.loads(body)['error']
                 self.assertEqual((status, error['type']), (403, 'credential_blocked'))
                 self.assertIn(kind, error['message'])
-        status, _, body = exchange(self.unix(path), post(chat('my key is ' + TOKEN)))
+        status, _, body = exchange(self.channel(path), post(chat('my key is ' + TOKEN)))
         self.assertEqual(status, 403)
         self.assertNotIn(TOKEN.encode(), body)
         # Tool results are scanned like any other message.
@@ -462,22 +597,22 @@ class BrokerTest(unittest.TestCase):
         tool['messages'] += [{'role': 'assistant', 'content': '', 'tool_calls': [
             {'id': 'c1', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"command":"cat k"}'}}]},
             {'role': 'tool', 'tool_call_id': 'c1', 'content': leaks['private key']}]
-        self.assertEqual(exchange(self.unix(path), post(tool))[0], 403)
+        self.assertEqual(exchange(self.channel(path), post(tool))[0], 403)
         self.assertEqual(self.tls.log, [])
         # Ordinary code that merely talks about tokens and passwords is not blocked.
-        status, _, _ = exchange(self.unix(path), post(chat('token = get_token()\npassword: str = ""')))
+        status, _, _ = exchange(self.channel(path), post(chat('token = get_token()\npassword: str = ""')))
         self.assertEqual(status, 200)
 
     def assert_latched(self, path, raw=None):
         raw = raw or post(chat())
-        status, headers, body = exchange(self.unix(path), raw)
+        status, headers, body = exchange(self.channel(path), raw)
         self.assertEqual((status, headers['x-should-retry']), (403, 'false'))
         marker = Path(str(path) + '.offline')
-        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assert_private(marker, 0o600)
         upstream = self.plain.log[:]
-        started = time.monotonic()
-        status, headers, body = exchange(self.unix(path), post(chat()))
-        self.assertLess(time.monotonic() - started, 1)
+        timing = []
+        status, headers, body = exchange(self.channel(path), post(chat()), timing=timing)
+        self.assertLess(timing[0], 1)
         self.assertEqual((status, json.loads(body)['error']['message']), (403, 'Inference offline'))
         self.assertEqual(self.plain.log, upstream)
 
@@ -487,7 +622,7 @@ class BrokerTest(unittest.TestCase):
         self.plain.mode = 'unauthorized'
         self.assert_latched(path)
         self.plain.mode = 'ok'
-        self.assertEqual(exchange(self.unix(path), post(chat()))[0], 403)
+        self.assertEqual(exchange(self.channel(path), post(chat()))[0], 403)
 
     def test_redirect_is_not_followed(self):
         self.ok('configure', stdin=self.local())
@@ -507,7 +642,7 @@ class BrokerTest(unittest.TestCase):
         self.ok('configure', stdin=self.local())
         path = self.serve('lab')
         self.plain.mode = 'large'
-        status, _, body = exchange(self.unix(path), post(chat()))
+        status, _, body = exchange(self.channel(path), post(chat()))
         self.assertEqual(status, 200)
         self.assertIn(b'"type":"connection_error"', body.split(b'\n\n')[-2])
         self.assertTrue(Path(str(path) + '.offline').exists())
@@ -518,13 +653,26 @@ class BrokerTest(unittest.TestCase):
 
     def test_socket_directory_must_be_private(self):
         self.ok('configure', stdin=self.local())
-        self.run_dir.chmod(0o755)
-        self.fails('serve', 'lab', str(self.run_dir / 'inference.sock'))
+        self.broaden(self.run_dir, 'RX')
+        self.fails('serve', 'lab', str(self.run_dir / ('api' if WINDOWS else 'inference.sock')))
         self.fails('serve', 'lab', 'relative.sock')
 
     # Bridge
 
     def bridge(self, socket_path):
+        if WINDOWS:
+            # The bridge runs in the session AppContainer on a random authenticated loopback port.
+            token = secrets.token_hex(32)
+            if socket_path.exists():
+                shutil.copyfile(socket_path, self.container.runtime / 'api')
+            marker = 'api' if socket_path.exists() else socket_path.name
+            process = self.container.start(BRIDGE.format(args=[marker, '0', token]))
+            self.processes.append(process)
+            line = process.readline()
+            self.assertTrue(line.startswith(b'B'), line)
+            port = int(line[1:])
+            self.bridge_port = port
+            return self.contained(port=port, token=token)
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
@@ -533,11 +681,17 @@ class BrokerTest(unittest.TestCase):
                                    env={'PATH': '/usr/bin:/bin'})
         self.processes.append(process)
         self.assertEqual(process.stdout.read(1), b'B')
-        return lambda: socket.create_connection(('127.0.0.1', port))
+        return stream(lambda: socket.create_connection(('127.0.0.1', port)))
 
     def test_bridge_relays_to_broker(self):
         self.ok('configure', stdin=self.local())
         connect = self.bridge(self.serve('lab'))
+        if WINDOWS:
+            # Host loopback is shared: requests without the session token never reach the broker.
+            for token in (None, 'wrong'):
+                status, headers, body = exchange(self.contained(port=self.bridge_port, token=token), GET_MODELS)
+                self.assertEqual((status, json.loads(body)['error']['message']), (403, 'Inference offline'))
+            self.assertEqual(self.plain.log, [])
         status, _, body = exchange(connect, GET_MODELS)
         self.assertEqual((status, json.loads(body)['data'][0]['id']), (200, MODEL))
         status, _, body = exchange(connect, post(chat()))
@@ -548,13 +702,13 @@ class BrokerTest(unittest.TestCase):
 
     def test_bridge_answers_when_broker_is_gone(self):
         connect = self.bridge(self.run_dir / 'missing.sock')
-        started = time.monotonic()
+        timing = []
         for _ in range(20):
-            status, headers, body = exchange(connect, post(chat()))
+            status, headers, body = exchange(connect, post(chat()), timing=timing)
             self.assertEqual((status, headers['x-should-retry']), (403, 'false'))
             self.assertEqual(int(headers['content-length']), len(body))
             self.assertEqual(json.loads(body)['error']['message'], 'Inference offline')
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(sum(timing), 2)
 
 
 if __name__ == '__main__':

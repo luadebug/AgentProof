@@ -1,6 +1,5 @@
 """Trusted, single-session inference boundary. Never mount this file or its config in the workspace."""
 import contextlib
-import fcntl
 import http.client
 import ipaddress
 import json
@@ -16,10 +15,19 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 
-SYSTEM = Path('/etc/agentproof/connections.json')
-ADMIN_UID = 0
-USER = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'agentproof'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locations
+if sys.platform == 'win32':
+    import winfiles
+    import winipc
+else:
+    import fcntl
+
+SYSTEM = locations.SYSTEM / 'connections.json'
+ADMIN_UID = 'S-1-5-32-544' if sys.platform == 'win32' else 0
+USER = locations.user_config()
 PROFILE_KEYS = {'id', 'name', 'host', 'port', 'model', 'auth'}
 CREDENTIALS = {'cloudflare': {'clientId', 'clientSecret'}, 'bearer': {'token'}, 'local': set()}
 MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}')
@@ -89,6 +97,10 @@ def encode(obj):
 
 
 def secure_dir(path, managed=False):
+    if sys.platform == 'win32':
+        require(winfiles.secure(path, ADMIN_UID if managed else locations.account(), managed, directory=True),
+                'Проверьте владельца и права каталога AgentProof.')
+        return
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == (ADMIN_UID if managed else os.getuid())
             and (not info.st_mode & 0o022 if managed else stat.S_IMODE(info.st_mode) == 0o700),
@@ -97,6 +109,15 @@ def secure_dir(path, managed=False):
 
 def user_dir(create=False):
     require(USER.is_absolute())
+    if sys.platform == 'win32':
+        for ancestor in (USER, *USER.parents):
+            require(not os.path.lexists(ancestor / '.git'), 'Настройки нельзя хранить в репозитории.')
+        if create:
+            if not USER.exists():
+                USER.mkdir(parents=True)
+                winfiles.private(USER)
+        secure_dir(USER)
+        return
     parent = USER.parent.resolve()
     for ancestor in (USER, parent, *parent.parents):
         require(not os.path.lexists(ancestor / '.git'), 'Настройки нельзя хранить в репозитории.')
@@ -113,6 +134,12 @@ def user_dir(create=False):
 
 
 def read_json(path, managed=False):
+    if sys.platform == 'win32':
+        require(winfiles.secure(path, ADMIN_UID if managed else locations.account(), managed),
+                'Проверьте владельца и права файла настроек.')
+        data = winfiles.read_bytes(path, MAX_BODY + 1)
+        require(len(data) <= MAX_BODY)
+        return parse(data)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(fd)
@@ -130,6 +157,8 @@ def save(path, obj):
     require(len(data) <= MAX_BODY)
     fd, tmp = tempfile.mkstemp(dir=USER)
     try:
+        if sys.platform == 'win32':
+            winfiles.private(tmp)
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
             f.flush()
@@ -233,13 +262,25 @@ def read_entry(discovery=False):
     return profile, entry
 
 
+@contextlib.contextmanager
+def configuration_lock():
+    if sys.platform == 'win32':
+        with winfiles.lock(USER):
+            yield
+        return
+    fd = os.open(USER, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def configure():
     profile, entry = read_entry()
     key = profile['id']
     user_dir(create=True)
-    fd = os.open(USER, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with configuration_lock():
         managed, entries = profiles()
         require(not managed or entries.get(key) == profile, 'Профиль не разрешён администратором.')
         credentials(profile, entry, persist=True)
@@ -248,8 +289,6 @@ def configure():
             save(USER / 'connections.json', {'profiles': list(entries.values())})
         if profile['auth'] == 'local':
             (USER / (key + '.credentials.json')).unlink(missing_ok=True)
-    finally:
-        os.close(fd)
     return {'id': key}
 
 
@@ -353,8 +392,29 @@ def chat(data, model, secrets):
 
 
 @contextlib.contextmanager
-def deadline(seconds):
+def deadline(seconds, connection=None):
     # Socket timeouts alone do not bound DNS resolution or a slow trickle of bytes.
+    if sys.platform == 'win32':
+        expired = threading.Event()
+        def cancel():
+            expired.set()
+            target = getattr(connection, '_deadline_socket', None) or getattr(connection, 'sock', None) or connection
+            if target is not None:
+                with contextlib.suppress(OSError, AttributeError):
+                    target.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    target.close()
+        timer = threading.Timer(seconds, cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+            if expired.is_set():
+                raise TimeoutError
+        finally:
+            timer.cancel()
+            timer.join()
+        return
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
@@ -383,8 +443,12 @@ def upstream(profile, access, body=None, stream=False):
         else:
             headers['CF-Access-Client-Id'] = access['clientId']
             headers['CF-Access-Client-Secret'] = access['clientSecret']
-    with deadline(timeout), contextlib.closing(conn):
+    if sys.platform == 'win32':
+        conn._create_connection = winipc.tcp_connection
+    with deadline(timeout, conn), contextlib.closing(conn):
         conn.request('GET' if body is None else 'POST', MODELS if body is None else CHAT, body, headers)
+        if sys.platform == 'win32':
+            conn._deadline_socket = conn.sock
         with conn.getresponse() as response:
             require(response.status == 200 and response.headers.get_content_type() == headers['Accept'])
             require(response.getheader('Content-Encoding', 'identity') == 'identity')
@@ -503,7 +567,7 @@ class Handler(socketserver.StreamRequestHandler):
         model = server.profile['model']
         secrets = server.access.values()
         try:
-            with deadline(10):
+            with deadline(10, self.connection):
                 data = request(self.rfile)
                 if server.offline:
                     self.reply({'error': {'message': 'Inference offline'}}, b'403 Offline')
@@ -544,10 +608,20 @@ class Handler(socketserver.StreamRequestHandler):
                 self.reply({'error': {'message': 'Inference offline'}}, b'403 Offline')
 
 
-class Broker(socketserver.UnixStreamServer):
+class Broker(winipc.PipeServer if sys.platform == 'win32' else socketserver.UnixStreamServer):
     # Serial by design: no second request can race a failed generation.
     def verify_request(self, client, address):
-        _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if sys.platform == 'win32':
+            return client.verify(self.owner, self.package)
+        if sys.platform == 'darwin':
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            uid_value, gid_value = ctypes.c_uint(), ctypes.c_uint()
+            if libc.getpeereid(client.fileno(), ctypes.byref(uid_value), ctypes.byref(gid_value)):
+                return False
+            uid = uid_value.value
+        else:
+            _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         return uid == os.getuid()
 
     def handle_error(self, client, address):
@@ -559,11 +633,25 @@ def serve(profile, access, path):
     require(path.is_absolute())
     secure_dir(path.parent)
     marker = Path(str(path) + '.offline')
+    if sys.platform == 'win32':
+        if path.exists():
+            path.unlink()
+        with Broker(path, Handler) as server:
+            marker.unlink(missing_ok=True)
+            server.marker, server.offline = marker, False
+            server.profile, server.access = profile, access
+            print('{"ready":true}', flush=True)
+            server.serve_forever()
+        return
     if os.path.lexists(path):
         info = path.lstat()
         require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid())
         path.unlink()
-    with Broker(str(path), Handler) as server:
+    address = str(path)
+    if sys.platform == 'darwin':
+        os.chdir(path.parent)
+        address = path.name
+    with Broker(address, Handler) as server:
         path.chmod(0o600)
         marker.unlink(missing_ok=True)
         server.marker = marker
@@ -599,9 +687,10 @@ def main(args):
 
 def run(args):
     os.umask(0o077)
-    os.closerange(3, os.sysconf('SC_OPEN_MAX'))
+    if sys.platform != 'win32':
+        os.closerange(3, os.sysconf('SC_OPEN_MAX'))
+        signal.signal(signal.SIGALRM, timed_out)
     os.environ.pop('SSLKEYLOGFILE', None)
-    signal.signal(signal.SIGALRM, timed_out)
     try:
         result = main(args)
     except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:

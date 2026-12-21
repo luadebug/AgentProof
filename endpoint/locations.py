@@ -61,7 +61,8 @@ if sys.platform == 'win32':
         """The employee recorded in events: the user SID, as the endpoint records it."""
         return _ACCOUNT
 else:
-    SYSTEM = Path('/etc/agentproof')
+    # Root-owned on both: the employee cannot write the administrator's rules.
+    SYSTEM = Path('/Library/Application Support/AgentProof' if sys.platform == 'darwin' else '/etc/agentproof')
 
     def user_config():
         return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'agentproof'

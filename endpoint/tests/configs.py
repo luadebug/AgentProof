@@ -13,21 +13,26 @@ import unittest
 HELPER = Path(__file__).resolve().parents[1] / 'configs.py'
 sys.path.insert(0, str(HELPER.parent))
 import configs
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import support
 
 
 class ConfigDecisions(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.home = Path(work.name)
+        self.home = Path(work.name).resolve()
         self.root = self.home / 'project'
         self.state = self.home / 'state'
         self.root.mkdir()
         self.state.mkdir(mode=0o700)
 
     def cli(self, *args, fail=False):
+        env = dict(os.environ, HOME=str(self.home))
+        if sys.platform == 'win32':
+            env['USERPROFILE'] = str(self.home)  # Path.home() on Windows
         result = subprocess.run([sys.executable, '-I', HELPER, self.state, *args], capture_output=True,
-                                env=dict(os.environ, HOME=str(self.home)), text=True, timeout=8)
+                                env=env, text=True, timeout=8)
         self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -52,7 +57,7 @@ class ConfigDecisions(unittest.TestCase):
         self.cli('quarantine', third['id'], fail=True)
         self.assertEqual(path.read_text(), 'Changed during review')
         events = self.cli('events')['events']
-        self.assertTrue(any(e['action'] == 'trust' and e['employee'] == os.getuid() and
+        self.assertTrue(any(e['action'] == 'trust' and e['employee'] == support.account() and
                             e['sha256'] == first['sha256'] for e in events))
 
     def test_host_baseline_skips_extensions_and_hooks(self):
@@ -73,7 +78,7 @@ class ConfigDecisions(unittest.TestCase):
 
     def test_json_and_toml_remove_only_selected_server(self):
         # Use a private process inventory. A developer may be running any of these agents.
-        self.enterContext(patch.object(configs.storage, 'PROC', self.home))
+        self.enterContext(patch.object(configs.storage, 'process_names', return_value=[]))
         for relative, content, parse, key in [
             ('.mcp.json', '{"mcpServers":{"bad":{"command":"/tmp/unsafe"},"safe":{"command":"ok"}}}',
              json.loads, 'mcpServers'),
@@ -105,10 +110,7 @@ class ConfigDecisions(unittest.TestCase):
         raw = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}'
         path.write_text(raw)
         hit, = self.scan()
-        proc = self.home / '1234'
-        proc.mkdir()
-        (proc / 'comm').write_text('claude\n')
-        with patch.object(configs.storage, 'PROC', self.home):
+        with patch.object(configs.storage, 'process_names', return_value=['claude']):
             with self.assertRaisesRegex(ValueError, 'Закройте claude'):
                 configs.run(self.state, 'quarantine', hit['id'])
         self.assertEqual(path.read_text(), raw)

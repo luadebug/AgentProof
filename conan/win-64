@@ -1,0 +1,13 @@
+# Conan Center's Windows x64 binaries (MSVC 19.4x, dynamic release CRT, the runtime xmake.lua selects).
+[settings]
+os=Windows
+arch=x86_64
+build_type=Release
+compiler=msvc
+compiler.version=194
+compiler.runtime=dynamic
+compiler.runtime_type=Release
+compiler.cppstd=17
+
+[options]
+*:shared=False

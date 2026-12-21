@@ -3,15 +3,42 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locations
+
 KNOWN = {'omp', 'claude', 'codex', 'aider', 'opencode', 'gemini', 'pi', 'copilot'}
 
 
 def inventory(storage):
-    policy = Path('/etc/agentproof/prohibited-agents.json')
-    prohibited = set(json.loads(policy.read_text())) if policy.exists() else set()
+    policy = locations.SYSTEM / 'prohibited-agents.json'
+    prohibited = set(json.loads(policy.read_text(encoding='utf-8'))) if policy.exists() else set()
+    if sys.platform == 'win32':
+        import winipc
+        import winprocess
+        packages = set()
+        for file in storage.glob('[0-9a-f]' * 32 + '/session.json'):
+            record = json.loads(file.read_text(encoding='utf-8'))
+            if record['state'] in ('running', 'intervention'):
+                packages.add(winipc.profile_sid(file.parent.name))
+        return [{'name': process['name'], 'pid': process['pid'],
+                 'status': 'prohibited' if process['name'] in prohibited else
+                           'protected' if process['package'] in packages else 'unprotected'}
+                for process in winprocess.processes() if process['name'] in KNOWN | prohibited]
+    if sys.platform == 'darwin':
+        import subprocess
+        output = subprocess.check_output(['/bin/ps', '-axo', 'pid=,comm='], text=True)
+        result = []
+        for line in output.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                name = Path(parts[1]).name.lower()
+                if name in KNOWN | prohibited:
+                    result.append({'name': name, 'pid': int(parts[0]),
+                                   'status': 'prohibited' if name in prohibited else 'unprotected'})
+        return result
     active = set()
     for file in storage.glob('[0-9a-f]' * 32 + '/session.json'):
-        session = json.loads(file.read_text())
+        session = json.loads(file.read_text(encoding='utf-8'))
         if session['state'] == 'running' and session.get('profile'):
             try:
                 info = (file.parent / 'api').stat()

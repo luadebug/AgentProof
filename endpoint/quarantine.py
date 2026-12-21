@@ -8,6 +8,8 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import subprocess
+import sys
 import tomllib
 
 from control_scan import MAX_BYTES
@@ -58,15 +60,28 @@ def without_entry(data, pointer, toml):
     return result.encode()
 
 
+def process_names():
+    if sys.platform == 'win32':
+        import winprocess
+        return [process['name'] for process in winprocess.processes()]
+    if sys.platform == 'darwin':
+        # ps asks libproc for executable names, never prompts or environment variables.
+        output = subprocess.check_output(['/bin/ps', '-axo', 'comm='], text=True)
+        return [Path(executable.strip()).name.lower() for executable in output.splitlines()]
+    names = []
+    for proc in PROC.glob('[0-9]*'):
+        try:
+            names.append((proc / 'comm').read_text().strip().lower())
+        except (OSError, UnicodeError):
+            continue
+    return names
+
+
 def idle(harness):
     names = {'claude': 'claude', 'codex': 'codex', 'cursor': 'cursor', 'gemini': 'gemini',
              'omp': 'omp', 'opencode': 'opencode', 'vs code': 'code', 'vscode': 'code'}
     check = {v for k, v in names.items() if k in harness.lower()}
-    for proc in PROC.glob('[0-9]*'):
-        try:
-            name = (proc / 'comm').read_text().strip().lower()
-        except (OSError, UnicodeError):
-            continue
+    for name in process_names():
         if name in check:
             raise ValueError(f'Закройте {name} и повторите операцию.')
 
@@ -103,7 +118,9 @@ def rename(src, name, dst, target, exchange=False):
     # Never overwrite a file created after the conflict check. RENAME_EXCHANGE lets
     # us check the displaced inode before we commit an in-place config edit.
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(src, os.fsencode(name), dst, os.fsencode(target), 2 if exchange else 1):
+    operation = libc.renameatx_np if sys.platform == 'darwin' else libc.renameat2
+    flags = (2 if exchange else 4) if sys.platform == 'darwin' else (2 if exchange else 1)
+    if operation(src, os.fsencode(name), dst, os.fsencode(target), flags):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
 
@@ -139,6 +156,9 @@ def target(finding):
 
 
 def quarantine(vault, hit):
+    if sys.platform == 'win32':
+        import winquarantine
+        return winquarantine.quarantine(vault, hit)
     file = Path(hit['path'])
     path = target(hit)
     if not hit['sha256']:
@@ -187,6 +207,9 @@ def save(path, data):
 
 
 def restore(vault, item):
+    if sys.platform == 'win32':
+        import winquarantine
+        return winquarantine.restore(vault, item)
     path = Path(item['original'])
     backup = vault / item['id'] / 'original'
     with parent(path) as fd, parent(backup) as src:

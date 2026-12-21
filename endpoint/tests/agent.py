@@ -4,7 +4,6 @@ The "agent" is a shell script run through the same supervisor, sandbox and inter
 as omp, so every check is deterministic and needs neither a GPU nor a network. The observer stays
 outside the protected process tree and answers interventions the way the desktop does.
 """
-import ctypes
 import hashlib
 import http.server
 import json
@@ -20,23 +19,10 @@ import unittest
 BIN = Path(sys.argv.pop(1)).resolve()
 GIT = ['git', '-c', 'user.email=dev@example.test', '-c', 'user.name=Developer', '-c', 'init.defaultBranch=main']
 FILES = 30
-
-
-def system_policy(layer):
-    """Show LAYER/agentproof/policy.json as the administrator's policy to this process alone."""
-    def setup():
-        libc = ctypes.CDLL(None, use_errno=True)
-        uid, gid = os.getuid(), os.getgid()
-        if libc.unshare(0x10000000 | 0x20000):  # CLONE_NEWUSER | CLONE_NEWNS
-            raise OSError(ctypes.get_errno(), 'unshare')
-        Path('/proc/self/setgroups').write_text('deny')
-        Path('/proc/self/uid_map').write_text(f'{uid} {uid} 1')
-        Path('/proc/self/gid_map').write_text(f'{gid} {gid} 1')
-        if libc.mount(None, b'/', None, 0x40000 | 0x4000, None):  # MS_PRIVATE | MS_REC
-            raise OSError(ctypes.get_errno(), 'private mounts')
-        if libc.mount(b'overlay', b'/etc', b'overlay', 1, f'lowerdir={layer}:/etc'.encode()):  # MS_RDONLY
-            raise OSError(ctypes.get_errno(), 'administrator policy')
-    return setup
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from support import Administrator
+BASH = '/bin/bash' if sys.platform == 'darwin' else '/usr/bin/bash'
+SH = '/bin/sh' if sys.platform == 'darwin' else '/usr/bin/sh'
 
 
 def observe(root):
@@ -78,7 +64,7 @@ class AgentSessionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        self.home = Path(tmp.name).resolve()
         config = self.home / 'config'
         config.mkdir(mode=0o700)
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.home / 'state'), XDG_CONFIG_HOME=str(config))
@@ -90,6 +76,7 @@ class AgentSessionTests(unittest.TestCase):
         self.outside = self.home / 'outside'
         self.outside.write_text('keep me')
         self.setup = None
+        self.admin = None
 
     # --- helpers ---
 
@@ -105,7 +92,7 @@ class AgentSessionTests(unittest.TestCase):
         subprocess.run([*GIT, 'commit', '-qm', 'initial'], cwd=self.project, check=True)
 
     def create(self, script, profile='-'):
-        return self.cli('create', self.project, profile, '/usr/bin/bash', '-c', script)
+        return self.cli('create', self.project, profile, BASH, '-c', script)
 
     def attach(self, session):
         proc = subprocess.Popen([BIN, 'attach', session['id']], env=self.env, stdin=subprocess.DEVNULL,
@@ -158,10 +145,11 @@ class AgentSessionTests(unittest.TestCase):
         return [e for e in self.cli('events') if e['session'] == session['id'] and e['action'] == action]
 
     def administrator(self, rules):
-        layer = self.home / 'etc'
-        (layer / 'agentproof').mkdir(parents=True, exist_ok=True)
-        (layer / 'agentproof/policy.json').write_text(json.dumps(rules))
-        self.setup = system_policy(layer)
+        if self.admin is None:
+            self.admin = Administrator(self.home)
+            self.addCleanup(self.admin.cleanup)
+        self.admin.write('policy.json', rules)
+        self.setup = self.admin.preexec
 
     def toolbox(self):
         """~/bin with a script, and a link from it into a package installed elsewhere."""
@@ -172,7 +160,8 @@ class AgentSessionTests(unittest.TestCase):
         package = self.home / 'vendor/node_modules/greeter'
         (package / 'bin').mkdir(parents=True)
         # Like an npm shim, it finds its package through its real path, not the link.
-        (package / 'bin/greet').write_text('#!/bin/sh\ncat "$(dirname "$(readlink -f "$0")")/../message.txt"\n')
+        resolve = 'python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$0"' if sys.platform == 'darwin' else 'readlink -f "$0"'
+        (package / 'bin/greet').write_text('#!/bin/sh\ncat "$(dirname "$(' + resolve + ')")/../message.txt"\n')
         (package / 'message.txt').write_text('greeted\n')
         for script in (tools / 'hello', package / 'bin/greet'):
             script.chmod(0o755)
@@ -258,8 +247,7 @@ class AgentSessionTests(unittest.TestCase):
         self.administrator({})
         hit, = self.cli('configs', 'inspect', self.project, name, '-', stdin=text)['findings']
         approval = {key: hit[key] for key in ('root', 'path', 'family', 'sha256', 'entry', 'rules')}
-        allowlist = self.home / 'etc/agentproof/approved-configs.json'
-        allowlist.write_text(json.dumps([approval]))
+        allowlist = self.admin.write('approved-configs.json', [approval])
         doc, prompts, _ = self.session(f'printf "{text}" > {name}')
         self.assertFalse(prompts)
         change, = doc['changes']
@@ -348,6 +336,8 @@ class AgentSessionTests(unittest.TestCase):
             git log --oneline | wc -l
             sed -i s/original/edited/ sub/f1.txt sub/f2.txt
         '''
+        if sys.platform == 'darwin':
+            script = script.replace('sed -i s/original/edited/', 'sed -i "" s/original/edited/')
         doc, prompts, output = self.session(script)
         self.assertEqual(prompts, [])
         self.assertIn('changed', output)
@@ -459,7 +449,7 @@ class AgentSessionTests(unittest.TestCase):
             rm -f big "$HOME/cache"
             echo small > after.txt && echo writable-again
         ''')
-        self.assertIn('Disk quota exceeded', output)
+        self.assertIn(os.strerror(__import__('errno').EDQUOT), output)
         self.assertIn('quota-hit', output)
         self.assertIn('home-quota-hit', output)
         self.assertIn('writable-again', output)
@@ -530,7 +520,7 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual({c['path'] for c in doc['changes']}, {'made.txt'})
         self.assertFalse((tools / 'written').exists())
         # The non-interactive sandbox lends the same tools.
-        offline = self.cli('start', self.project, '/usr/bin/sh', '-c', 'hello > out.txt && greet > greeting.txt')
+        offline = self.cli('start', self.project, SH, '-c', 'hello > out.txt && greet > greeting.txt')
         deadline = time.monotonic() + 25
         while offline['state'] in ('starting', 'running') and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -562,6 +552,37 @@ class AgentSessionTests(unittest.TestCase):
     # --- network, disk, escape, processes ---
 
     def test_network_is_limited_to_loopback(self):
+        if sys.platform == 'darwin':
+            # No netns on macOS: even host loopback is denied except the private bridge endpoint.
+            host = Upstream()
+            self.addCleanup(host.stop)
+            port = host.server_address[1]
+            script = f'''python3 - <<'EOF'
+import errno, socket
+for host, port in [('1.1.1.1', 443), ('192.168.1.1', 443), ('10.0.0.1', 443), ('127.0.0.1', {port})]:
+    try:
+        socket.create_connection((host, port), timeout=2)
+        print('connected')
+    except OSError as e:
+        print('refused', errno.errorcode[e.errno])
+for family in (socket.AF_ROUTE, socket.AF_SYSTEM):
+    try:
+        socket.socket(family, socket.SOCK_RAW)
+        print('opened-family')
+    except OSError as e:
+        print('family-refused', errno.errorcode[e.errno])
+try:
+    socket.getaddrinfo('example.com', 443)
+    print('resolved')
+except OSError:
+    print('no-dns')
+EOF'''
+            _, _, output = self.session(script)
+            self.assertEqual(output.count('refused EPERM'), 6, output)
+            self.assertIn('no-dns', output)
+            self.assertNotIn('connected', output)
+            self.assertNotIn('opened-family', output)
+            return
         script = '''python3 - <<'EOF'
 import errno, socket
 for family, kind in ((socket.AF_NETLINK, socket.SOCK_RAW), (socket.AF_PACKET, socket.SOCK_RAW)):
@@ -619,10 +640,27 @@ EOF'''
     def test_child_processes_end_with_the_session(self):
         tag = f'3{int.from_bytes(os.urandom(3), "big"):08d}'
         script = f'setsid sleep {tag}1 & nohup sleep {tag}2 >/dev/null 2>&1 & disown -a; echo spawned'
+        if sys.platform == 'darwin':
+            script = f'''python3 - <<'EOF'
+import os, subprocess
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    if os.fork() == 0:
+        os.execl('/bin/sleep', 'sleep', '{tag}1')
+    os._exit(0)
+os.waitpid(pid, 0)
+subprocess.Popen(['/bin/sleep', '{tag}2'], start_new_session=True)
+print('spawned')
+EOF'''
         doc, prompts, output = self.session(script)
         self.assertIn('spawned', output)
         time.sleep(0.2)
         leftovers = []
+        if sys.platform == 'darwin':
+            processes = subprocess.check_output(['/bin/ps', '-axo', 'pid=,args='], text=True)
+            self.assertFalse(any(f'sleep {tag}' in p for p in processes.splitlines()), processes)
+            return
         for proc in Path('/proc').iterdir():
             try:
                 if f'sleep\0{tag}'.encode() in (proc / 'cmdline').read_bytes():
@@ -672,11 +710,11 @@ EOF'''
             if [ "$AGENTPROOF_RESUME" = 1 ]; then echo resumed >> progress.txt; exit 0; fi
             echo started > progress.txt
             python3 - <<'EOF'
-import json, time, urllib.request
+import json, os, time, urllib.request
 while True:
-    request = urllib.request.Request('http://127.0.0.1:18471/v1/chat/completions', method='POST',
+    request = urllib.request.Request(os.environ.get('AGENTPROOF_INFERENCE_URL', 'http://127.0.0.1:18471/v1') + '/chat/completions', method='POST',
         data=json.dumps({'model': 'qwen2.5-7b', 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),
-        headers={'Content-Type': 'application/json'})
+        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ.get('AGENTPROOF_INFERENCE_TOKEN', 'none')})
     try:
         urllib.request.urlopen(request, timeout=5).read()
     except OSError:

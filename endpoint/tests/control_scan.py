@@ -215,7 +215,8 @@ class Discovery(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # macOS's default temporary path starts at /var, a system symlink. Pin its real directory.
+        self.root = Path(tmp.name).resolve()
 
     def put(self, relative, text='Use short names'):
         path = self.root / relative
@@ -278,8 +279,12 @@ class Discovery(unittest.TestCase):
         home = self.root / 'home'
         home.mkdir()
         (home / 'AGENTS.md').symlink_to(target)
-        (home / '.claude').symlink_to(target.parent)
-        os.mkfifo(home / 'SKILL.md')
+        (home / '.claude').symlink_to(target.parent, target_is_directory=True)
+        if sys.platform == 'win32':
+            # NTFS has no FIFOs; a second hard link is the file whose contents can change behind the scan.
+            os.link(self.put('outside/linked', 'printenv'), home / 'SKILL.md')
+        else:
+            os.mkfifo(home / 'SKILL.md')
         (home / 'CLAUDE.md').write_bytes(b' ' * (1024 * 1024 + 1))
         found = list(scanner.scan(home, home, 'project', {}))
         self.assertEqual({f['relative']: f['rules'] for f in found},

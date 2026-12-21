@@ -3,7 +3,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import pwd
 import shutil
 import subprocess
 import sys
@@ -11,6 +10,12 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import support
+
+WINDOWS = sys.platform == 'win32'
+if not WINDOWS:
+    import pwd
 BIN = Path(sys.argv.pop(1)).resolve()
 
 
@@ -40,6 +45,110 @@ def descendants(pid):
             yield from descendants(child)
 
 
+if WINDOWS:
+    from ctypes import wintypes
+
+    KERNEL = ctypes.WinDLL('kernel32', use_last_error=True)
+    NTDLL = ctypes.WinDLL('ntdll')
+    for name, restype, argtypes in [
+            ('OpenProcess', wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]),
+            ('CloseHandle', wintypes.BOOL, [wintypes.HANDLE]),
+            ('GetCurrentProcess', wintypes.HANDLE, []),
+            ('DuplicateHandle', wintypes.BOOL, [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                                                ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL,
+                                                wintypes.DWORD]),
+            ('IsProcessInJob', wintypes.BOOL, [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]),
+            ('QueryInformationJobObject', wintypes.BOOL, [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                          wintypes.DWORD, ctypes.c_void_p]),
+            ('GetActiveProcessorCount', wintypes.DWORD, [wintypes.WORD])]:
+        getattr(KERNEL, name).restype, getattr(KERNEL, name).argtypes = restype, argtypes
+    NTDLL.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                                ctypes.POINTER(wintypes.ULONG)]
+
+    class HandleEntry(ctypes.Structure):
+        _fields_ = [('HandleValue', wintypes.HANDLE), ('HandleCount', ctypes.c_size_t),
+                    ('PointerCount', ctypes.c_size_t), ('GrantedAccess', wintypes.DWORD),
+                    ('ObjectTypeIndex', wintypes.ULONG), ('HandleAttributes', wintypes.ULONG),
+                    ('Reserved', wintypes.ULONG)]
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', BasicLimits), ('IoInfo', ctypes.c_uint64 * 6),
+                    ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    class CpuRate(ctypes.Structure):
+        _fields_ = [('ControlFlags', wintypes.DWORD), ('CpuRate', wintypes.DWORD)]
+
+
+def process_tree():
+    return {pid: parent for pid, parent, _ in support.processes()}
+
+
+def in_job(pid, job):
+    process = KERNEL.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    result = wintypes.BOOL()
+    try:
+        return bool(KERNEL.IsProcessInJob(process, job, ctypes.byref(result)) and result)
+    finally:
+        KERNEL.CloseHandle(process)
+
+
+def handles(process):
+    size = 1 << 16
+    while True:
+        buffer, needed = ctypes.create_string_buffer(size), wintypes.ULONG()
+        status = NTDLL.NtQueryInformationProcess(process, 51, buffer, size, ctypes.byref(needed))  # ProcessHandleInformation
+        if status & 0xffffffff == 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
+            size = max(size * 2, needed.value)
+            continue
+        if status:
+            return []
+        count = ctypes.c_size_t.from_buffer(buffer).value
+        return [entry.HandleValue for entry in (HandleEntry * count).from_buffer(buffer, 2 * ctypes.sizeof(ctypes.c_size_t))]
+
+
+def protected_job(controller, members):
+    """From outside the sandbox: the job object, held by the controller's tree, that contains every member."""
+    parents = process_tree()
+    holders, frontier = [], [controller]
+    while frontier:
+        pid = frontier.pop()
+        holders.append(pid)
+        frontier += [child for child, parent in parents.items() if parent == pid and child not in members]
+    for holder in holders:
+        process = KERNEL.OpenProcess(0x40 | 0x400, False, holder)  # PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION
+        if not process:
+            continue
+        try:
+            for value in handles(process):
+                job = wintypes.HANDLE()
+                if not KERNEL.DuplicateHandle(process, value, KERNEL.GetCurrentProcess(), ctypes.byref(job), 0, False,
+                                              0x2):  # DUPLICATE_SAME_ACCESS
+                    continue
+                if all(in_job(member, job) for member in members):
+                    return job
+                KERNEL.CloseHandle(job)
+        finally:
+            KERNEL.CloseHandle(process)
+    return None
+
+
+def job_information(job, kind, structure):
+    value = structure()
+    if not KERNEL.QueryInformationJobObject(job, kind, ctypes.byref(value), ctypes.sizeof(value), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value
+
+
 class ResourceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -50,6 +159,8 @@ class ResourceTests(unittest.TestCase):
         (self.project / 'source.txt').write_text('fixture')
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.tmp / 'state'),
                         DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent')
+        if WINDOWS:
+            self.env = support.isolated_env(self.tmp)
 
     def cli(self, *args, setup=None, ok=True, prefix=()):
         result = subprocess.run([*prefix, BIN, *map(str, args)], env=self.env, preexec_fn=setup,
@@ -59,11 +170,13 @@ class ResourceTests(unittest.TestCase):
 
     def policy(self, rules):
         # The endpoint refuses a state directory others can open, whatever the caller's umask.
-        (self.tmp / 'state/agentproof').mkdir(mode=0o700, parents=True, exist_ok=True)
-        (self.tmp / 'state/agentproof/policy.json').write_text(json.dumps(rules))
+        support.private_directory(self.tmp / 'state' / support.STATE_NAME)
+        (self.tmp / 'state' / support.STATE_NAME / 'policy.json').write_text(json.dumps(rules))
 
     def test_limits_cover_the_process_tree_but_not_the_controller(self):
         policy = self.cli('policy')
+        if WINDOWS:
+            return self.windows_job_limits(policy)
         with subprocess.Popen([BIN, 'run', self.project, '/usr/bin/sh', '-ec',
                                'sleep 20 & sleep 20 & wait'], env=self.env,
                               stdout=subprocess.PIPE, text=True) as run:
@@ -98,7 +211,51 @@ class ResourceTests(unittest.TestCase):
                         self.cli('stop', session['id'])
             self.assertEqual(json.loads(run.communicate(timeout=5)[0])['state'], 'stopped')
 
+    def windows_job_limits(self, policy):
+        # The protected workload reports its two sleepers; the job is then found and read from outside.
+        workload = ("import subprocess, sys; children = [subprocess.Popen([sys.executable, '-c', "
+                    "'import time; time.sleep(20)']) for _ in range(2)]; "
+                    "print(*(c.pid for c in children), flush=True); [c.wait() for c in children]")
+        with subprocess.Popen([BIN, 'run', self.project, support.PYTHON, '-c', workload], env=self.env,
+                              stdout=subprocess.PIPE, text=True) as run:
+            try:
+                line = run.stdout.readline()
+                sleepers = [int(pid) for pid in line.split() if pid.isdigit()]
+                if len(sleepers) != 2:
+                    self.fail(f'Protected children did not start: {line}')
+                job = protected_job(run.pid, sleepers)
+                self.assertIsNotNone(job, 'No job holds the protected children')
+                self.addCleanup(KERNEL.CloseHandle, job)
+                self.assertFalse(in_job(run.pid, job))
+                limits = job_information(job, 9, ExtendedLimits)  # JobObjectExtendedLimitInformation
+                basic = limits.BasicLimitInformation
+                required = 0x2000 | 0x200 | 0x8  # KILL_ON_JOB_CLOSE | JOB_MEMORY | ACTIVE_PROCESS
+                self.assertEqual(basic.LimitFlags & required, required)
+                # Job memory is commit charge, paging file included: there is no separate swap allowance.
+                self.assertEqual(limits.JobMemoryLimit, policy['memory_mib'] * 1024**2)
+                self.assertEqual(basic.ActiveProcessLimit, policy['tasks'])
+                cpu = job_information(job, 15, CpuRate)  # JobObjectCpuRateControlInformation
+                # Policy percentages mean CPUQuota: 100% is one logical CPU of all processor groups.
+                share = policy['cpu_percent'] * 100 // KERNEL.GetActiveProcessorCount(0xFFFF)
+                self.assertEqual((cpu.ControlFlags, cpu.CpuRate), (0x1 | 0x4, min(max(share, 1), 10000)))
+                # No desktop, display, shutdown, global atom, foreign handle, clipboard or system parameter access.
+                self.assertEqual(job_information(job, 4, wintypes.DWORD).value, 0xFF)
+            finally:
+                for session in self.cli('list'):
+                    if session['state'] in ('starting', 'running'):
+                        self.cli('stop', session['id'])
+            self.assertEqual(json.loads(run.communicate(timeout=5)[0])['state'], 'stopped')
+
     def test_missing_manager_or_unverifiable_limits_block_launch(self):
+        if WINDOWS:
+            # A controller already inside a job cannot place the session in its UI-restricted job, so the limits
+            # cannot be applied. This stands in for a missing or unverifiable cgroup manager.
+            result = self.cli('run', self.project, support.PYTHON, '-c', 'pass', prefix=support.wrapped('job'))
+            self.assertEqual(result['state'], 'failed', result)
+            self.assertIn('Contain protected process tree', result['message'])
+            self.assertFalse(any(e['session'] == result['id'] and e['outcome'] == 'protected'
+                                 for e in self.cli('events')))
+            return
         for path in (f'/run/user/{os.getuid()}', '/sys/fs/cgroup'):
             with self.subTest(masked=path):
                 result = self.cli('run', self.project, '/usr/bin/true', setup=lambda: mask_dependency(path))
@@ -108,6 +265,21 @@ class ResourceTests(unittest.TestCase):
                                      for e in self.cli('events')))
 
     def test_unavailable_vm_names_the_reason_and_the_fix(self):
+        if WINDOWS:
+            # Disposable VMs need Linux with KVM; Windows has no fix to offer.
+            reason = 'Disposable VM unavailable: disposable VMs require Linux with KVM'
+            self.policy({'backend': 'vm'})
+            refused = self.cli('create', self.project, '-', support.PYTHON, '-c', 'pass', ok=False)
+            self.assertEqual(refused, {'error': reason})
+            self.assertEqual(self.cli('list'), [])
+            self.policy({})
+            session = self.cli('create', self.project, '-', support.PYTHON, '-c', 'pass')
+            self.policy({'backend': 'vm'})
+            paused = self.cli('attach', session['id'])
+            self.assertEqual((paused['state'], paused['message'], 'fix' in paused), ('paused', reason, False))
+            self.assertFalse(any(e['session'] == session['id'] and e['outcome'] == 'protected'
+                                 for e in self.cli('events')))
+            return
         # A stand-in nobody may open replaces /dev/kvm for this controller only.
         denied = self.tmp / 'kvm'
         denied.touch(mode=0)
@@ -130,6 +302,19 @@ class ResourceTests(unittest.TestCase):
                              for e in self.cli('events')))
 
     def test_blocked_user_namespaces_are_explained_before_anything_is_copied(self):
+        if WINDOWS:
+            # The Windows prerequisite is an AppContainer grant on NUL. Only this controller sees a NUL without it.
+            stand_in = self.tmp / 'nul-stand-in'
+            stand_in.touch()
+            masked = support.wrapped('nul', stand_in)
+            refused = self.cli('create', self.project, '-', support.PYTHON, '-c', 'pass', prefix=masked, ok=False)
+            self.assertEqual(refused, {'error': 'Sandbox unavailable: AppContainer sandboxes may not open the NUL device',
+                                       'fix': f'"{BIN.parent / "agentproof-prepare.exe"}" install'})
+            self.assertEqual(self.cli('list'), [])
+            failed = self.cli('run', self.project, support.PYTHON, '-c', 'pass', prefix=masked)
+            self.assertEqual(failed['state'], 'failed')
+            self.assertIn('NUL device', failed['message'])
+            return
         # Inside this wrapper the kernel refuses every further user namespace.
         blocked = (shutil.which('bwrap'), '--unshare-user', '--disable-userns', '--dev-bind', '/', '/')
         refused = self.cli('create', self.project, '-', '/usr/bin/true', prefix=blocked, ok=False)

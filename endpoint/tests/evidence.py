@@ -12,6 +12,9 @@ import unittest
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import support
+
 BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith('-') else None
 CLI = Path(__file__).resolve().parents[1] / 'evidence.py'
 POLICY = 'a' * 64
@@ -58,6 +61,11 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(self.private.stat().st_mode & 0o777, 0o600)
             self.private.chmod(0o644)
             self.export([event('launch', 'protected')], ok=False)
+        else:
+            support.private_acl(self, self.private)
+            support.acl(self.private, 'S-1-1-0', 'R')
+            self.export([event('launch', 'protected')], ok=False)
+            self.assertFalse(self.bundle.exists())
         for private, public in [(self.private, self.home / 'new.pub'),
                                 (self.home / 'new.pem', self.public)]:
             self.cli('keygen', '--private-key', private, '--public-key', public, ok=False)
@@ -134,10 +142,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(summary['proposed'])
         self.assertIsNone(summary['rejected'])
 
-    @unittest.skipUnless(BIN, 'requires the Linux endpoint executable')
+    @unittest.skipUnless(BIN, 'requires the endpoint executable')
     def test_real_demo_export_and_review(self):
+        state = {'LOCALAPPDATA' if sys.platform == 'win32' else 'XDG_STATE_HOME': str(self.home)}
+
         def endpoint(*args):
-            proc = subprocess.run([BIN, *args], env=dict(os.environ, XDG_STATE_HOME=str(self.home)),
+            proc = subprocess.run([BIN, *args], env=dict(os.environ, **state),
                                   capture_output=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stdout[:400])
             return proc.stdout

@@ -70,7 +70,7 @@ void expire(const fs::path& dir, const json& rules) {
 
 void sweep(const fs::path& home, const json& rules) {
     for (const auto& entry : fs::directory_iterator(home))
-        if (valid_id(entry.path().filename()) && fs::is_regular_file(entry.path() / "session.json"))
+        if (valid_id(entry.path().filename().string()) && fs::is_regular_file(entry.path() / "session.json"))
             expire(entry.path(), rules);
 }
 
@@ -279,7 +279,7 @@ json review(const fs::path& dir, const Args& args) {
         auto rules = policy(dir.parent_path());
         if (doc.contains("excluded")) configs::include_exclusions(rules, doc.at("excluded"));
         if (doc.at("demo") == "" && std::any_of(selected.begin(), selected.end(), configs::candidate)) {
-            const auto project = configs::command(dir.parent_path(), {"project", root});
+            const auto project = configs::command(dir.parent_path(), {"project", root.string()});
             configs::include_exclusions(rules, project.at("excluded"));
         }
         for (const auto& path : selected) {
@@ -386,7 +386,7 @@ json dispatch(const Args& args) {
         sweep(home, policy(home));
         json out = json::array();
         for (const auto& entry : fs::directory_iterator(home)) {
-            if (!valid_id(entry.path().filename()) || !fs::is_regular_file(entry.path() / "session.json")) continue;
+            if (!valid_id(entry.path().filename().string()) || !fs::is_regular_file(entry.path() / "session.json")) continue;
             auto d = observed(entry.path());
             if (cmd == "events") {
                 for (auto& e : d.at("history")) out.push_back(std::move(e));

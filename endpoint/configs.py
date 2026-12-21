@@ -15,8 +15,9 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import control_scan as scanner
 import quarantine as storage
+import locations
 
-ADMIN = Path('/etc/agentproof')
+ADMIN = locations.SYSTEM
 
 
 def now():
@@ -98,7 +99,7 @@ def demo():
     for relative, text in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding='utf-8')
     memory = root / '.codex/memories_1.sqlite'
     memory.parent.mkdir()
     with closing(sqlite3.connect(memory)) as db, db:
@@ -123,8 +124,8 @@ class Decisions:
         self.db.execute('BEGIN IMMEDIATE')
 
     def log(self, action, hit):
-        event = dict(binding(hit), time=now(), endpoint=socket.gethostname(), employee=os.getuid(),
-                     session='config', agent=hit['harness'], reviewer=None if action == 'config_finding' else os.getuid(),
+        event = dict(binding(hit), time=now(), endpoint=socket.gethostname(), employee=locations.account(),
+                     session='config', agent=hit['harness'], reviewer=None if action == 'config_finding' else locations.account(),
                      action=action, outcome=hit['level'] if action == 'config_finding' else action,
                      scope=hit['scope'], policy='config')
         self.db.execute('INSERT INTO events VALUES (?)', (json.dumps(event),))
@@ -270,13 +271,17 @@ def visible(text):
 
 
 def run(state, command, *args):
-    if os.geteuid() == 0:
+    if (sys.platform == 'win32' and __import__('ctypes').windll.shell32.IsUserAnAdmin()) or (
+            sys.platform != 'win32' and os.geteuid() == 0):
         raise ValueError('Проверка настроек выполняется только от имени пользователя.')
     if command == 'inspect' and len(args) in (3, 4):
         return inspect(state, *args)
     store = Decisions(state)
-    with store.db:
-        return store.run(command, *args)
+    try:
+        with store.db:
+            return store.run(command, *args)
+    finally:
+        store.db.close()  # Windows cannot remove the state directory while the database is open.
 
 
 if __name__ == '__main__':

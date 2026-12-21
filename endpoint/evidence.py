@@ -76,6 +76,12 @@ def integer(value):
     return type(value) is int and 0 <= value <= 0xffffffff
 
 
+def account(value):
+    """A POSIX uid, or a Windows SID string: bundles are verified on any operating system."""
+    return integer(value) or (type(value) is str and len(value) <= 184 and
+                              re.fullmatch(r'S-1-[0-9]{1,13}(-[0-9]{1,10}){1,15}', value) is not None)
+
+
 def check_event(event, exporting):
     require(isinstance(event, dict) and FIELDS <= event.keys(), 'missing event fields')
     action, outcome = event['action'], event['outcome']
@@ -113,8 +119,8 @@ def check_event(event, exporting):
     agent = event['agent']
     require(isinstance(agent, str) and 0 < len(agent) <= 255 and agent.isprintable() and
             '/' not in agent and '\\' not in agent, 'invalid agent name')
-    require(integer(event['employee']), 'invalid employee')
-    require(integer(event['reviewer']) or (event['reviewer'] is None and action not in ('review', 'apply')),
+    require(account(event['employee']), 'invalid employee')
+    require(account(event['reviewer']) or (event['reviewer'] is None and action not in ('review', 'apply')),
             'invalid reviewer')
     for field in ('count', 'selected', 'rejected'):
         if field in event:
@@ -206,10 +212,24 @@ def keygen(args):
     return public, {}
 
 
+def private_handle(stream):
+    """Windows: the open key's owner is this account and only it, SYSTEM, Administrators or OWNER RIGHTS are allowed."""
+    import msvcrt
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import locations
+    import winfiles
+    owner, entries = winfiles.identity(msvcrt.get_osfhandle(stream.fileno()))
+    account = locations.account()
+    return owner == account and all(principal in {account, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4'}
+                                    for principal, _ in entries)
+
+
 def export(args):
     with args.private_key.open('rb') as stream:
         require(os.name != 'posix' or not os.fstat(stream.fileno()).st_mode & 0o077,
                 'signing key must not be accessible to group or others')
+        if os.name == 'nt':
+            require(private_handle(stream), 'signing key must not be accessible to group or others')
         private = serialization.load_pem_private_key(stream.read(), password=None)
     require(isinstance(private, Ed25519PrivateKey), 'expected an Ed25519 signing key')
     events = read_json(sys.stdin.buffer)

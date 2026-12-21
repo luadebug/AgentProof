@@ -1,0 +1,13 @@
+# Conan Center's macOS x86_64 binaries (Apple Clang 17, libc++).
+[settings]
+os=Macos
+arch=x86_64
+build_type=Release
+compiler=apple-clang
+compiler.version=17
+compiler.libcxx=libc++
+compiler.cppstd=gnu17
+
+[options]
+*:shared=False
+*:fPIC=True

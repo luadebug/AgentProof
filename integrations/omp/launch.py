@@ -3,27 +3,53 @@ import json
 import os
 from pathlib import Path
 import select
+import secrets
 import signal
 import subprocess
+import sys
 
 
-def bridge():
-    """Expose the inference socket as 127.0.0.1:18471 inside the private network namespace."""
-    process = subprocess.Popen(['/usr/bin/python3', '-I', '/bridge.py'], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE)
-    if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b'B':
-        raise SystemExit('Private inference bridge did not start')
+def bridge(path=None, listener=None):
+    """Use the private Linux netns, or a random authenticated loopback port on other hosts."""
+    token = secrets.token_hex(32) if path is not None else 'none'
+    args = [sys.executable, '-I', str(Path(__file__).with_name('bridge.py')), str(path), '0', token] if path else [
+        '/usr/bin/python3', '-I', '/bridge.py']
+    if listener is not None:
+        args.append(str(listener))
+    options = {} if sys.platform == 'win32' else {'pass_fds': (listener,) if listener is not None else ()}
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **options)
+    if listener is not None:
+        os.close(listener)
+    if sys.platform == 'win32':
+        import queue
+        import threading
+        ready = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+        try:
+            line = ready.get(timeout=5)
+        except queue.Empty:
+            process.kill()
+            process.wait()
+            raise SystemExit('Private inference bridge did not start') from None
+        if not line.startswith(b'B'):
+            raise SystemExit('Private inference bridge did not start')
+        port = int(line[1:])
+    else:
+        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b'B':
+            raise SystemExit('Private inference bridge did not start')
+        port = int(process.stdout.readline()) if path else 18471
     process.stdout.close()
+    return f'http://127.0.0.1:{port}/v1', token
 
 
-def configure(agent, model):
+def configure(agent, model, url='http://127.0.0.1:18471/v1', token='none'):
     agent.mkdir(mode=0o700, exist_ok=True)
     (agent / 'config.yml').write_text(json.dumps({
         'models': {'offline': True}, 'personality': 'none', 'retry': {'enabled': False, 'modelFallback': False},
         'startup': {'quiet': True, 'setupWizard': False}, 'async': {'widgets': False}, 'tui': {'motion': 'reduced'},
     }))
     (agent / 'models.yml').write_text(json.dumps({'providers': {'protected': {
-        'api': 'openai-completions', 'type': 'llama.cpp', 'baseUrl': 'http://127.0.0.1:18471/v1', 'apiKey': 'none',
+        'api': 'openai-completions', 'type': 'llama.cpp', 'baseUrl': url, 'apiKey': token,
         'models': [{'id': model, 'name': model, 'reasoning': False, 'input': ['text'],
                     'contextWindow': 4096, 'maxTokens': 256, 'cost': dict.fromkeys(
                         ('input', 'output', 'cacheRead', 'cacheWrite'), 0)}],
@@ -32,23 +58,39 @@ def configure(agent, model):
 
 def main():
     # Python ignores these, and an ignored disposition survives exec: restore what the agent expects.
-    for number in (signal.SIGPIPE, signal.SIGXFSZ):
-        signal.signal(number, signal.SIG_DFL)
-    launch = json.loads(Path('/launch.json').read_text())
-    if Path('/run/inference.sock').exists():
-        bridge()
+    if sys.platform != 'win32':
+        for number in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(number, signal.SIG_DFL)
+    native = len(sys.argv) in (3, 4)
+    directory = Path(sys.argv[1]) if native else Path('/')
+    executable = sys.argv[2] if native else '/agent'
+    launch = json.loads((directory / 'launch.json').read_text(encoding='utf-8'))
+    socket = directory / 'api' if native else Path('/run/inference.sock')
+    url, token = 'http://127.0.0.1:18471/v1', 'none'
+    if socket.exists():
+        url, token = bridge(socket if native else None, int(sys.argv[3]) if len(sys.argv) == 4 else None)
+    if native:
+        os.environ.update(AGENTPROOF_INFERENCE_URL=url, AGENTPROOF_INFERENCE_TOKEN=token)
     if launch['command'] is not None:
-        os.execv('/agent', ['/agent', *launch['command']])
+        replace(executable, [executable, *launch['command']])
     # The agent directory lives in the session's private home, so conversations survive a pause.
-    agent = Path('/home/agent/omp')
-    configure(agent, launch['model'])
+    agent = Path.home() / 'omp' if native else Path('/home/agent/omp')
+    configure(agent, launch['model'], url, token)
     os.environ.update(PI_CODING_AGENT_DIR=str(agent), OMP_SKIP_SETUP='1')
-    args = ['/agent', '--no-title', '--model', 'protected/' + launch['model'], '--tools', 'bash',
+    args = [executable, '--no-title', '--model', 'protected/' + launch['model'], '--tools', 'bash',
             '--no-skills', '--no-rules', '--no-context-files', '--no-extensions', '--thinking', 'off',
-            '--system-prompt', '/system.md']
+            '--system-prompt', str(Path(__file__).with_name('system.md')) if native else '/system.md']
     if os.environ.get('AGENTPROOF_RESUME') == '1':
         args.append('--continue')
-    os.execv('/agent', args)
+    replace(executable, args)
+
+
+def replace(executable, args):
+    if sys.platform == 'win32':
+        # Windows os.execv neither quotes arguments nor keeps the agent's exit status as the launcher's.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # The agent handles Ctrl+C; the launcher only waits.
+        sys.exit(subprocess.call(args, executable=executable))
+    os.execv(executable, args)
 
 
 if __name__ == '__main__':
