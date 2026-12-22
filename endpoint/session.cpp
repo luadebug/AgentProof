@@ -90,7 +90,9 @@ void populate(const fs::path& project) {
 
 bool git_push(const Args& command) {
     if (command.empty()) return false;
-    auto name = fs::path(command.front()).filename();
+    // Windows tool paths carry a drive, a .exe suffix, and any casing.
+    auto name = fs::path(command.front()).stem().string();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
     if (name == "git-push" || name == "git-send-pack") return true;
     if (name != "git") return false;
     for (size_t i = 1; i < command.size(); ++i) {

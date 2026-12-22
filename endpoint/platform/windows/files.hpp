@@ -35,7 +35,9 @@ inline Handle beneath(HANDLE root, const std::string& relative, ACCESS_MASK acce
     for (;;) {
         const auto end = path.find(L'/', begin);
         if (end == std::wstring::npos) return child(current, path.substr(begin), access, disposition, options, attrs);
-        auto next = child(current, path.substr(begin, end - begin), FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE, 0, true);
+        // Share delete: a directory the client kept open carries DELETE access, and a walk that refuses
+        // delete sharing would fail with STATUS_SHARING_VIOLATION on every lookup through it.
+        auto next = child(current, path.substr(begin, end - begin), FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE, 0);
         if (!next) return {};
         current = std::move(next); begin = end + 1;
     }
