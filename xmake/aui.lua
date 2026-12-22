@@ -170,7 +170,7 @@ aui_module("aui.views")
         add_defines("GL_SILENCE_DEPRECATION=1")
     end
     -- The generated shader and stub sources need aui.toolbox finished first.
-    set_policy("build.across_targets_in_parallel", false)
+    set_policy("build.fence", true)
 
 aui_module("aui.uitests")
     add_deps("aui.core", "aui.views", {public = true})
@@ -200,11 +200,11 @@ if is_mode("debug") then
     aui_module("aui.dev_extras")
         add_deps("aui.core", "aui.json", {public = true})
         add_deps("aui.views", "aui.curl", "aui.toolbox")
-        set_policy("build.across_targets_in_parallel", false)
+        set_policy("build.fence", true)
 
     aui_program("aui.remote", {gui = true})
         set_basename("aui-remote")
         add_deps("aui.core", "aui.views", "aui.curl", "aui.json", "aui.image", "aui.crypt", "aui.network",
                  "aui.toolbox")
-        set_policy("build.across_targets_in_parallel", false)
+        set_policy("build.fence", true)
 end
