@@ -107,6 +107,8 @@ configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx
 # FUSE-T and the macOS SDK come from the host; the compiler and its C++ library from conda-forge.
 [target.osx-64.dependencies]
 clangxx_osx-64 = "19.*"
+# ld.lld links the Linux guest binaries (the guard and init) cross-compiled from the Alpine sysroot.
+lld = ">=20"
 
 [target.osx-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }

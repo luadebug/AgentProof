@@ -1,8 +1,10 @@
 """PID 1 of the disposable guest: start the guarded agent on the console and report its exit.
 
-The host and the guest share three virtio-serial ports besides the console:
-agentproof.ctl carries the guard handshake and the exit status, agentproof.api
-multiplexes inference connections, and agentproof.tty carries terminal resizes.
+The host and the guest share three ports besides the console: ctl carries the
+guard handshake and the exit status, api multiplexes inference connections, and
+tty carries terminal resizes. On QEMU they are named virtio-serial ports; under
+Apple's Virtualization.framework they are extra virtio console devices, the guest
+sees /dev/hvc1, /dev/hvc2, ... in the order the boot config lists them.
 """
 import ctypes
 import fcntl
@@ -110,11 +112,21 @@ def write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
+# The extra console devices under Virtualization.framework, in config order (hvc1, hvc2, ...).
+CONSOLE_PORTS = []
+
+
 def port(name):
-    for entry in Path('/sys/class/virtio-ports').iterdir():
-        if (entry / 'name').read_text().strip() == name:
-            return os.open(f'/dev/{entry.name}', os.O_RDWR | os.O_CLOEXEC)
-    raise SystemExit(f'agentproof-vm: missing port {name}')
+    named = Path('/sys/class/virtio-ports')
+    if named.is_dir():
+        for entry in named.iterdir():
+            if (entry / 'name').read_text().strip() == name:
+                return os.open(f'/dev/{entry.name}', os.O_RDWR | os.O_CLOEXEC)
+        raise SystemExit(f'agentproof-vm: missing port {name}')
+    short = name.rsplit('.', 1)[-1]
+    if short not in CONSOLE_PORTS:
+        raise SystemExit(f'agentproof-vm: missing port {name}')
+    return os.open(f'/dev/hvc{CONSOLE_PORTS.index(short) + 1}', os.O_RDWR | os.O_CLOEXEC)
 
 
 def loopback():
@@ -208,20 +220,52 @@ def tools(paths):
             raise OSError(ctypes.get_errno(), f'mount {path}')
 
 
+def job(config, console, ctl):
+    """Child for a non-interactive session: the guard's job handshake rides on ctl (stdout), the
+    agent's output on the console (stderr), matches the guard's --job mode."""
+    try:
+        os.setsid()
+        null = os.open('/dev/null', os.O_RDONLY)
+        os.dup2(null, 0)
+        os.dup2(ctl, 1)
+        os.dup2(console, 2)
+        os.chdir('/work')
+        os.setgroups([])
+        os.setresgid(config['gid'], config['gid'], config['gid'])
+        resource.setrlimit(resource.RLIMIT_NPROC, (config['tasks'], config['tasks']))
+        os.setresuid(config['uid'], config['uid'], config['uid'])
+        env = {'PATH': config['path'], 'HOME': '/tmp', 'USER': 'agent', 'LANG': 'C.UTF-8',
+               'GIT_ALLOW_PROTOCOL': '', 'GIT_TERMINAL_PROMPT': '0',
+               'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_NOSYSTEM': '1'}
+        if config.get('demo'):
+            argv = ['/guard', '--demo', config['demo'], config['folder']]
+        else:
+            argv = ['/guard', '/agent', *config['command']]
+        os.execve('/guard', argv, env)
+    finally:
+        os._exit(126)
+
+
 def main():
     config = json.loads(Path('/boot/config.json').read_text())
+    CONSOLE_PORTS.extend(config.get('ports', ()))
     socket.sethostname('agentproof-vm')
     loopback()
     tools(config['tools'])
     ctl = port('agentproof.ctl')
     console = os.open('/dev/hvc0', os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
-    fcntl.ioctl(console, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['cols'], 0, 0))
-    resizes(console)
-    if config['inference']:
-        inference(config['uid'], config['gid'])
-    child = os.fork()
-    if child == 0:
-        agent(config, console, ctl)
+    if config.get('mode') == 'job':
+        child = os.fork()
+        if child == 0:
+            job(config, console, ctl)
+    else:
+        fcntl.ioctl(console, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['cols'], 0, 0))
+        resizes(console)
+        if config['inference']:
+            inference(config['uid'], config['gid'])
+        child = os.fork()
+        if child == 0:
+            agent(config, console, ctl)
     # As PID 1, reap every orphan until the agent itself exits.
     while True:
         pid, status = os.waitpid(-1, 0)

@@ -21,6 +21,11 @@ void require(bool ok) {
 }
 
 // Announce readiness, then wait until the host has confirmed the resource limits.
+// musl does not declare close_range, so call the syscall directly.
+int close_above(unsigned first) {
+    return static_cast<int>(syscall(SYS_close_range, first, ~0U, 0U));
+}
+
 void handshake(int fd) {
     char go = 0;
     require(write(fd, "R", 1) == 1);
@@ -146,7 +151,7 @@ int main(int argc, char** argv) {
         lock_filesystem(true);
         lock_process(true);
         handshake(3);
-        require(close_range(3, ~0U, 0) == 0);
+        require(close_above(3) == 0);
         execv(argv[2], argv + 2);
         return 126;
     }
@@ -158,7 +163,7 @@ int main(int argc, char** argv) {
     lock_process(false);
     handshake(STDOUT_FILENO);
     require(dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO);
-    require(close_range(3, ~0U, 0) == 0);
+    require(close_above(3) == 0);
     if (demo) {
         require(argc == 4);
         demonstrate(argv[2], argv[3]);

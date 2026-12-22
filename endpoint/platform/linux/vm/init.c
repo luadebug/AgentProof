@@ -41,14 +41,20 @@ int main(void) {
         need(syscall(SYS_finit_module, fd, "", 0) == 0, path);
         close(fd);
     }
-    // Each share has its own daemon on the host. Writes go through to the host, so a quota
-    // or I/O error reaches the writer, and shared writable mmap works on every share.
-    share("usr", "/usr", MS_RDONLY);
+    // On a Linux host /usr is a share from the host and the initramfs only carries the links and
+    // modules. Apple's Virtualization.framework boots a self-contained Alpine rootfs in the
+    // initramfs instead; its /usr/bin/python3 is already present and no usr share is mounted.
+    if (access("/usr/bin/python3", X_OK) != 0)
+        share("usr", "/usr", MS_RDONLY);
     // The guard, launcher and agent executable.
     share("boot", "/boot", MS_RDONLY);
     share("work", "/work", 0);
     // The agent's own state, for example omp's SQLite databases.
     share("home", "/home/agent", 0);
+    // A demonstration job sees the original read-only; other sessions have no such share.
+    if (mkdir("/original", 0755) == 0 &&
+        mount("original", "/original", "virtiofs", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0)
+        rmdir("/original");
     need(mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777") == 0, "/tmp");
     need(mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=1m,mode=0755") == 0, "/run");
     char* argv[] = {"python3", "-I", "/boot/guest.py", NULL};

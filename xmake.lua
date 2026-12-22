@@ -107,6 +107,18 @@ elseif is_plat("macosx") then
             local entitlements = path.join(os.projectdir(), "endpoint/platform/macos/vm/vz.entitlements")
             os.execv("codesign", {"--force", "--sign", "-", "--entitlements", entitlements, target:targetfile()})
         end)
+
+    -- The Alpine guest image the vm tier boots: kernel, initramfs and the Linux guard for the guest.
+    target("agentproof-vm-image")
+        set_kind("phony")
+        on_build(function (target)
+            local out = path.join(target:targetdir(), "vm")
+            local cache = path.join(target:targetdir(), "..", "vm-image-cache")
+            os.mkdir(out)
+            local python = import("agentproof.suite").helper_python()
+            os.vrunv(python, {path.join(os.projectdir(), "endpoint/platform/macos/vm/image.py"),
+                              "--output", out, "--cache", cache})
+        end)
 elseif is_plat("windows") then
     target("agentproof-prepare")
         set_kind("binary")
@@ -154,7 +166,8 @@ target("agentproof-endpoint")
         add_rpathdirs("/usr/local/lib")
         add_frameworks("CoreFoundation")
         add_deps("agentproof-guard", "agentproof-vz")
-        set_values("agentproof.vm", "endpoint/platform/macos/vm/vz.entitlements")
+        set_values("agentproof.vm", "endpoint/platform/macos/vm/vz.entitlements",
+                   "endpoint/platform/macos/vm/run.py", "endpoint/platform/linux/vm/guest.py")
     elseif is_plat("windows") then
         add_files("endpoint/platform/windows/platform.cpp", "endpoint/platform/windows/isolation.cpp",
                   "endpoint/platform/windows/tree.cpp", "endpoint/platform/windows/winfsp.cpp",
@@ -195,6 +208,9 @@ target("agentproof-endpoint")
     end)
 
 local desktop_targets = {"agentproof-endpoint"}
+if is_plat("macosx") then
+    table.insert(desktop_targets, "agentproof-vm-image")
+end
 
 if has_config("desktop") then
     includes("xmake/aui.lua")

@@ -129,6 +129,10 @@ int main(int argc, const char** argv) {
         loader.commandLine = spec[@"cmdline"];
 
         VZVirtualMachineConfiguration* config = [VZVirtualMachineConfiguration new];
+        // The Linux boot loader requires the generic platform configuration (macOS 12+).
+        VZGenericPlatformConfiguration* platform = [[VZGenericPlatformConfiguration alloc] init];
+        if (@available(macOS 13.0, *)) platform.machineIdentifier = [[VZGenericMachineIdentifier alloc] init];
+        config.platform = platform;
         config.bootLoader = loader;
         config.CPUCount = MAX(VZVirtualMachineConfiguration.minimumAllowedCPUCount,
                               MIN([spec[@"cpus"] unsignedIntegerValue], VZVirtualMachineConfiguration.maximumAllowedCPUCount));
