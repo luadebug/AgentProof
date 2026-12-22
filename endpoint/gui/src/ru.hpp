@@ -487,6 +487,7 @@ inline std::string reason(std::string_view text) {
     if (text == "AppContainer sandboxes may not open the NUL device")
         return "песочницы AppContainer не могут открыть устройство NUL";
     if (text == "WinFsp is not installed") return "WinFsp не установлен";
+    if (text == "no drive letter is free for the project copy") return "нет свободной буквы диска для копии проекта";
     if (auto error = between(text, "Windows refused to create the AppContainer profile (error ", ")"))
         return "Windows не создала профиль AppContainer (ошибка " + *error + ")";
     if (text == "disposable VMs require Linux with KVM")

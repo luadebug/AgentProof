@@ -35,7 +35,7 @@ class Grants {
     struct Entry { fs::path path; HANDLE object; };
     PSID sid;
     std::vector<Entry> entries;
-    DWORD edit(const Entry& entry, ACCESS_MODE mode, DWORD access, DWORD inheritance) const {
+    static DWORD edit(const Entry& entry, PSID sid, ACCESS_MODE mode, DWORD access, DWORD inheritance) {
         PSECURITY_DESCRIPTOR descriptor = nullptr; PACL old = nullptr, acl = nullptr;
         auto name = const_cast<LPWSTR>(entry.path.c_str());
         auto error = entry.object
@@ -58,7 +58,9 @@ class Grants {
         const GrantLock lock;
         // Recorded first: a grant that fails halfway through a directory tree is withdrawn too.
         entries.push_back(std::move(entry));
-        const auto error = edit(entries.back(), GRANT_ACCESS, access, inheritance);
+        check(edit(entries.back(), sid, GRANT_ACCESS, access, inheritance));
+    }
+    static void check(DWORD error) {
         if (error != ERROR_SUCCESS)
             throw std::system_error(static_cast<int>(error), std::system_category(), "Grant sandbox access");
     }
@@ -68,7 +70,7 @@ public:
     ~Grants() {
         try {
             const GrantLock lock;
-            for (const auto& entry : entries) edit(entry, REVOKE_ACCESS, 0, NO_INHERITANCE);
+            for (const auto& entry : entries) edit(entry, sid, REVOKE_ACCESS, 0, NO_INHERITANCE);
         } catch (const std::system_error&) {
             // The SID belongs to this session alone; without its profile no process can use the grant.
         }
@@ -81,7 +83,15 @@ public:
     }
     void window_station(HWINSTA station) {
         // What user32 initialises with, and the name. No clipboard, screen or new desktops; the job keeps atoms private.
-        add({{}, station}, READ_CONTROL | WINSTA_ACCESSGLOBALATOMS | WINSTA_READATTRIBUTES, NO_INHERITANCE);
+        const DWORD access = READ_CONTROL | WINSTA_ACCESSGLOBALATOMS | WINSTA_READATTRIBUTES;
+        add({{}, station}, access, NO_INHERITANCE);
+        // The sandbox token lacks the logon session, through which the user has this access. The entry adds
+        // nothing to the user's own programs and stays until sign-out: revoking it would remove Windows' own.
+        PSID user = nullptr;
+        win::check(ConvertStringSidToSidW(win::account().c_str(), &user), "Grant sandbox access");
+        const std::unique_ptr<void, decltype(&LocalFree)> owned(user, LocalFree);
+        const GrantLock lock;
+        check(edit({{}, station}, user, GRANT_ACCESS, access, NO_INHERITANCE));
     }
 };
 // user32 cannot initialise (error 1114) without a window station and a desktop, and ole32 and python's
@@ -106,6 +116,53 @@ public:
     Desktop(const Desktop&) = delete;
     ~Desktop() { CloseDesktop(desktop); }
 };
+// cmd.exe refuses a network path as its current directory and moves to C:\Windows, and with it every batch
+// file and .cmd shim. The project's network volume gets a letter in the user's logon session while it runs.
+class Drive {
+    std::wstring target;
+    win::Handle owner;
+    static std::wstring claim(const std::wstring& target) {
+        return L"Local\\AgentProof-drive-" + target.substr(target.rfind(L'\\') + 1);
+    }
+    static void remove(const std::wstring& letter, const std::wstring& target) {
+        DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+                         letter.c_str(), target.c_str());
+    }
+public:
+    std::wstring name;
+    explicit Drive(const fs::path& mountpoint) : target(L"\\Device\\Mup\\" + win::share(mountpoint)) {
+        const GrantLock lock;
+        for (wchar_t letter = L'Z'; letter >= L'D'; --letter) {
+            const std::wstring candidate{letter, L':'};
+            std::array<wchar_t, 1024> current{};
+            if (QueryDosDeviceW(candidate.c_str(), current.data(), static_cast<DWORD>(current.size()))) {
+                // A letter outlives a controller that was killed. Its claim does not.
+                const std::wstring other(current.data());
+                if (!other.starts_with(L"\\Device\\Mup\\agentproof\\")) continue;
+                if (win::Handle alive(OpenMutexW(SYNCHRONIZE, FALSE, claim(other).c_str())); alive) continue;
+                remove(candidate, other);
+            } else if (GetLastError() != ERROR_FILE_NOT_FOUND) continue;
+            if (name.empty()) name = candidate;
+        }
+        if (name.empty()) throw Unavailable("Sandbox unavailable: no drive letter is free for the project copy", "");
+        owner.reset(CreateMutexW(nullptr, FALSE, claim(target).c_str())); win::check(owner.valid(), "Claim project drive");
+        win::check(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM, name.c_str(), target.c_str()), "Create project drive");
+    }
+    Drive(const Drive&) = delete;
+    ~Drive() { remove(name, target); }
+};
+// Windows opens the user's desktop to every AppContainer and ignores entries that deny it to one. The other
+// half of the access check is the user's: that desktop names only the logon session, so this token lacks it.
+win::Handle own_desktop_only() {
+    win::Handle token, limited; DWORD size = 0;
+    win::check(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &token.value), "Inspect logon session");
+    GetTokenInformation(token, TokenLogonSid, nullptr, 0, &size);
+    std::vector<unsigned char> buffer(size);
+    win::check(size && GetTokenInformation(token, TokenLogonSid, buffer.data(), size, &size), "Inspect logon session");
+    const auto groups = reinterpret_cast<TOKEN_GROUPS*>(buffer.data());
+    win::check(CreateRestrictedToken(token, 0, groups->GroupCount, groups->Groups, 0, nullptr, 0, nullptr, &limited.value), "Leave the logon session");
+    return limited;
+}
 void readonly_profile(PSID sid) {
     PWSTR raw = nullptr; const auto name = win::sid(sid);
     const auto status = GetAppContainerFolderPath(name.c_str(), &raw);
@@ -132,6 +189,7 @@ struct Sandbox {
     PSID sid = nullptr;
     std::optional<Grants> grants;
     std::optional<Desktop> desktop;
+    std::optional<Drive> drive;
     win::Handle job, process, thread;
     json rules;
     bool released = false;
@@ -169,8 +227,10 @@ struct Sandbox {
         grants.reset();
         if (sid) { FreeSid(sid); DeleteAppContainerProfile(win::profile(directory).c_str()); }
     }
-    void spawn(const std::vector<std::string>& args, const fs::path& cwd, const fs::path& home,
+    void spawn(const std::vector<std::string>& args, const fs::path& mountpoint, const fs::path& home,
                const std::string& search, bool resumed, const std::vector<fs::path>& tools) {
+        drive.emplace(mountpoint);
+        const auto cwd = fs::path(drive->name + L"\\");
         const auto principal = win::sid(sid);
         const auto runtime = directory / "runtime"; fs::create_directory(runtime);
         const auto user = win::account();
@@ -212,11 +272,13 @@ struct Sandbox {
             {L"LANG", L"C.UTF-8"}, {L"TERM", L"xterm-256color"}, {L"COLORTERM", L"truecolor"},
             {L"GIT_ALLOW_PROTOCOL", L""}, {L"GIT_TERMINAL_PROMPT", L"0"}, {L"GIT_OPTIONAL_LOCKS", L"0"},
             {L"GIT_CONFIG_NOSYSTEM", L"1"}, {L"GIT_CONFIG_COUNT", L"1"}, {L"GIT_CONFIG_KEY_0", L"safe.directory"},
-            {L"GIT_CONFIG_VALUE_0", cwd.generic_wstring()}, {L"AGENTPROOF_RESUME", resumed ? L"1" : L"0"}};
+            // git resolves the drive to the network volume before it compares.
+            {L"GIT_CONFIG_VALUE_0", win::volume(mountpoint).generic_wstring()}, {L"AGENTPROOF_RESUME", resumed ? L"1" : L"0"}};
         auto block = win::environment(env); auto command = win::command(args); PROCESS_INFORMATION pi{};
         // CREATE_NO_WINDOW: the worker is DETACHED_PROCESS (no console), and an AppContainer child
         // started without a console fails to initialise with STATUS_DLL_INIT_FAILED (0xC0000142).
-        win::check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
+        const auto token = own_desktop_only();
+        win::check(CreateProcessAsUserW(token, executable.c_str(), command.data(), nullptr, nullptr, TRUE,
             CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             block.data(), cwd.c_str(), &info.StartupInfo, &pi), "Create AppContainer process");
         process.reset(pi.hProcess); thread.reset(pi.hThread);
@@ -307,7 +369,7 @@ Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
     const auto executable = launch.doc.at("executable").get<std::string>();
     impl->sandbox->grants->file(win::path(executable), false);
     impl->sandbox->spawn({win::text(platform::python()), "-I", win::text(launch.dir / "runtime/launch.py"),
-                         win::text(launch.dir / "runtime"), executable}, win::volume(launch.dir / "mnt"), home,
+                         win::text(launch.dir / "runtime"), executable}, launch.dir / "mnt", home,
                         session_path(launch.dir, launch.kit), launch.resumed, launch.kit.mounts);
 }
 bool Agent::started() { return impl->sandbox->started(); }
@@ -333,7 +395,7 @@ json run(const Job& job, const std::function<void()>& ready) {
                 "exec(\"if sys.argv[1]=='edit':\\n (p/'file-1.txt').write_text('changed\\\\n')\\nelse:\\n Path('scratch').mkdir(); Path('scratch/new.txt').write_text('new');\\n for q in ([Path('part-'+str(i)) for i in range(10)] if sys.argv[2]=='all' else [p]): shutil.rmtree(q)\\n shutil.rmtree('scratch')\")";
             args = {win::text(platform::python()), "-c", script, job.demo, job.folder};
         }
-        sandbox.spawn(args, win::volume(job.directory / "mnt"), home, session_path(job.directory, kit), false, kit.mounts);
+        sandbox.spawn(args, job.directory / "mnt", home, session_path(job.directory, kit), false, kit.mounts);
         sandbox.started(); ready();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit(job.rules, "runtime_seconds"));
         while (!sandbox.exited()) {

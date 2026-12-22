@@ -96,6 +96,8 @@ struct Security {
     ~Security() { LocalFree(descriptor); }
 };
 inline std::wstring quote(const std::wstring& value) {
+    // cmd.exe reads its own switches and does not recognize a quoted one.
+    if (!value.empty() && value.find_first_of(L" \t\n\v\"") == std::wstring::npos) return value;
     std::wstring out = L"\""; unsigned slashes = 0;
     for (wchar_t c : value) {
         if (c == L'\\') { ++slashes; continue; }

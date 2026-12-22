@@ -116,7 +116,7 @@ registers a task that grants it again after each start of the computer.
 | --- | --- | --- | --- |
 | Isolation | Bubblewrap, Landlock and seccomp | AppContainer without network rights, on a desktop of its own | a disposable Linux virtual machine without a network device (Virtualization.framework) |
 | Kernel | shared with the laptop | shared with the laptop | its own |
-| Project copy | FUSE | WinFsp | FUSE-T, shared into the machine |
+| Project copy | FUSE | WinFsp, on a drive letter of its own while the program runs | FUSE-T, shared into the machine |
 | CPU, memory and process limits | systemd scope (cgroup v2) | job object | size of the machine, cgroup v2 and `RLIMIT_NPROC` inside it |
 | Policy `"backend": "vm"` | QEMU/KVM | refused | every session already runs this way |
 | Agent's shell and tools | the laptop's `/usr` | the laptop's Windows and `C:\Program Files` | Alpine Linux in the machine, not the Mac's own tools |
@@ -449,6 +449,7 @@ piece. When AgentProof knows the fix, the answer carries it as `fix`, and the wi
 | virtiofs in the kernel | `Disposable VM unavailable: the host kernel has no virtiofs support` | none |
 | The `NUL` grant (Windows) | `Sandbox unavailable: AppContainer sandboxes may not open the NUL device` | `agentproof-prepare.exe install`, as an administrator |
 | WinFsp (Windows) | `Sandbox unavailable: WinFsp is not installed` | `winget install -e --id WinFsp.WinFsp` |
+| A free drive letter (Windows) | `Sandbox unavailable: no drive letter is free for the project copy` | none; finish a session or disconnect a network drive |
 | FUSE-T (macOS) | `Sandbox unavailable: FUSE-T is not installed` | none; install it from its site |
 
 Run `/usr/bin/python3 -I build/xmake/bin/vm/run.py --check` to see the VM tier's check on its own.

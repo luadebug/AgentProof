@@ -80,6 +80,9 @@ def main():
     args = [executable, '--no-title', '--model', 'protected/' + launch['model'], '--tools', 'bash',
             '--no-skills', '--no-rules', '--no-context-files', '--no-extensions', '--thinking', 'off',
             '--system-prompt', str(Path(__file__).with_name('system.md')) if native else '/system.md']
+    if sys.platform == 'win32':
+        # omp files conversations by folder, and the project's drive letter may differ after a pause.
+        args += ['--session-dir', str(agent / 'conversation')]
     if os.environ.get('AGENTPROOF_RESUME') == '1':
         args.append('--continue')
     replace(executable, args)

@@ -52,7 +52,7 @@ mechanisms carry the controls. A missing one refuses the session there too.
 | --- | --- | --- |
 | Separation from the host's files | AppContainer. The agent can open the session copy, its private home, lent tools, and the parts of Windows and `C:\Program Files` that every app may read. | A Linux guest under Virtualization.framework, booted from a pinned Alpine image. It sees only the session copy, its home and lent tools, over virtiofs. Inside, the Linux guard applies seccomp and Landlock. |
 | Network | The AppContainer has no network capability, loopback included. The model is reached through a named pipe. | The guest has no network device. The model is reached through a virtio socket. |
-| Screen, windows and clipboard | Each session has a desktop of its own and may not open the employee's (`test_session_cannot_reach_the_desktop_of_the_user`). The job object blocks the clipboard and the window handles of other programs. | The guest has no display. |
+| Screen, windows and clipboard | Each session has a desktop of its own, and its token lacks the logon session that opens the employee's (`test_session_cannot_reach_the_desktop_of_the_user`, which proves this only when run in a signed-in session, not in session 0). The job object blocks the clipboard and the window handles of other programs. | The guest has no display. |
 | Limits | A job object, verified before the agent starts | Processors and memory of the machine; a CPU quota (cgroup v2) and `RLIMIT_NPROC` inside it (`test_cpu_limit_below_one_processor_covers_every_process_of_the_guest`) |
 | End of a session | The job object ends every process. The read access lent for the session is taken back. | The guest is powered off. |
 

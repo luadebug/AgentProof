@@ -745,6 +745,48 @@ class SessionTests(unittest.TestCase):
                 assert not user32.OpenDesktopW('Default', 0, False, access), hex(access)
         '''))
 
+    @unittest.skipUnless(WINDOWS, 'Drive letters and the command prompt are Windows objects')
+    def test_command_prompt_and_real_paths_work_in_the_project(self):
+        run = self.finish(self.cli('start', self.project, os.environ['ComSpec'], '/d', '/c', 'echo made> made.txt'))
+        self.assertEqual([c['path'] for c in run['changes']], ['made.txt'])
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+
+        def drives():
+            found = {}
+            for letter in 'DEFGHIJKLMNOPQRSTUVWXYZ':
+                target = ctypes.create_unicode_buffer(1024)
+                if kernel.QueryDosDeviceW(f'{letter}:', target, 1024):
+                    found[letter] = target.value
+            return found
+
+        # A letter left by a killed controller is taken back.
+        free = next(c for c in 'DEFGHIJKLMNOPQRSTUVWXYZ' if c not in drives())
+        stale = r'\Device\Mup\agentproof' + '\\' + 'f' * 32 + '-mnt'
+        self.assertTrue(kernel.DefineDosDeviceW(1, f'{free}:', stale))
+        self.addCleanup(kernel.DefineDosDeviceW, 7, f'{free}:', stale)
+
+        (self.project / 'Sub Dir').mkdir()
+        (self.project / 'Sub Dir/MixedCase.txt').write_text('x')
+        script = '''
+            where = os.getcwd()
+            assert len(where) == 3 and where.endswith(':' + chr(92)), where
+            out = subprocess.run([os.environ['ComSpec'], '/d', '/c', 'cd& echo made> made.txt'], capture_output=True, text=True)
+            assert (out.returncode, out.stdout.strip(), out.stderr) == (0, where, ''), out
+            real = os.path.realpath('sub dir/mixedcase.TXT')
+            assert real.endswith(os.path.join('Sub Dir', 'MixedCase.txt')), real
+            Path('NewName.txt').write_text('new')
+            assert os.path.realpath('NewName.txt').endswith('NewName.txt'), os.path.realpath('NewName.txt')
+            Path('where.txt').write_text(where)
+            time.sleep(4)
+        '''
+        runs = [self.workload('', script) for _ in range(2)]
+        runs = [self.finish(r) for r in runs]
+        letters = {(self.state / r['id'] / 'staged/where.txt').read_text() for r in runs}
+        self.assertEqual(len(letters), 2, 'sessions running together shared a drive')
+        for run in runs:
+            self.assertEqual({c['path'] for c in run['changes']}, {'made.txt', 'NewName.txt', 'where.txt'})
+        self.assertFalse([t for t in drives().values() if 'agentproof' in t.lower()])
+
     def test_session_folder_is_the_employees_choice_and_hides_no_earlier_session(self):
         def edit():
             return self.finish(self.workload("printf 'changed\\n' > source.txt",

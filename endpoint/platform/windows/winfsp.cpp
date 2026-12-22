@@ -50,6 +50,12 @@ NTSTATUS info(HANDLE handle, FSP_FSCTL_FILE_INFO* out) {
     out->LastWriteTime = basic.LastWriteTime.QuadPart; out->ChangeTime = basic.ChangeTime.QuadPart;
     out->IndexNumber = (static_cast<UINT64>(st.nFileIndexHigh) << 32) | st.nFileIndexLow; return STATUS_SUCCESS;
 }
+std::wstring full_name(HANDLE file) {
+    std::wstring name(MAX_PATH, 0);
+    auto n = GetFinalPathNameByHandleW(file, name.data(), static_cast<DWORD>(name.size()), VOLUME_NAME_NT);
+    if (n >= name.size()) { name.resize(n); n = GetFinalPathNameByHandleW(file, name.data(), n, VOLUME_NAME_NT); }
+    win::check(n != 0 && n < name.size(), "Read workspace file name"); name.resize(n); return name;
+}
 struct OpenFile {
     win::Handle file;
     std::string rel;
@@ -59,6 +65,7 @@ struct OpenFile {
 };
 struct WinFsp final : Policy {
     win::Handle root, original;
+    std::wstring base;
     FSP_FILE_SYSTEM* filesystem = nullptr;
     std::unique_ptr<win::Security> security;
     std::map<std::string, std::string> names;
@@ -66,6 +73,14 @@ struct WinFsp final : Policy {
         if (filesystem) { FspFileSystemStopDispatcher(filesystem); FspFileSystemDelete(filesystem); }
     }
     static WinFsp& self(FSP_FILE_SYSTEM* fs) { return *static_cast<WinFsp*>(fs->UserContext); }
+    // Without the stored spelling Windows reports the final path of every file in upper case.
+    void normalize(HANDLE file, FSP_FSCTL_FILE_INFO* out) const {
+        auto& open = *FspFileSystemGetOpenFileInfo(out);
+        const auto name = full_name(file).substr(base.size());
+        const auto bytes = name.size() * sizeof(wchar_t);
+        if (name.empty() || bytes > open.NormalizedNameSize) return;
+        memcpy(open.NormalizedName, name.data(), bytes); open.NormalizedNameSize = static_cast<UINT16>(bytes);
+    }
     std::string key(const std::string& rel) const {
         const auto found = names.find(folded(rel)); return found == names.end() ? rel : found->second;
     }
@@ -151,7 +166,8 @@ struct WinFsp final : Policy {
             auto c = std::make_unique<OpenFile>(); c->rel = rel; c->created = true;
             c->file = s.open(rel, GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL, FILE_CREATE, options & FILE_DIRECTORY_FILE);
             if (!c->file) { s.quota->release(entry_cost); return error(); }
-            const auto result = info(c->file, out); if (result >= 0) *context = c.release(); return result;
+            const auto result = info(c->file, out); if (result < 0) return result;
+            s.normalize(c->file, out); *context = c.release(); return result;
         });
     }
     static NTSTATUS open_file(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 options, UINT32 access,
@@ -165,7 +181,8 @@ struct WinFsp final : Policy {
             if (options & FILE_DELETE_ON_CLOSE) if (const int e = s.destroy(s.key(rel))) return policy(e);
             auto c = std::make_unique<OpenFile>(); c->rel = rel;
             c->file = s.open(rel); if (!c->file) return error();
-            const auto status = info(c->file, out); if (status >= 0) *context = c.release(); return status;
+            const auto status = info(c->file, out); if (status < 0) return status;
+            s.normalize(c->file, out); *context = c.release(); return status;
         });
     }
     static NTSTATUS overwrite(FSP_FILE_SYSTEM* fs, PVOID context, UINT32, BOOLEAN, UINT64, FSP_FSCTL_FILE_INFO* out) {
@@ -313,6 +330,7 @@ struct WinFsp final : Policy {
     }
     void serve(const fs::path& backing, const fs::path& source, const fs::path& at) {
         root = win::root(backing, GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL);
+        base = full_name(root);
         // When both are the same directory, the second open is a sharing violation: the first one requests
         // DELETE access and, being pinned, shares no delete.
         original = source == backing ? win::duplicate(root) : win::root(source, GENERIC_READ | READ_CONTROL);
