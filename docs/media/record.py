@@ -36,7 +36,7 @@ from Xlib import X, XK, display as xdisplay
 from Xlib.ext import xtest
 
 ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / 'build/pixi/bin'
+BIN = ROOT / 'build/xmake/bin'
 RELEASE = ROOT / 'build/sandbox/release'
 APP = ROOT / 'build/sandbox/app'
 SCREEN = (1920, 760)
@@ -312,20 +312,24 @@ class Recorder:
         A button's left outline is a vertical run of 25-36 px, shorter than the button by its rounded
         corners. Its top outline, a few rows higher, is a horizontal run as wide as the button: every
         outlined button in the row has one there, while links and disabled buttons have none."""
-        side = next(((start, length) for start, length in outlines(self.column(x, top, window))
-                     if 25 <= length <= 36), None)
-        if side is None:
-            return None
-        start, length = top + side[0], side[1]
         origin, width = self.origin(window), window.get_geometry().width
-        best = []
-        for y in range(start - 6, start + 1):
-            line = self.screen.grab(dict(left=-origin.x, top=y - origin.y, width=width, height=1))
-            found = [(left - 3, left + run + 3) for left, run in outlines([line.pixel(i, 0) for i in range(width)])
-                     if run >= 20]
-            if len(found) > len(best):
-                best = found
-        return (start + length // 2, best) if best else None
+        # A custom border can land one or two pixels inside the reported client origin (Windows).
+        for column in (x, x + 1, x - 1, x + 2, x - 2, x + 3):
+            side = next(((start, length) for start, length in outlines(self.column(column, top, window))
+                         if 25 <= length <= 36), None)
+            if side is None:
+                continue
+            start, length = top + side[0], side[1]
+            best = []
+            for y in range(start - 6, start + 1):
+                line = self.screen.grab(dict(left=-origin.x, top=y - origin.y, width=width, height=1))
+                found = [(left - 3, left + run + 3) for left, run in outlines([line.pixel(i, 0) for i in range(width)])
+                         if run >= 20]
+                if len(found) > len(best):
+                    best = found
+            if best:
+                return start + length // 2, best
+        return None
 
     def models(self):
         """Models the profile's server offers now; none while it is unreachable."""
@@ -629,11 +633,14 @@ class QmpRecorder(Recorder):
 
     def click(self, x, y, window=None, pause=1.0, button=1):
         window = window or self.main
-        self.qmp.move(window.data['x'] + x, window.data['y'] + y, self.qmp.frame().size)
         name = {1: 'left', 2: 'middle', 3: 'right'}[button]
-        self.qmp.button(name, True)
-        time.sleep(0.08)
-        self.qmp.button(name, False)
+        # Hold the monitor through the whole gesture: a capture screendump between press and release
+        # can drop modifier chords and clicks in the guest.
+        with self.qmp.lock:
+            self.qmp.move(window.data['x'] + x, window.data['y'] + y, self.qmp.frame().size)
+            self.qmp.button(name, True)
+            time.sleep(0.08)
+            self.qmp.button(name, False)
         time.sleep(pause)
 
     def focus(self, window):
@@ -641,22 +648,24 @@ class QmpRecorder(Recorder):
             self.click(20, 20, window=window, pause=0.3)
 
     def wheel(self, x, y, window, up, notches, pause):
-        self.qmp.move(window.data['x'] + x, window.data['y'] + y, self.qmp.frame().size)
-        for _ in range(notches):
-            self.qmp.button('wheel-up' if up else 'wheel-down', True)
-            self.qmp.button('wheel-up' if up else 'wheel-down', False)
-            time.sleep(0.01)
+        with self.qmp.lock:
+            self.qmp.move(window.data['x'] + x, window.data['y'] + y, self.qmp.frame().size)
+            for _ in range(notches):
+                self.qmp.button('wheel-up' if up else 'wheel-down', True)
+                self.qmp.button('wheel-up' if up else 'wheel-down', False)
+                time.sleep(0.01)
         time.sleep(pause)
 
     def key(self, name, modifier=None):
         codes = {'Return': 'ret', 'Escape': 'esc', 'Control_L': 'ctrl', 'Super_L': 'meta_l',
                  'Shift_L': 'shift', 'BackSpace': 'backspace', 'Tab': 'tab'}
         chord = [codes.get(value, value.lower()) for value in ([modifier] if modifier else []) + [name]]
-        for code in chord:
-            self.qmp.key(code, True)
-        time.sleep(0.06)
-        for code in reversed(chord):
-            self.qmp.key(code, False)
+        with self.qmp.lock:
+            for code in chord:
+                self.qmp.key(code, True)
+            time.sleep(0.06)
+            for code in reversed(chord):
+                self.qmp.key(code, False)
         time.sleep(0.1)
 
     def type(self, text, delay=0.06):
@@ -756,6 +765,8 @@ def launch(r, project, prompt):
     """Start a protected omp session from the desktop and give omp its first task in the terminal."""
     r.click(74, 118)                    # Запуск
     r.click(297, 92)                    # Запустить агента
+    # The agent form appears once the saved connections are loaded; before that the viewport is disabled.
+    r.wait(lambda: r.primary(237, 300), 60, what='the agent launch form')
     r.focus(r.main)
     r.click(531, 225)                   # Папка проекта
     r.type(str(project), delay=0.02)
@@ -1106,7 +1117,7 @@ def main():
     parser.add_argument('--guest', choices=('windows', 'macos'), help='guest operating system')
     parser.add_argument('--relay', help='host URL of the guest command relay')
     parser.add_argument('--guest-root', help='absolute source checkout path inside the guest')
-    parser.add_argument('--guest-bin', default='build/pixi/bin', help='binary directory relative to guest-root')
+    parser.add_argument('--guest-bin', default='build/xmake/bin', help='binary directory relative to guest-root')
     parser.add_argument('--guest-python', help='absolute helper interpreter path inside the guest')
     args = parser.parse_args()
     if args.qmp:
