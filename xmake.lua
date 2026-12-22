@@ -281,5 +281,5 @@ target("agentproof")
             get_config("zstd") or "zstd", "-v"}, run_timeout = 180000})
     end
     if has_config("desktop") then
-        add_tests("desktop-ui", {program = "Tests", in_builddir = true, run_timeout = 120000})
+        add_tests("desktop-ui", {program = "Tests", in_builddir = true, run_timeout = 120000 * scale})
     end
