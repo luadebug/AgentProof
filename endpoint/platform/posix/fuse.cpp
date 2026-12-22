@@ -12,6 +12,7 @@
 #include <mutex>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <map>
 #include <cerrno>
@@ -91,14 +92,16 @@ bool read_exact(int fd, void* data, std::size_t size) {
     }
     return true;
 }
-bool write_exact(int fd, const void* data, std::size_t size) {
-    const auto* bytes = static_cast<const unsigned char*>(data);
-    while (size) {
-        const auto n = ::write(fd, bytes, size);
+bool write_exact(int fd, std::vector<iovec>& parts) {
+    for (std::size_t i = 0; i < parts.size();) {
+        auto n = ::writev(fd, &parts[i], static_cast<int>(parts.size() - i));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
-        bytes += n;
-        size -= static_cast<std::size_t>(n);
+        for (; i < parts.size() && static_cast<std::size_t>(n) >= parts[i].iov_len; ++i) n -= static_cast<ssize_t>(parts[i].iov_len);
+        if (n) {
+            parts[i].iov_base = static_cast<unsigned char*>(parts[i].iov_base) + n;
+            parts[i].iov_len -= static_cast<std::size_t>(n);
+        }
     }
     return true;
 }
@@ -191,48 +194,20 @@ ssize_t channel_read(int fd, void* buf, std::size_t size, void*) {
     if (!read_exact(fd, buf, length)) return 0;
     return static_cast<ssize_t>(length);
 }
+// libfuse puts the header (length, error, request) into the first part, alone. The whole reply leaves in one
+// write: every write becomes a packet of its own on the way, and each packet interrupts the guest.
 ssize_t channel_writev(int fd, struct iovec* iov, int count, void*) {
-    std::size_t total = 0;
-    for (int i = 0; i < count; ++i) total += iov[i].iov_len;
-    unsigned char header[16] = {};
-    std::size_t copied = 0;
-    for (int i = 0; i < count && copied < sizeof header; ++i) {
-        const auto take = std::min(sizeof header - copied, iov[i].iov_len);
-        std::memcpy(header + copied, iov[i].iov_base, take);
-        copied += take;
-    }
-    if (copied == sizeof header) {
-        std::int32_t error = 0;
-        std::memcpy(&error, header + 4, sizeof error);
-        if (error) {
-            error = -linux_errno(-error);
-            std::memcpy(header + 4, &error, sizeof error);
-        }
-    }
-    const auto length = static_cast<std::uint32_t>(total);
+    std::array<std::int32_t, 4> header{};
+    if (count < 1 || iov[0].iov_len != sizeof header) return -EINVAL;
+    std::memcpy(header.data(), iov[0].iov_base, sizeof header);
+    if (header[1]) header[1] = -linux_errno(-header[1]);
+    std::uint32_t length = 0;
+    std::vector<iovec> parts{{&length, sizeof length}, {header.data(), sizeof header}};
+    parts.insert(parts.end(), iov + 1, iov + count);
+    for (int i = 0; i < count; ++i) length += static_cast<std::uint32_t>(iov[i].iov_len);
+    const auto total = static_cast<ssize_t>(length);
     std::lock_guard lock(channel_lock);
-    if (!write_exact(fd, &length, sizeof length)) return -EPIPE;
-    if (copied == sizeof header) {
-        if (!write_exact(fd, header, sizeof header)) return -EPIPE;
-        std::size_t skip = 16;
-        for (int i = 0; i < count; ++i) {
-            std::size_t len = iov[i].iov_len;
-            if (skip) {
-                const auto taken = std::min(skip, len);
-                skip -= taken;
-                len -= taken;
-                if (!len) continue;
-                const auto* base = static_cast<const unsigned char*>(iov[i].iov_base) + taken;
-                if (!write_exact(fd, base, len)) return -EPIPE;
-            } else if (len && !write_exact(fd, iov[i].iov_base, len)) {
-                return -EPIPE;
-            }
-        }
-    } else {
-        for (int i = 0; i < count; ++i)
-            if (iov[i].iov_len && !write_exact(fd, iov[i].iov_base, iov[i].iov_len)) return -EPIPE;
-    }
-    return static_cast<ssize_t>(total);
+    return write_exact(fd, parts) ? total : -EPIPE;
 }
 #endif
 
@@ -391,8 +366,15 @@ struct Fuse final : Policy {
         conn->max_write = 128u << 10;
         cfg->hard_remove = 1; // Never rename open files to .fuse_hidden*.
         cfg->use_ino = 1;
+#ifdef __APPLE__
+        // Every request crosses into the virtual machine, whose kernel is the only one to change this view. Names
+        // may stay cached; attributes only where no denied modification puts originals back behind its back.
+        cfg->entry_timeout = 1;
+        cfg->attr_timeout = self().originals.empty() ? 1 : 0;
+#else
         cfg->entry_timeout = 0;
         cfg->attr_timeout = 0;
+#endif
         return fuse_get_context()->private_data;
     }
 
@@ -425,8 +407,7 @@ struct Fuse final : Policy {
     }
 
     // A directory is resumed by the stable cursor of its last entry, never by its position:
-    // FUSE-T serves the mount over NFS, which pages READDIR and reopens the host directory for
-    // every chunk, so entries removed between chunks must not shift the rest.
+    // every chunk lists the directory again, so entries removed between chunks must not shift the rest.
     static std::vector<std::string> list(const char* path, int& error) {
         const int fd = beneath(self().root, relative(path), O_RDONLY | O_DIRECTORY);
         if (fd < 0) {
@@ -445,7 +426,7 @@ struct Fuse final : Policy {
         return names;
     }
     static int readdir(const char* path, void* buf, fuse_fill_dir_t fill, off_t offset, fuse_file_info*,
-                       fuse_readdir_flags) {
+                       [[maybe_unused]] fuse_readdir_flags flags) {
         auto& s = self();
         s.touch();
         int error = 0;
@@ -459,9 +440,24 @@ struct Fuse final : Policy {
             return cursors.at(a) < cursors.at(b);
         });
         const auto after = offset > 0 ? static_cast<std::uint64_t>(offset) : 0;
+#ifdef __APPLE__
+        // Attributes in the listing save the guest a request for each entry. Withheld names go without:
+        // asking for them has to reach getattr, which refuses and records it.
+        const auto base = relative(path);
+        Fd folder;
+        if (flags & FUSE_READDIR_PLUS) folder.fd = std::max(beneath(s.root, base, O_RDONLY | O_DIRECTORY), -1);
+#endif
         for (auto& name : names) {
             const auto cursor = cursors.at(name);
             if (cursor <= after) continue;
+#ifdef __APPLE__
+            struct stat st{};
+            if (folder.fd >= 0 && name != "." && name != ".." && !s.secret(base.empty() ? name : base + "/" + name) &&
+                !::fstatat(folder.fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+                if (fill(buf, name.c_str(), &st, static_cast<off_t>(cursor), FUSE_FILL_DIR_PLUS)) break;
+                continue;
+            }
+#endif
             if (fill(buf, name.c_str(), nullptr, static_cast<off_t>(cursor), FUSE_FILL_DIR_DEFAULTS)) break;
         }
         return 0;
@@ -909,6 +905,9 @@ void Fuse::serve(const fs::path& backing, const fs::path& source, const fs::path
             break;
         }
         if (client < 0) return;
+        // A guest that ends during a reply must not end this process with SIGPIPE.
+        const int quiet = 1;
+        ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &quiet, sizeof quiet);
         connection = client;
         static const fuse_custom_io io = {channel_writev, channel_read, nullptr, nullptr, nullptr};
         if (fuse_session_custom_io(fuse_get_session(session), &io, client) != 0) {
