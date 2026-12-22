@@ -17,8 +17,10 @@ the command that fixes the host when one exists.
 import fcntl
 import json
 import math
+import select
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -33,6 +35,10 @@ sys.path.insert(0, str(HERE))
 from guest import Channel  # noqa: E402
 
 PORTS = ('ctl', 'api', 'tty')
+JOB_PORTS = ('ctl',)
+FUSE_PORTS = {'work': 5000, 'home': 5001}
+# The supervisor serves each workspace over a FUSE session listening on a short /tmp socket.
+FUSE_SOCKETS = {'work': 'mnt', 'home': 'home-mnt'}
 VZ = 'agentproof-vz'
 KERNEL = 'vmlinuz'
 INITRD = 'initrd'
@@ -83,16 +89,18 @@ def window():
 
 def guest_executable(host, boot):
     """The guest's copy of the executable: a Linux binary is copied in; a macOS binary means the
-    path names a program inside the guest rootfs (sh, bash, python3, ...), so link to that path."""
+    path names a program inside the guest rootfs (sh, bash, python3, ...), so a wrapper runs it by
+    that name. A wrapper instead of a symlink: /agent as argv[0] would hide the applet name from
+    busybox multicall binaries such as /bin/sh."""
     target = boot / 'agent'
     if target.exists() or target.is_symlink():
         target.unlink()
     data = Path(host).read_bytes()[:4] if os.path.isfile(host) else b''
     if data == b'\x7fELF':
         shutil.copyfile(host, target)
-        os.chmod(target, 0o755)
     else:
-        target.symlink_to(host)
+        target.write_text('#!/bin/sh\nexec ' + shlex.quote(host) + ' "$@"\n')
+    os.chmod(target, 0o755)
 
 
 def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memory_mib=0, cpu_percent=100,
@@ -116,38 +124,37 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
         rows, cols = window()
         config = {'uid': os.getuid(), 'gid': os.getgid(), 'tasks': tasks, 'resume': resumed == '1',
                   'inference': bool(launch.get('inference')), 'rows': rows, 'cols': cols, 'term': term,
-                  'tools': tools['mounts'], 'path': path, 'ports': list(PORTS)}
-        work, home = session / 'mnt', session / 'home-mnt'
+                  'tools': tools['mounts'], 'path': path, 'ports': list(PORTS),
+                  'fuse': dict(FUSE_PORTS), 'console_tty': os.isatty(0) and os.isatty(1)}
         port_names = PORTS
+        fuse_names = ('work', 'home')
         original = None
     else:
-        argv, demo, folder = job
+        argv, demo, folder, original = job
         if demo:
             config = {'demo': demo, 'folder': folder}
         else:
             guest_executable(argv[0], boot_dir)
             config = {'command': list(argv[1:])}
         config.update({'mode': 'job', 'uid': os.getuid(), 'gid': os.getgid(), 'tasks': tasks,
-                       'tools': tools['mounts'], 'path': path, 'ports': ['ctl']})
-        work, home = session / 'job-work', session / 'job-home'
-        port_names = ('ctl',)
-        original = folder if demo else None
+                       'tools': tools['mounts'], 'path': path, 'ports': list(JOB_PORTS),
+                       'fuse': {'work': FUSE_PORTS['work']}})
+        port_names = JOB_PORTS
+        fuse_names = ('work',)
     (boot_dir / 'config.json').write_text(json.dumps(config))
-    shares = [{'tag': 'boot', 'path': str(boot_dir), 'readonly': True},
-              {'tag': 'work', 'path': str(work), 'readonly': False},
-              {'tag': 'home', 'path': str(home), 'readonly': False}]
+    shares = [{'tag': 'boot', 'path': str(boot_dir), 'readonly': True}]
     shares += [{'tag': f'tool{index}', 'path': str(path), 'readonly': True}
                for index, path in enumerate(tools['mounts'])]
     if original:
         shares.append({'tag': 'original', 'path': str(original), 'readonly': True})
-    socks = {}
-    for name in port_names:
-        socks[name] = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    socks = {name: socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM) for name in port_names}
     child_fds = [socks[name][1].fileno() for name in port_names]
     processors = max(1, min(os.cpu_count() or 1, math.ceil(cpu_percent / 100)))
+    fuse = [{'port': FUSE_PORTS[name], 'socket': f'/tmp/agentproof-{session.name}-{FUSE_SOCKETS[name]}.sock'}
+            for name in fuse_names]
     spec = {'kernel': str(HERE / KERNEL), 'initrd': str(HERE / INITRD),
-            'cmdline': 'quiet loglevel=0 panic=-1 rdinit=/init',
-            'cpus': processors, 'memory_mib': memory_mib, 'shares': shares, 'ports': child_fds}
+            'cmdline': 'quiet loglevel=0 panic=-1 rdinit=/init clearcpuid=250 agentproof-fuse=1',
+            'cpus': processors, 'memory_mib': memory_mib, 'shares': shares, 'ports': child_fds, 'fuse': fuse}
     (vm / 'spec.json').write_text(json.dumps(spec))
     stdio = None
     if not agent:
@@ -158,6 +165,7 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
                                pass_fds=child_fds, close_fds=True)
     for _, theirs in socks.values():
         theirs.close()
+
     state = {'ready': False, 'status': None}
     handshake = 3 if agent else 1
 
@@ -184,10 +192,21 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
                 ctl.sendall(b'A')
     threading.Thread(target=control, daemon=True).start()
     if agent:
-        def connect():
-            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        # AF_UNIX paths are short; the session directory can be deep, so reach the broker socket
+        # through a short link in /tmp (connect resolves symlinks).
+        broker_socket = session / 'api'
+        if sys.platform == 'darwin' and len(str(broker_socket).encode()) >= 104:
+            link = Path(f'/tmp/agentproof-{session.name}-api')
             try:
-                upstream.connect(str(session / 'api'))
+                link.unlink()
+            except FileNotFoundError:
+                pass
+            link.symlink_to(broker_socket)
+            broker_socket = link
+        def connect():
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                upstream.connect(str(broker_socket))
                 return upstream
             except OSError:
                 upstream.close()
@@ -222,18 +241,16 @@ def main():
         args = sys.argv[2:]
         split = args.index('--')
         session = Path(args[0])
-        tasks, memory, cpu, term = int(args[1]), int(args[2]), int(args[3]), args[5]
-        tools = json.loads(args[6])
+        original = args[1] or None
+        tasks, memory, cpu, term = int(args[2]), int(args[3]), int(args[4]), args[6]
+        tools = json.loads(args[7])
         argv = args[split + 1:]
         try:
             check()
         except Unavailable as error:
             unavailable(error.message)
-        work = session / 'job-work'
-        shutil.rmtree(work, ignore_errors=True)
-        shutil.copytree(session / 'lower', work, symlinks=True)
         demo = bool(argv) and argv[0] == '--demo'
-        job = (argv, argv[1], argv[2]) if demo else (argv, None, None)
+        job = (argv, argv[1], argv[2], original) if demo else (argv, None, None, None)
         state, machine = boot(session, agent=False, tasks=tasks, memory_mib=memory, cpu_percent=cpu, term=term,
                               tools=tools, job=job)
         if state['status'] is not None:

@@ -189,13 +189,14 @@ json attach(const fs::path& home, const fs::path& dir) {
                 break;
             }
             const auto now = std::chrono::steady_clock::now();
-            if (!started && now - launched > 30s) {
+            if (!started && now - launched > isolation::setup_timeout()) {
                 outcome = "paused";
                 message = isolation::setup_failed;
                 break;
             }
             if (started) {
-                const auto touched = std::max(filesystem->active(), private_home->active());
+                // Activity before the sandbox reported readiness (a guest boot) is not idleness.
+                const auto touched = std::max({filesystem->active(), private_home->active(), began});
                 auto idle = std::chrono::duration<double>(now - touched).count();
                 if (const auto tty = console->idle()) idle = std::min(idle, *tty);
                 if (spent + (now - began) >= runtime_limit) {

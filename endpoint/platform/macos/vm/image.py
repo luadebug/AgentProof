@@ -28,10 +28,11 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 LOCK = json.loads((HERE / 'image.lock.json').read_text())
-SOURCES = [HERE / 'image.lock.json', ROOT / 'endpoint/platform/linux/guard.cpp',
-           ROOT / 'endpoint/platform/linux/vm/init.c']
+SOURCES = [HERE / 'image.lock.json', HERE / 'image.py', ROOT / 'endpoint/platform/linux/guard.cpp',
+           ROOT / 'endpoint/platform/linux/vm/init.c', ROOT / 'endpoint/platform/linux/vm/guest.py']
 LINKS = {'guard': '/boot/guard', 'agent': '/boot/agent', 'launch.py': '/boot/launch.py',
-         'bridge.py': '/boot/bridge.py', 'system.md': '/boot/system.md', 'launch.json': '/boot/launch.json'}
+         'bridge.py': '/boot/bridge.py', 'system.md': '/boot/system.md', 'launch.json': '/boot/launch.json',
+         'usr/bin/true': '/bin/true', 'usr/bin/false': '/bin/false'}
 
 
 def stamp():
@@ -159,10 +160,15 @@ def build(output, cache, clang, clangxx, lld):
     if kernel is None:
         raise SystemExit('agentproof-vm-image: no kernel image in the linux-virt package')
     shutil.copy(kernel, output / 'vmlinuz')
-    modules = next(kv.glob('lib/modules/*/kernel/fs/fuse'))
+    kernel_tree = next(kv.glob('lib/modules/*/kernel'))
     (rootfs / 'modules').mkdir(exist_ok=True)
-    for index, name in enumerate(('fuse', 'virtiofs')):
-        data = gzip.decompress((modules / f'{name}.ko.gz').read_bytes())
+    # virtiofs for the shared boot and tool directories; vsock carries the interception filesystem
+    # session to the host without a serial port.
+    for index, (folder, name) in enumerate((
+            ('fs/fuse', 'fuse'), ('fs/fuse', 'virtiofs'),
+            ('net/vmw_vsock', 'vsock'), ('net/vmw_vsock', 'vmw_vsock_virtio_transport_common'),
+            ('net/vmw_vsock', 'vmw_vsock_virtio_transport'))):
+        data = gzip.decompress((kernel_tree / folder / f'{name}.ko.gz').read_bytes())
         (rootfs / 'modules' / f'{index}.ko').write_bytes(data)
     for directory in ('boot', 'work', 'home/agent', 'run', 'tmp'):
         (rootfs / directory).mkdir(parents=True, exist_ok=True)

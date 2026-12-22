@@ -26,8 +26,11 @@ import support
 WINDOWS = sys.platform == 'win32'
 PYTHON = support.PYTHON if WINDOWS else sys.executable
 STATE = support.STATE_NAME if WINDOWS else 'agentproof'
-BASH = '/bin/bash' if sys.platform == 'darwin' else '/usr/bin/bash'
-SH = '/bin/sh' if sys.platform == 'darwin' else '/usr/bin/sh'
+DARWIN = sys.platform == 'darwin'
+BASH = '/bin/bash' if DARWIN else '/usr/bin/bash'
+SH = '/bin/sh' if DARWIN else '/usr/bin/sh'
+# macOS sessions run in a Virtualization.framework Linux guest: its boot needs tens of seconds.
+WAIT = 90 if DARWIN else 20
 
 
 def observe(root):
@@ -95,7 +98,7 @@ class AgentSessionTests(unittest.TestCase):
 
     def cli(self, *args, ok=True, stdin=None):
         proc = subprocess.run([BIN, *map(str, args)], env=self.env, capture_output=True, text=True,
-                              timeout=90 if WINDOWS else 30, input=stdin, preexec_fn=self.setup)
+                              timeout=120 if DARWIN else (90 if WINDOWS else 30), input=stdin, preexec_fn=self.setup)
         self.assertEqual(proc.returncode == 0, ok, (proc.stdout[:600], proc.stderr[:600]))
         return json.loads(proc.stdout)
 
@@ -124,8 +127,8 @@ class AgentSessionTests(unittest.TestCase):
         proc.wait()
         proc.stdout.close()
 
-    def wait_state(self, session, *states, timeout=20):
-        deadline = time.monotonic() + timeout
+    def wait_state(self, session, *states, timeout=None):
+        deadline = time.monotonic() + ((120 if DARWIN else 20) if timeout is None else timeout)
         while True:
             doc = self.cli('show', session['id'])
             if doc['state'] in states:
@@ -310,7 +313,7 @@ if not Path('AGENTS.md').exists() and not Path('main.py').exists(): print('clean
         self.administrator({'exclude': ['main.py']})
         proc = self.attach(created)
         output = proc.stdout.read()
-        self.assertEqual(proc.wait(timeout=10), 0, output)
+        self.assertEqual(proc.wait(timeout=WAIT), 0, output)
         self.assertIn('clean', output)
         self.assertEqual(self.cli('show', created['id'])['changes'], [])
 
@@ -389,7 +392,7 @@ except OSError:
 time.sleep(4)
 ''')
         proc = self.attach(session)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + (120 if DARWIN else 20)
         while not self.history(session, 'intervention'):
             self.assertLess(time.monotonic(), deadline)
             doc = self.cli('show', session['id'])
@@ -399,7 +402,7 @@ time.sleep(4)
         listed, = self.cli('list')
         self.assertEqual(listed['state'], 'running')
         self.assertEqual(listed['events'], len([e for e in self.cli('events') if e['session'] == session['id']]))
-        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertEqual(proc.wait(timeout=WAIT), 0)
 
     def test_admin_policy_denies_deletion_without_asking(self):
         if WINDOWS:
@@ -459,8 +462,6 @@ print(Path('sub/f1.txt').read_text().strip())
             git log --oneline | wc -l
             sed -i s/original/edited/ sub/f1.txt sub/f2.txt
         '''
-        if sys.platform == 'darwin':
-            script = script.replace('sed -i s/original/edited/', 'sed -i "" s/original/edited/')
         native = '''
 from pathlib import Path
 import shutil, subprocess, sys
@@ -680,7 +681,10 @@ for path, marker in (('big', 'quota-hit'), (os.path.join(os.environ['HOME'], 'ca
 Path('after.txt').write_text('small')
 print('writable-again')
 ''')
-        if not WINDOWS:
+        if sys.platform == 'darwin':
+            # The guest Linux libc reports EDQUOT with its own wording.
+            self.assertIn('Quota exceeded', output)
+        elif not WINDOWS:
             self.assertIn(os.strerror(__import__('errno').EDQUOT), output)
         self.assertIn('quota-hit', output)
         self.assertIn('home-quota-hit', output)
@@ -706,11 +710,11 @@ Path('draft.txt').write_text('draft')
 time.sleep(60)
 ''')
         proc = self.attach(idle)
-        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertEqual(proc.wait(timeout=WAIT), 0)
         paused = self.cli('show', idle['id'])
         self.assertEqual((paused['state'], paused['message']), ('paused', 'Idle time limit reached'))
         resumed = self.attach(idle)
-        self.assertEqual(resumed.wait(timeout=20), 0)
+        self.assertEqual(resumed.wait(timeout=WAIT), 0)
         self.assertEqual(self.cli('show', idle['id'])['state'], 'paused')
 
     def test_runtime_limit_sends_the_session_to_review(self):
@@ -725,13 +729,13 @@ while True:
 ''')
         started = time.monotonic()
         proc = self.attach(session)
-        self.assertEqual(proc.wait(timeout=20), 0)
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(proc.wait(timeout=WAIT), 0)
+        self.assertLess(time.monotonic() - started, 15 + (60 if DARWIN else 0))
         doc = self.cli('show', session['id'])
         self.assertEqual((doc['state'], doc['message']), ('review', 'Session time limit reached'))
         self.assertEqual({c['path'] for c in doc['changes']}, {'draft.txt', 'clock'})
 
-    @unittest.skipUnless(os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
+    @unittest.skipUnless(DARWIN or os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
     def test_vm_backend_runs_the_agent_in_a_separate_kernel(self):
         (self.project / '.env').write_text('API_KEY=topsecret')
         self.toolbox()
@@ -794,7 +798,7 @@ Path('made.txt').write_text(run('hello'))
                 + 'Path("greeting.txt").write_text(subprocess.run(["cmd", "/c", "greet"], capture_output=True, text=True).stdout)'))
         else:
             offline = self.cli('start', self.project, SH, '-c', 'hello > out.txt && greet > greeting.txt')
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + (120 if DARWIN else 25)
         while offline['state'] in ('starting', 'running') and time.monotonic() < deadline:
             time.sleep(0.05)
             offline = self.cli('show', offline['id'])
@@ -856,37 +860,6 @@ print('loopback-ok')
             self.assertIn('loopback-ok', output)
             self.assertNotIn('connected', output)
             self.assertNotIn('resolved', output)
-            return
-        if sys.platform == 'darwin':
-            # No netns on macOS: even host loopback is denied except the private bridge endpoint.
-            host = Upstream()
-            self.addCleanup(host.stop)
-            port = host.server_address[1]
-            script = f'''python3 - <<'EOF'
-import errno, socket
-for host, port in [('1.1.1.1', 443), ('192.168.1.1', 443), ('10.0.0.1', 443), ('127.0.0.1', {port})]:
-    try:
-        socket.create_connection((host, port), timeout=2)
-        print('connected')
-    except OSError as e:
-        print('refused', errno.errorcode[e.errno])
-for family in (socket.AF_ROUTE, socket.AF_SYSTEM):
-    try:
-        socket.socket(family, socket.SOCK_RAW)
-        print('opened-family')
-    except OSError as e:
-        print('family-refused', errno.errorcode[e.errno])
-try:
-    socket.getaddrinfo('example.com', 443)
-    print('resolved')
-except OSError:
-    print('no-dns')
-EOF'''
-            _, _, output = self.session(script)
-            self.assertEqual(output.count('refused EPERM'), 6, output)
-            self.assertIn('no-dns', output)
-            self.assertNotIn('connected', output)
-            self.assertNotIn('opened-family', output)
             return
         script = '''python3 - <<'EOF'
 import errno, socket
@@ -1014,8 +987,9 @@ EOF'''
         time.sleep(0.2)
         leftovers = []
         if sys.platform == 'darwin':
+            # The guest's processes die with its VM: check no VM of this session is still running.
             processes = subprocess.check_output(['/bin/ps', '-axo', 'pid=,args='], text=True)
-            self.assertFalse(any(f'sleep {tag}' in p for p in processes.splitlines()), processes)
+            self.assertFalse(any(f'/{doc["id"]}/' in p for p in processes.splitlines()), processes)
             return
         for proc in Path('/proc').iterdir():
             try:
@@ -1036,12 +1010,17 @@ time.sleep(60)
 ''')
         proc = self.attach(running)
         self.wait_state(running, 'running')
-        time.sleep(0.3)
+        # The guest boots a whole system before the script writes; wait for its first change.
+        deadline = time.monotonic() + WAIT
+        workspace = self.state / running['id'] / 'workspace/draft.txt'
+        while not workspace.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.1)
         self.cli('attach', running['id'], ok=False)
         reviewed = self.cli('finish', running['id'])
         self.assertEqual(reviewed['state'], 'review')
         self.assertEqual([c['path'] for c in reviewed['changes']], ['draft.txt'])
-        proc.wait(timeout=10)
+        proc.wait(timeout=WAIT)
         stopped = self.create('sleep 60', native='''
 import time
 time.sleep(60)
@@ -1049,7 +1028,7 @@ time.sleep(60)
         proc = self.attach(stopped)
         self.wait_state(stopped, 'running')
         self.assertEqual(self.cli('stop', stopped['id'])['state'], 'stopped')
-        proc.wait(timeout=10)
+        proc.wait(timeout=WAIT)
         self.assertFalse((self.state / stopped['id'] / 'workspace').exists())
         self.cli('attach', stopped['id'], ok=False)
 
@@ -1067,7 +1046,7 @@ print('done')
         self.cli('intervene', session['id'], 'stale', 'allow', ok=False)
         self.cli('intervene', session['id'], doc['intervention']['revision'], 'maybe', ok=False)
         self.cli('intervene', session['id'], doc['intervention']['revision'], 'deny')
-        proc.wait(timeout=20)
+        proc.wait(timeout=WAIT)
         self.assertEqual(self.cli('show', session['id'])['changes'], [])
 
     def test_disconnect_pauses_and_resume_continues_the_same_workspace(self):
@@ -1114,19 +1093,19 @@ while True:
         proc = self.attach(session)
         running = self.wait_state(session, 'running')
         self.assertEqual(running['connection'], 'connected')
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + (120 if DARWIN else 10)
         while upstream.requests == 0:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
         upstream.stop()  # The VPN drops.
-        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertEqual(proc.wait(timeout=WAIT), 0)
         paused = self.cli('show', session['id'])
         self.assertEqual((paused['state'], paused['connection']), ('paused', 'disconnected'))
         self.assertEqual(paused['message'], 'Inference connection lost')
         self.assertEqual(paused['changes'], [])
         self.addCleanup(Upstream(port).stop)  # The VPN is back.
         resumed = self.attach(session)
-        self.assertEqual(resumed.wait(timeout=20), 0, resumed.stdout.read())
+        self.assertEqual(resumed.wait(timeout=WAIT), 0, resumed.stdout.read())
         doc = self.cli('show', session['id'])
         self.assertEqual(doc['state'], 'review')
         self.cli('decide', doc['id'], doc['revision'], 'progress.txt')

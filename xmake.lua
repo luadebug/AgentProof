@@ -276,7 +276,7 @@ target("agentproof")
         return import("agentproof.suite").run(target, opt)
     end)
     -- The Windows guest is a virtual machine: a thousand-file session takes about a minute there.
-    local scale = is_plat("windows") and 4 or 1
+    local scale = is_plat("windows") and 4 or is_plat("macosx") and 10 or 1
     add_tests("control_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/control_scan.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "-v"},

@@ -1,6 +1,7 @@
 #pragma once
 // The OS sandbox around an agent. Each OS implements this header under platform/<os>/.
 #include "tools.hpp"
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -19,6 +20,8 @@ struct Unavailable : std::runtime_error {
 
 // Why an agent never ran: it died or timed out while its sandbox was being set up.
 extern const char* const setup_failed;
+// How long the sandbox may take to report readiness (macOS boots a whole guest).
+std::chrono::seconds setup_timeout();
 
 // Checks, before anything is copied or started, that this host can run the policy's tier.
 // Linux: Landlock, unprivileged user namespaces for bubblewrap and, for the VM tier, KVM, QEMU,

@@ -24,7 +24,8 @@ SH = '/bin/sh' if sys.platform == 'darwin' else '/usr/bin/sh'
 TRUE = [support.PYTHON, '-c', 'pass'] if WINDOWS else ['/usr/bin/true']
 GIT = shutil.which('git') if WINDOWS else '/usr/bin/git'
 # Copying and hashing a project of a thousand files is several times slower in the Windows guest.
-TIMEOUT = 90 if WINDOWS else 20
+# The macOS guest boots a Linux VM per job: allow for the nested boot.
+TIMEOUT = 420 if sys.platform == 'darwin' else (90 if WINDOWS else 20)
 
 
 def observe(project):
@@ -228,7 +229,7 @@ class SessionTests(unittest.TestCase):
         run = subprocess.Popen([BIN, 'run', self.project, *remove],
                                env=dict(self.env, AGENTPROOF_AGENT='omp'), stdout=subprocess.PIPE, text=True)
         self.addCleanup(run.kill)
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + (120 if sys.platform == 'darwin' else 25)
         pending = []
         while not pending and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -237,7 +238,7 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(run.poll(), 'run returned before the decision')
         self.assertEqual({c['path'] for c in pending[0]['changes']}, {'source.txt'})
         self.cli('decide', pending[0]['id'], pending[0]['revision'])
-        result = json.loads(run.communicate(timeout=10)[0])
+        result = json.loads(run.communicate(timeout=60 if sys.platform == 'darwin' else 10)[0])
         self.assertEqual((run.returncode, result['state'], result['id']), (0, 'rejected', pending[0]['id']))
         self.assertEqual((result['proposed'], result['agent']), ({'delete': 1}, 'omp'))
         self.assertEqual(observe(self.project), before)
@@ -355,8 +356,6 @@ class SessionTests(unittest.TestCase):
             git update-ref -d refs/heads/main
             echo editable >source.txt
         '''
-        if sys.platform == 'darwin':
-            script = script.replace('/tmp/', '"$TMPDIR"/')
         r = self.finish(self.workload(script, r'''
             import re, tempfile
             git = shutil.which('git')
@@ -483,7 +482,7 @@ class SessionTests(unittest.TestCase):
             Path('source.txt').write_bytes(b'changed\n')
             time.sleep(15)
         ''')
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + (120 if sys.platform == 'darwin' else 5)
         while r['state'] == 'starting' and time.monotonic() < deadline:
             time.sleep(0.02)
             r = self.cli('list')[0]
@@ -595,7 +594,7 @@ class SessionTests(unittest.TestCase):
                 os.fsync(fill.fileno())
             self.src.write_bytes(b'x' * 2_000_000)
             run = self.finish(self.workload('true'), 'failed')
-            self.assertIn('Insufficient storage', run['message'])
+            self.assertIn('Insufficient space', run['message'])
             self.assertFalse(any(e['outcome'] == 'protected' for e in self.cli('events')))
             self.assertEqual(self.src.stat().st_size, 2_000_000)
             return
@@ -637,13 +636,21 @@ class SessionTests(unittest.TestCase):
 
     def test_security_dependency_unavailable(self):
         if sys.platform == 'darwin':
-            def already_sandboxed():
-                library = ctypes.CDLL('/usr/lib/libsandbox.dylib', use_errno=True)
-                error = ctypes.c_char_p()
-                if library.sandbox_init(b'(version 1)(allow default)', 0, ctypes.byref(error)):
-                    raise OSError(ctypes.get_errno(), 'outer sandbox')
-            run = self.finish(self.workload('echo bad >source.txt', setup=already_sandboxed), 'failed')
-            self.assertIn('Seatbelt or kernel descendant tracking', run['message'])
+            # Without the Virtualization.framework guest runner the session fails before anything is copied.
+            directory = self.home / 'isolated-bin'
+            directory.mkdir()
+            shutil.copy2(BIN, directory / BIN.name)
+            for item in BIN.parent.iterdir():
+                if item.name in (BIN.name, 'vm'):
+                    continue
+                (directory / item.name).symlink_to(item)
+            (directory / 'vm').mkdir()
+            isolated = directory / BIN.name
+            started = subprocess.run([str(isolated), 'start', self.project, *TRUE], env=self.env,
+                                     capture_output=True, text=True, timeout=TIMEOUT)
+            run = json.loads(started.stdout.rstrip('\n').rpartition('\n')[2])
+            self.assertEqual(run['state'], 'failed', run)
+            self.assertIn('Disposable VM unavailable', run['message'])
             self.assertFalse(any(e['outcome'] == 'protected' for e in self.cli('events')))
             self.assertEqual(self.src.read_text(), 'private fixture')
             return
@@ -709,16 +716,22 @@ class SessionTests(unittest.TestCase):
                 denied(lambda: os.listdir({str(self.state)!r}))
                 denied(lambda: open(r'C:\Windows\System32\config\SAM', 'rb'))
             '''
-        r = self.finish(self.workload(f"""
+        checks = f"""
             test ! -e '{path}'
             test ! -e '/dev/nvme0n1'
             if python3 -c 'import socket; socket.socket()'; then exit 1; fi
             if ln -s /original/source.txt link; then exit 1; fi
             test ! -e '/run/user'
             test ! -e '/dev/disk'
+        """
+        if sys.platform != 'darwin':
+            # The VM tier boots its own Alpine filesystem with /sys and its own /etc/shadow;
+            # those are guest paths, not host ones.
+            checks += """
             test ! -e '/etc/shadow'
             test ! -e '/sys'
-        """, native))
+            """
+        r = self.finish(self.workload(checks, native))
         self.assertFalse(r['changes'])
         self.assertEqual(path.read_text(), 'changed\n')
 
@@ -761,17 +774,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((self.project / '.env').read_text(), 'API_KEY=topsecret-env')
 
     def test_offline_workspace_size_and_runtime_limits(self):
-        self.policy({'workspace_mib': 1, 'runtime_seconds': 2})
+        # The VM tier's interception file system is slower than tmpfs, so the short runtime limit
+        # applies to the runtime case alone.
+        if sys.platform == 'darwin':
+            self.policy({'workspace_mib': 1})
+        else:
+            self.policy({'workspace_mib': 1, 'runtime_seconds': 2})
         r = self.finish(self.workload('if head -c 3000000 /dev/zero > big; then exit 1; fi; rm big; echo ok > small', r'''
             denied(lambda: Path('big').write_bytes(bytes(3000000)))
             Path('big').unlink()
             Path('small').write_bytes(b'ok\n')
         '''))
         self.assertEqual({c['path'] for c in r['changes']}, {'small'})
+        if sys.platform == 'darwin':
+            self.policy({'workspace_mib': 1, 'runtime_seconds': 2})
         started = time.monotonic()
         r = self.finish(self.workload('sleep 20', 'time.sleep(20)'), 'failed')
         self.assertEqual(r['message'], 'Session time limit')
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.monotonic() - started, 15 + (120 if sys.platform == 'darwin' else 0))
 
     def test_policy_rules_only_tighten_and_unknown_rules_fail(self):
         defaults = self.cli('policy')

@@ -15,9 +15,14 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <Virtualization/Virtualization.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/event.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/sysctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -46,6 +51,8 @@ static void refuse(NSString* message, NSString* fix) {
 static void fail(NSString* what, NSError* error) {
     fprintf(stderr, "agentproof-vm: %s: %s\n", what.UTF8String,
             error ? error.localizedDescription.UTF8String : "failed");
+    if (error) fprintf(stderr, "agentproof-vm: detail code=%ld domain=%s userInfo=%s\n",
+            (long)error.code, error.domain.UTF8String, [[error.userInfo description] UTF8String]);
     finish(125);
 }
 
@@ -81,6 +88,69 @@ static void check(NSString* kernel) {
 
 static VZVirtualMachine* machine;
 
+// One virtio-vsock connection carries a guest /dev/fuse session to the host's interception server.
+struct FusePump {
+    int from;
+    int to;
+};
+
+static void* pump(void* raw) {
+    struct FusePump* pump = raw;
+    char buffer[65536];
+    for (;;) {
+        const ssize_t got = read(pump->from, buffer, sizeof buffer);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        const char* data = buffer;
+        ssize_t left = got;
+        while (left > 0) {
+            const ssize_t wrote = write(pump->to, data, (size_t)left);
+            if (wrote < 0 && errno == EINTR) continue;
+            if (wrote <= 0) goto done;
+            data += wrote;
+            left -= wrote;
+        }
+    }
+done:
+    shutdown(pump->to, SHUT_WR);
+    free(pump);
+    return NULL;
+}
+
+@interface FuseBridge : NSObject <VZVirtioSocketListenerDelegate>
+@property (strong) NSString* socketPath;
+@property (strong) NSMutableArray* connections;
+@end
+
+@implementation FuseBridge
+- (BOOL)listener:(VZVirtioSocketListener*)listener shouldAcceptNewConnection:(VZVirtioSocketConnection*)connection
+          fromSocketDevice:(VZVirtioSocketDevice*)device {
+    (void)listener;
+    (void)device;
+    const char* path = self.socketPath.UTF8String;
+    int peer = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (!path || peer < 0) return NO;
+    struct sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof address.sun_path) { close(peer); return NO; }
+    strcpy(address.sun_path, path);
+    if (connect(peer, (const struct sockaddr*)&address, sizeof address) != 0) { close(peer); return NO; }
+    if (!self.connections) self.connections = [[NSMutableArray alloc] init];
+    [self.connections addObject:connection];
+    const int guest = connection.fileDescriptor;
+    if (guest < 0) { close(peer); return NO; }
+    pthread_t thread;
+    struct FusePump* forward = calloc(1, sizeof *forward);
+    forward->from = guest;
+    forward->to = peer;
+    if (pthread_create(&thread, NULL, pump, forward) == 0) pthread_detach(thread); else free(forward);
+    struct FusePump* back = calloc(1, sizeof *back);
+    back->from = peer;
+    back->to = guest;
+    if (pthread_create(&thread, NULL, pump, back) == 0) pthread_detach(thread); else free(back);
+    return YES;
+}
+@end
 @interface Watcher : NSObject <VZVirtualMachineDelegate>
 @end
 
@@ -139,8 +209,9 @@ int main(int argc, const char** argv) {
         const uint64_t memory = [spec[@"memory_mib"] unsignedLongLongValue] << 20;
         config.memorySize = MAX(VZVirtualMachineConfiguration.minimumAllowedMemorySize,
                                 MIN(memory, VZVirtualMachineConfiguration.maximumAllowedMemorySize));
-        // No network device: the guest has loopback only.
+        // No network device: the guest has loopback only. The socket device is host<->guest only.
         config.networkDevices = @[];
+        config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
         NSMutableArray* ports = [NSMutableArray arrayWithObject:console(STDIN_FILENO, STDOUT_FILENO)];
         for (NSNumber* fd in spec[@"ports"]) [ports addObject:console(fd.intValue, fd.intValue)];
         config.serialPorts = ports;
@@ -156,7 +227,10 @@ int main(int argc, const char** argv) {
         }
         config.directorySharingDevices = shares;
         config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
-        if (![config validateWithError:&error]) fail(@"configuration", error);
+        if (![config validateWithError:&error]) {
+            fprintf(stderr, "userInfo: %s\n", [[error.userInfo description] UTF8String]);
+            fail(@"configuration", error);
+        }
 
         if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved) == 0) {
             // The guest's console owns line editing and signals; keystrokes pass through as typed.
@@ -165,6 +239,24 @@ int main(int argc, const char** argv) {
             raw = tcsetattr(STDIN_FILENO, TCSANOW, &state) == 0;
         }
         machine = [[VZVirtualMachine alloc] initWithConfiguration:config queue:dispatch_get_main_queue()];
+        static NSMutableArray* fuseBridges = nil;
+        if (!fuseBridges) fuseBridges = [[NSMutableArray alloc] init];
+        NSArray* fuseSpecs = spec[@"fuse"];
+        if ([fuseSpecs isKindOfClass:NSArray.class] && fuseSpecs.count > 0) {
+            VZVirtioSocketDevice* sockets = machine.socketDevices.firstObject;
+            for (NSDictionary* entry in fuseSpecs) {
+                NSString* path = entry[@"socket"];
+                NSNumber* port = entry[@"port"];
+                if (![path isKindOfClass:NSString.class] || ![port isKindOfClass:NSNumber.class]) continue;
+                FuseBridge* bridge = [[FuseBridge alloc] init];
+                bridge.socketPath = path;
+                VZVirtioSocketListener* socketListener = [[VZVirtioSocketListener alloc] init];
+                socketListener.delegate = bridge;
+                [fuseBridges addObject:bridge];
+                [fuseBridges addObject:socketListener];
+                [sockets setSocketListener:socketListener forPort:port.unsignedIntValue];
+            }
+        }
         Watcher* watcher = [Watcher new];
         machine.delegate = watcher;
 

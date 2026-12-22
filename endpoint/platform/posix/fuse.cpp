@@ -3,13 +3,24 @@
 #include "workspace_policy.hpp"
 #include "configs.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <map>
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_log.h>
 #include <set>
+#include <vector>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -21,6 +32,7 @@
 #ifdef __APPLE__
 #include "darwin.hpp"
 #include <csignal>
+#include <fuse3/fuse_lowlevel.h>
 // FUSE-T exports the 3.12 loop but its header leaves it undeclared.
 extern "C" int fuse_loop_mt_312(struct fuse* f, struct fuse_loop_config* config);
 #else
@@ -65,22 +77,197 @@ std::uint64_t cost(const struct stat& st) {
     return entry_cost + (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode) ? static_cast<std::uint64_t>(st.st_size) : 0);
 }
 
+#ifdef __APPLE__
+// The guest's kernel speaks FUSE to its own /dev/fuse; a relay in the guest forwards each message
+// over a virtio console to this session. Framing: little-endian uint32 length then the FUSE message.
+bool read_exact(int fd, void* data, std::size_t size) {
+    auto* bytes = static_cast<unsigned char*>(data);
+    while (size) {
+        const auto n = ::read(fd, bytes, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes += n;
+        size -= static_cast<std::size_t>(n);
+    }
+    return true;
+}
+bool write_exact(int fd, const void* data, std::size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    while (size) {
+        const auto n = ::write(fd, bytes, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes += n;
+        size -= static_cast<std::size_t>(n);
+    }
+    return true;
+}
+// The FUSE protocol carries errno values; the host is Darwin while the mounted client is the Linux
+// guest kernel, whose errno numbers differ above the first few values.
+// The guest kernel speaks Linux open(2) flags; libfuse passes them through untouched.
+int host_flags(int flags) {
+    int result = flags & O_ACCMODE;
+    if (flags & 0x40) result |= O_CREAT;
+    if (flags & 0x80) result |= O_EXCL;
+    if (flags & 0x100) result |= O_NOCTTY;
+    if (flags & 0x200) result |= O_TRUNC;
+    if (flags & 0x400) result |= O_APPEND;
+    if (flags & 0x800) result |= O_NONBLOCK;
+    if (flags & 0x1000) result |= O_DSYNC;
+    if (flags & 0x100000) result |= O_SYNC;
+    if (flags & 0x10000) result |= O_DIRECTORY;
+    if (flags & 0x20000) result |= O_NOFOLLOW;
+    if (flags & 0x80000) result |= O_CLOEXEC;
+    return result;
+}
+int linux_errno(int value) {
+    switch (value) {
+        case EDEADLK: return 35;
+        case EAGAIN: return 11;
+        case EINPROGRESS: return 115;
+        case EALREADY: return 114;
+        case ENOTSOCK: return 88;
+        case EDESTADDRREQ: return 89;
+        case EMSGSIZE: return 90;
+        case EPROTOTYPE: return 91;
+        case ENOPROTOOPT: return 92;
+        case EPROTONOSUPPORT: return 93;
+        case ESOCKTNOSUPPORT: return 94;
+        case ENOTSUP: return 95;
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+        case EOPNOTSUPP: return 95;
+#endif
+        case EPFNOSUPPORT: return 96;
+        case EAFNOSUPPORT: return 97;
+        case EADDRINUSE: return 98;
+        case EADDRNOTAVAIL: return 99;
+        case ENETDOWN: return 100;
+        case ENETUNREACH: return 101;
+        case ENETRESET: return 102;
+        case ECONNABORTED: return 103;
+        case ECONNRESET: return 104;
+        case ENOBUFS: return 105;
+        case EISCONN: return 106;
+        case ENOTCONN: return 107;
+        case ESHUTDOWN: return 108;
+        case ETOOMANYREFS: return 109;
+        case ETIMEDOUT: return 110;
+        case ECONNREFUSED: return 111;
+        case ELOOP: return 40;
+        case ENAMETOOLONG: return 36;
+        case EHOSTDOWN: return 112;
+        case EHOSTUNREACH: return 113;
+        case ENOTEMPTY: return 39;
+        case EUSERS: return 87;
+        case EDQUOT: return 122;
+        case ESTALE: return 116;
+        case EREMOTE: return 66;
+        case ENOLCK: return 37;
+        case ENOSYS: return 38;
+        case EOVERFLOW: return 75;
+        case ECANCELED: return 125;
+        case EIDRM: return 43;
+        case ENOMSG: return 42;
+        case EILSEQ: return 84;
+        case EBADMSG: return 74;
+        case EMULTIHOP: return 72;
+        case ENODATA: return 61;
+        case ENOLINK: return 67;
+        case ENOSR: return 63;
+        case ENOSTR: return 60;
+        case EPROTO: return 71;
+        case ETIME: return 62;
+#ifdef ENOATTR
+        case ENOATTR: return 61;
+#endif
+        default: return value;
+    }
+}
+std::mutex channel_lock;
+ssize_t channel_read(int fd, void* buf, std::size_t size, void*) {
+    std::uint32_t length = 0;
+    if (!read_exact(fd, &length, sizeof length)) return 0;
+    if (!length || length > size) return -EIO;
+    if (!read_exact(fd, buf, length)) return 0;
+    return static_cast<ssize_t>(length);
+}
+ssize_t channel_writev(int fd, struct iovec* iov, int count, void*) {
+    std::size_t total = 0;
+    for (int i = 0; i < count; ++i) total += iov[i].iov_len;
+    unsigned char header[16] = {};
+    std::size_t copied = 0;
+    for (int i = 0; i < count && copied < sizeof header; ++i) {
+        const auto take = std::min(sizeof header - copied, iov[i].iov_len);
+        std::memcpy(header + copied, iov[i].iov_base, take);
+        copied += take;
+    }
+    if (copied == sizeof header) {
+        std::int32_t error = 0;
+        std::memcpy(&error, header + 4, sizeof error);
+        if (error) {
+            error = -linux_errno(-error);
+            std::memcpy(header + 4, &error, sizeof error);
+        }
+    }
+    const auto length = static_cast<std::uint32_t>(total);
+    std::lock_guard lock(channel_lock);
+    if (!write_exact(fd, &length, sizeof length)) return -EPIPE;
+    if (copied == sizeof header) {
+        if (!write_exact(fd, header, sizeof header)) return -EPIPE;
+        std::size_t skip = 16;
+        for (int i = 0; i < count; ++i) {
+            std::size_t len = iov[i].iov_len;
+            if (skip) {
+                const auto taken = std::min(skip, len);
+                skip -= taken;
+                len -= taken;
+                if (!len) continue;
+                const auto* base = static_cast<const unsigned char*>(iov[i].iov_base) + taken;
+                if (!write_exact(fd, base, len)) return -EPIPE;
+            } else if (len && !write_exact(fd, iov[i].iov_base, len)) {
+                return -EPIPE;
+            }
+        }
+    } else {
+        for (int i = 0; i < count; ++i)
+            if (iov[i].iov_len && !write_exact(fd, iov[i].iov_base, iov[i].iov_len)) return -EPIPE;
+    }
+    return static_cast<ssize_t>(total);
+}
+#endif
+
 struct Fuse final : Policy {
     int root = -1, original = -1;
     fs::path mountpoint;
+#ifdef __APPLE__
+    int listener = -1;
+    fs::path socket_path;
+    std::atomic<int> connection{-1};
+    std::atomic<bool> stopping{false};
+#endif
     std::set<int> truncating, creating;
+    // Stable per-entry directory cursors for resumable readdir (see Fuse::readdir).
+    std::map<std::string, std::map<std::string, std::uint64_t>> cursors;
+    std::uint64_t next_cursor = 1;
     fuse* session = nullptr;
     std::thread loop;
 
     ~Fuse() override {
-        // The sandbox is gone; dropping the last mount reference aborts the connection and ends the loop.
 #ifdef __APPLE__
-        if (session) ::unmount(mountpoint.c_str(), MNT_FORCE);
-#else
-        if (session) ::umount2(mountpoint.c_str(), MNT_DETACH);
-#endif
+        stopping = true;
+        if (session) fuse_session_exit(fuse_get_session(session));
+        const int client = connection.exchange(-1);
+        if (client >= 0) ::shutdown(client, SHUT_RDWR);
         if (loop.joinable()) loop.join();
         if (session) fuse_destroy(session);
+        if (listener >= 0) ::close(listener);
+        if (!socket_path.empty()) ::unlink(socket_path.c_str());
+#else
+        // The sandbox is gone; dropping the last mount reference aborts the connection and ends the loop.
+        if (session) ::umount2(mountpoint.c_str(), MNT_DETACH);
+        if (loop.joinable()) loop.join();
+        if (session) fuse_destroy(session);
+#endif
         if (root >= 0) ::close(root);
         if (original >= 0) ::close(original);
     }
@@ -200,6 +387,8 @@ struct Fuse final : Policy {
 
     static void* init(fuse_conn_info* conn, fuse_config* cfg) {
         conn->want |= conn->capable & FUSE_CAP_ATOMIC_O_TRUNC;
+        // Keep the per-request bound (and the guest's FUSE read buffer) small on every host.
+        conn->max_write = 128u << 10;
         cfg->hard_remove = 1; // Never rename open files to .fuse_hidden*.
         cfg->use_ino = 1;
         cfg->entry_timeout = 0;
@@ -235,17 +424,46 @@ struct Fuse final : Policy {
         return 0;
     }
 
-    static int readdir(const char* path, void* buf, fuse_fill_dir_t fill, off_t, fuse_file_info*, fuse_readdir_flags) {
-        self().touch();
+    // A directory is resumed by the stable cursor of its last entry, never by its position:
+    // FUSE-T serves the mount over NFS, which pages READDIR and reopens the host directory for
+    // every chunk, so entries removed between chunks must not shift the rest.
+    static std::vector<std::string> list(const char* path, int& error) {
         const int fd = beneath(self().root, relative(path), O_RDONLY | O_DIRECTORY);
-        if (fd < 0) return fd;
+        if (fd < 0) {
+            error = -fd;
+            return {};
+        }
         DIR* stream = ::fdopendir(fd);
         if (!stream) {
+            error = errno;
             ::close(fd);
-            return -errno;
+            return {};
         }
-        while (const auto* item = ::readdir(stream)) fill(buf, item->d_name, nullptr, 0, FUSE_FILL_DIR_DEFAULTS);
+        std::vector<std::string> names;
+        while (const auto* item = ::readdir(stream)) names.emplace_back(item->d_name);
         ::closedir(stream);
+        return names;
+    }
+    static int readdir(const char* path, void* buf, fuse_fill_dir_t fill, off_t offset, fuse_file_info*,
+                       fuse_readdir_flags) {
+        auto& s = self();
+        s.touch();
+        int error = 0;
+        auto names = list(path, error);
+        if (error) return -error;
+        std::lock_guard lock(s.mutation);
+        auto& cursors = s.cursors[relative(path)];
+        for (auto& name : names)
+            if (!cursors.contains(name)) cursors.emplace(name, s.next_cursor++);
+        std::sort(names.begin(), names.end(), [&](const std::string& a, const std::string& b) {
+            return cursors.at(a) < cursors.at(b);
+        });
+        const auto after = offset > 0 ? static_cast<std::uint64_t>(offset) : 0;
+        for (auto& name : names) {
+            const auto cursor = cursors.at(name);
+            if (cursor <= after) continue;
+            if (fill(buf, name.c_str(), nullptr, static_cast<off_t>(cursor), FUSE_FILL_DIR_DEFAULTS)) break;
+        }
         return 0;
     }
 
@@ -254,6 +472,9 @@ struct Fuse final : Policy {
     static int open(const char* path, fuse_file_info* fi) {
         auto& s = self();
         s.touch();
+#ifdef __APPLE__
+        fi->flags = host_flags(fi->flags);
+#endif
         const auto rel = relative(path);
         const bool writing = (fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & O_TRUNC);
         if (s.secret(rel)) return -s.guarded(rel);
@@ -290,6 +511,9 @@ struct Fuse final : Policy {
     static int create(const char* path, mode_t mode, fuse_file_info* fi) {
         auto& s = self();
         s.touch();
+#ifdef __APPLE__
+        fi->flags = host_flags(fi->flags);
+#endif
         const auto rel = relative(path);
         if (int e = s.guarded(rel)) return -e;
         if (s.live(rel)) if (int e = s.modify(rel)) return -e;
@@ -328,6 +552,9 @@ struct Fuse final : Policy {
     static int write(const char* path, const char* buf, size_t size, off_t offset, fuse_file_info* fi) {
         auto& s = self();
         s.touch();
+#ifdef __APPLE__
+        fi->flags = host_flags(fi->flags);
+#endif
         const int fd = static_cast<int>(fi->fh);
         std::lock_guard guard(s.mutation);
         struct stat before{};
@@ -617,18 +844,38 @@ void Fuse::serve(const fs::path& backing, const fs::path& source, const fs::path
     // libfuse writes diagnostics to stderr, which is the employee's terminal.
     fuse_set_log_func([](fuse_log_level, const char*, va_list) {});
 #ifdef __APPLE__
-    // FUSE-T serves the mount over a local NFS connection. A write after the kernel drops it
-    // must fail with EPIPE instead of killing the endpoint; children restore the default.
-    ::signal(SIGPIPE, SIG_IGN);
-    // nobrowse keeps the volume out of Finder; noattrcache shows host restores at once.
-    char name[] = "agentproof", flag[] = "-o", options[] = "nobrowse,noattrcache";
-    char* argv[] = {name, flag, options, nullptr};
-    fuse_args args = FUSE_ARGS_INIT(3, argv);
+    // No host mount: the guest kernel mounts FUSE itself and forwards every request here over a
+    // virtio console. The listening socket sits beside the mountpoint for the VM runner to join.
+    char name[] = "agentproof";
+    char* argv[] = {name, nullptr};
+    fuse_args args = FUSE_ARGS_INIT(1, argv);
     session = fuse_new(&args, &ops, sizeof ops, this);
-    if (!session || fuse_mount(session, mountpoint.c_str())) {
-        if (session) fuse_destroy(session);
+    if (!session) throw std::runtime_error("Cannot start interception workspace");
+    // AF_UNIX paths are short and session directories can be deep; keep the socket in /tmp.
+    socket_path = fs::path("/tmp") /
+                  ("agentproof-" + mountpoint.parent_path().filename().string() + "-" +
+                   mountpoint.filename().string() + ".sock");
+    if (socket_path.string().size() >= sizeof(sockaddr_un{}.sun_path)) {
+        fuse_destroy(session);
         session = nullptr;
-        throw std::runtime_error("Cannot start interception workspace");
+        throw std::runtime_error("Interception socket path too long");
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::strcpy(address.sun_path, socket_path.c_str());
+    ::unlink(socket_path.c_str());
+    listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener >= 0) ::fcntl(listener, F_SETFD, FD_CLOEXEC);
+    const mode_t previous_umask = ::umask(0077);
+    const int bound = listener >= 0 ? ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) : -1;
+    ::umask(previous_umask);
+    if (listener < 0 || bound || ::listen(listener, 1)) {
+        const int error = errno;
+        if (listener >= 0) ::close(listener);
+        listener = -1;
+        fuse_destroy(session);
+        session = nullptr;
+        throw std::system_error(error, std::generic_category(), "Interception socket");
     }
 #else
     const int device = ::open("/dev/fuse", O_RDWR | O_CLOEXEC);
@@ -652,12 +899,32 @@ void Fuse::serve(const fs::path& backing, const fs::path& source, const fs::path
         throw std::runtime_error("Cannot start interception workspace");
     }
 #endif
+#ifdef __APPLE__
+    loop = std::thread([this] {
+        int client = -1;
+        while (!stopping) {
+            pollfd ready{listener, POLLIN, 0};
+            if (::poll(&ready, 1, 100) <= 0) continue;
+            client = ::accept(listener, nullptr, nullptr);
+            break;
+        }
+        if (client < 0) return;
+        connection = client;
+        static const fuse_custom_io io = {channel_writev, channel_read, nullptr, nullptr, nullptr};
+        if (fuse_session_custom_io(fuse_get_session(session), &io, client) != 0) {
+            ::close(client);
+            return;
+        }
+        fuse_loop(session);
+    });
+#else
     loop = std::thread([session = session] {
         auto* config = fuse_loop_cfg_create();
         fuse_loop_cfg_set_max_threads(config, 32);
         fuse_loop_mt(session, config);
         fuse_loop_cfg_destroy(config);
     });
+#endif
 }
 } // namespace
 

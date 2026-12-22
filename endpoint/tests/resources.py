@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import support
 
 WINDOWS = sys.platform == 'win32'
+DARWIN = sys.platform == 'darwin'
 if not WINDOWS:
     import pwd
 BIN = Path(sys.argv.pop(1)).resolve()
@@ -153,7 +154,7 @@ class ResourceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = Path(tmp.name).resolve()
         self.project = self.tmp / 'project'
         self.project.mkdir()
         (self.project / 'source.txt').write_text('fixture')
@@ -173,10 +174,30 @@ class ResourceTests(unittest.TestCase):
         support.private_directory(self.tmp / 'state' / support.STATE_NAME)
         (self.tmp / 'state' / support.STATE_NAME / 'policy.json').write_text(json.dumps(rules))
 
+    def absent_runner(self):
+        """The endpoint in a helper directory without the VM runner: its preflight cannot succeed."""
+        directory = self.tmp / 'isolated-bin'
+        directory.mkdir()
+        shutil.copy2(BIN, directory / BIN.name)
+        for item in BIN.parent.iterdir():
+            if item.name in (BIN.name, 'vm'):
+                continue
+            (directory / item.name).symlink_to(item)
+        (directory / 'vm').mkdir()
+        return directory / BIN.name
+
+    def cli_binary(self, binary, *args, ok=True):
+        result = subprocess.run([str(binary), *map(str, args)], env=self.env, capture_output=True, text=True,
+                                timeout=30, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
+        return json.loads(result.stdout.rstrip('\n').rpartition('\n')[2])
+
     def test_limits_cover_the_process_tree_but_not_the_controller(self):
         policy = self.cli('policy')
         if WINDOWS:
             return self.windows_job_limits(policy)
+        if DARWIN:
+            return self.macos_vm_limits(policy)
         with subprocess.Popen([BIN, 'run', self.project, '/usr/bin/sh', '-ec',
                                'sleep 20 & sleep 20 & wait'], env=self.env,
                               stdout=subprocess.PIPE, text=True) as run:
@@ -210,6 +231,42 @@ class ResourceTests(unittest.TestCase):
                     if session['state'] in ('starting', 'running'):
                         self.cli('stop', session['id'])
             self.assertEqual(json.loads(run.communicate(timeout=5)[0])['state'], 'stopped')
+
+    def macos_vm_limits(self, policy):
+        # The guest enforces the limits inside its own kernel: the VM is sized from the policy and the
+        # guest receives the task limit; the controller stays outside the guest.
+        with subprocess.Popen([BIN, 'run', self.project, '/bin/sh', '-ec', 'sleep 20 & sleep 20 & wait'],
+                              env=self.env, stdout=subprocess.PIPE, text=True) as run:
+            try:
+                spec = config = None
+                deadline = time.monotonic() + 90
+                root = self.tmp / 'state' / support.STATE_NAME
+                while time.monotonic() < deadline:
+                    if run.poll() is not None:
+                        self.fail(f'Controller exited early: {run.stdout.read()}')
+                    for entry in root.glob('*'):
+                        spec_file, config_file = entry / 'vm' / 'spec.json', entry / 'vm' / 'boot' / 'config.json'
+                        if spec_file.is_file() and config_file.is_file():
+                            spec = json.loads(spec_file.read_text())
+                            config = json.loads(config_file.read_text())
+                            break
+                    if spec is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(spec, 'The guest specification was never written')
+                self.assertEqual(set(spec), {'kernel', 'initrd', 'cmdline', 'cpus', 'memory_mib', 'shares', 'ports',
+                                      'fuse'})
+                self.assertEqual([entry['port'] for entry in spec['fuse']], [5000])
+                self.assertEqual(spec['memory_mib'], policy['memory_mib'])
+                self.assertEqual(spec['cpus'], max(1, min(os.cpu_count() or 1, -(-policy['cpu_percent'] // 100))))
+                self.assertEqual(config['tasks'], policy['tasks'])
+                self.assertEqual(config['mode'], 'job')
+                self.assertEqual(config['uid'], os.getuid())
+            finally:
+                for session in self.cli('list'):
+                    if session['state'] in ('starting', 'running'):
+                        self.cli('stop', session['id'])
+            self.assertEqual(json.loads(run.communicate(timeout=60)[0])['state'], 'stopped')
 
     def windows_job_limits(self, policy):
         # The protected workload keeps two sleepers alive; the job is then found and read from outside.
@@ -274,6 +331,15 @@ class ResourceTests(unittest.TestCase):
             self.assertFalse(any(e['session'] == result['id'] and e['outcome'] == 'protected'
                                  for e in self.cli('events')))
             return
+        if DARWIN:
+            # Without the guest runner the VM cannot be prepared: the launch fails before anything runs.
+            isolated = self.absent_runner()
+            result = self.cli_binary(isolated, 'run', self.project, '/usr/bin/true')
+            self.assertEqual(result['state'], 'failed', result)
+            self.assertIn('Disposable VM unavailable:', result['message'])
+            self.assertFalse(any(e['session'] == result['id'] and e['outcome'] == 'protected'
+                                 for e in self.cli('events')))
+            return
         for path in (f'/run/user/{os.getuid()}', '/sys/fs/cgroup'):
             with self.subTest(masked=path):
                 result = self.cli('run', self.project, '/usr/bin/true', setup=lambda: mask_dependency(path))
@@ -295,6 +361,26 @@ class ResourceTests(unittest.TestCase):
             self.policy({'backend': 'vm'})
             paused = self.cli('attach', session['id'])
             self.assertEqual((paused['state'], paused['message'], 'fix' in paused), ('paused', reason, False))
+            self.assertFalse(any(e['session'] == session['id'] and e['outcome'] == 'protected'
+                                 for e in self.cli('events')))
+            return
+        if DARWIN:
+            # The macOS prerequisite is the Virtualization.framework guest runner beside the endpoint.
+            isolated = self.absent_runner()
+            fix = 'Rebuild AgentProof: xmake build agentproof'
+            self.policy({'backend': 'vm'})
+            refused = self.cli_binary(isolated, 'create', self.project, '-', '/usr/bin/true', ok=False)
+            self.assertTrue(refused['error'].startswith('Disposable VM unavailable: '), refused)
+            self.assertIn('guest runner', refused['error'])
+            self.assertEqual(refused['fix'], fix)
+            self.assertEqual(self.cli('list'), [])
+            # A session created before the policy moved to the VM tier stops at launch with the same answer.
+            self.policy({})
+            session = self.cli('create', self.project, '-', '/usr/bin/true')
+            self.policy({'backend': 'vm'})
+            paused = self.cli_binary(isolated, 'attach', session['id'])
+            self.assertEqual((paused['state'], paused['fix']), ('paused', fix))
+            self.assertIn('guest runner', paused['message'])
             self.assertFalse(any(e['session'] == session['id'] and e['outcome'] == 'protected'
                                  for e in self.cli('events')))
             return
@@ -332,6 +418,16 @@ class ResourceTests(unittest.TestCase):
             failed = self.cli('run', self.project, support.PYTHON, '-c', 'pass', prefix=masked)
             self.assertEqual(failed['state'], 'failed')
             self.assertIn('NUL device', failed['message'])
+            return
+        if DARWIN:
+            # Without the guest runner the macOS prerequisite is explained before the project is copied.
+            isolated = self.absent_runner()
+            refused = self.cli_binary(isolated, 'create', self.project, '-', '/usr/bin/true', ok=False)
+            self.assertTrue(refused['error'].startswith('Disposable VM unavailable: '), refused)
+            self.assertEqual(self.cli('list'), [])
+            failed = self.cli_binary(isolated, 'run', self.project, '/usr/bin/true')
+            self.assertEqual(failed['state'], 'failed')
+            self.assertIn('Disposable VM unavailable:', failed['message'])
             return
         # Inside this wrapper the kernel refuses every further user namespace.
         blocked = (shutil.which('bwrap'), '--unshare-user', '--disable-userns', '--dev-bind', '/', '/')

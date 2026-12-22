@@ -145,16 +145,18 @@ class EvidenceTests(unittest.TestCase):
     @unittest.skipUnless(BIN, 'requires the endpoint executable')
     def test_real_demo_export_and_review(self):
         state = {'LOCALAPPDATA' if sys.platform == 'win32' else 'XDG_STATE_HOME': str(self.home)}
+        # macOS runs each demonstration in a Virtualization.framework guest: allow for its boot.
+        slow = sys.platform == 'darwin'
 
         def endpoint(*args):
             proc = subprocess.run([BIN, *args], env=dict(os.environ, **state),
-                                  capture_output=True, timeout=90 if sys.platform == 'win32' else 20)
+                                  capture_output=True, timeout=120 if slow else (90 if sys.platform == 'win32' else 20))
             self.assertEqual(proc.returncode, 0, proc.stdout[:400])
             return proc.stdout
 
         def proposal(kind):
             run = json.loads(endpoint('demo', kind, 'part-0'))
-            deadline = time.monotonic() + (60 if sys.platform == 'win32' else 15)
+            deadline = time.monotonic() + (120 if slow else (60 if sys.platform == 'win32' else 15))
             while run['state'] in ('starting', 'running') and time.monotonic() < deadline:
                 time.sleep(0.025)
                 run = json.loads(endpoint('show', run['id']))

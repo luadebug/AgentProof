@@ -26,6 +26,19 @@ UNAVAILABLE = (b'HTTP/1.1 403 Offline\r\nConnection: close\r\nx-should-retry: fa
 
 
 class Relay(socketserver.BaseRequestHandler):
+    @staticmethod
+    def refuse(client):
+        # Answer before reading the body; half-close and drain so the client sees the response,
+        # not a reset from a socket closed with unread bytes on macOS.
+        try:
+            client.sendall(UNAVAILABLE)
+            client.shutdown(socket.SHUT_WR)
+            client.settimeout(1)
+            while client.recv(65536):
+                pass
+        except OSError:
+            pass
+
     def handle(self):
         client = self.request
         client.settimeout(10)
@@ -34,7 +47,7 @@ class Relay(socketserver.BaseRequestHandler):
             # After a failed connect every request is answered at once for a while, so a retrying
             # client cannot turn a missing broker into a busy loop.
             if time.monotonic() < server.retry_at:
-                client.sendall(UNAVAILABLE)
+                self.refuse(client)
                 return
             initial = b''
             if server.token:
@@ -51,7 +64,7 @@ class Relay(socketserver.BaseRequestHandler):
                         if line.partition(b':')[0].lower() == b'authorization']
                 if not separator or len(headers) > 65536 or len(auth) != 1 or not hmac.compare_digest(
                         auth[0], b'Bearer ' + server.token.encode('ascii')):
-                    client.sendall(UNAVAILABLE)
+                    self.refuse(client)
                     return
                 initial = b'\r\n'.join(line for line in lines if
                                        line.partition(b':')[0].lower() != b'authorization') + separator + body
@@ -61,7 +74,7 @@ class Relay(socketserver.BaseRequestHandler):
                         self.windows_relay(client, broker, initial)
                 except OSError:
                     server.offline()
-                    client.sendall(UNAVAILABLE)
+                    self.refuse(client)
                 return
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as broker:
                 broker.settimeout(10)
@@ -69,7 +82,7 @@ class Relay(socketserver.BaseRequestHandler):
                     broker.connect(server.path)
                 except OSError:
                     server.offline()
-                    client.sendall(UNAVAILABLE)
+                    self.refuse(client)
                     return
                 if initial:
                     broker.sendall(initial)

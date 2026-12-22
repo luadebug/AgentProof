@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 using namespace std::chrono_literals;
 const char* const setup_failed = "Sandbox, resource limit or Landlock setup failed before execution";
+std::chrono::seconds setup_timeout() { return std::chrono::seconds(30); }
 namespace {
 std::uint64_t limit(const json& rules, const char* key) { return rules.at(key).get<std::uint64_t>(); }
 std::wstring package(const fs::path& dir) {

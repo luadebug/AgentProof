@@ -7,6 +7,7 @@ Apple's Virtualization.framework they are extra virtio console devices, the gues
 sees /dev/hvc1, /dev/hvc2, ... in the order the boot config lists them.
 """
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -17,6 +18,7 @@ import signal
 import socket
 import struct
 import termios
+import tty
 import threading
 
 RB_POWER_OFF = 0x4321FEDC
@@ -117,16 +119,80 @@ CONSOLE_PORTS = []
 
 
 def port(name):
+    # Virtualization.framework consoles have no names: /dev/hvcN in config order. They come up
+    # as terminals with line discipline and echo; the protocol needs a raw byte stream.
+    if CONSOLE_PORTS:
+        short = name.rsplit('.', 1)[-1]
+        if short not in CONSOLE_PORTS:
+            raise SystemExit(f'agentproof-vm: missing port {name}')
+        import tty
+        fd = os.open(f'/dev/hvc{CONSOLE_PORTS.index(short) + 1}', os.O_RDWR | os.O_CLOEXEC)
+        tty.setraw(fd)
+        return fd
     named = Path('/sys/class/virtio-ports')
     if named.is_dir():
         for entry in named.iterdir():
-            if (entry / 'name').read_text().strip() == name:
+            label = entry / 'name'
+            if label.is_file() and label.read_text().strip() == name:
                 return os.open(f'/dev/{entry.name}', os.O_RDWR | os.O_CLOEXEC)
-        raise SystemExit(f'agentproof-vm: missing port {name}')
-    short = name.rsplit('.', 1)[-1]
-    if short not in CONSOLE_PORTS:
-        raise SystemExit(f'agentproof-vm: missing port {name}')
-    return os.open(f'/dev/hvc{CONSOLE_PORTS.index(short) + 1}', os.O_RDWR | os.O_CLOEXEC)
+    raise SystemExit(f'agentproof-vm: missing port {name}')
+
+
+def fuse_bridge(fd, channel):
+    """Relay the guest kernel's FUSE protocol to the host interception file system."""
+    buffer = b''
+    while True:
+        ready, _, _ = select.select([fd, channel], [], [])
+        if fd in ready:
+            request = os.read(fd, 135168)
+            if not request:
+                return
+            write_all(channel, struct.pack('<I', len(request)) + request)
+        if channel in ready:
+            chunk = os.read(channel, 65536)
+            if not chunk:
+                return
+            buffer += chunk
+            while len(buffer) >= 4:
+                size = struct.unpack('<I', buffer[:4])[0]
+                if len(buffer) < 4 + size:
+                    break
+                message, buffer = buffer[4:4 + size], buffer[4 + size:]
+                try:
+                    write_all(fd, message)
+                except OSError as error:
+                    # The kernel can drop a request (for example after an interrupted wait); the
+                    # late reply has nowhere to go, but the session continues.
+                    if error.errno != errno.ENOENT:
+                        raise
+
+
+def fuse_mount(port_number, target, uid, gid):
+    """Mount the host's interception file system at TARGET; its FUSE session is a host vsock listener."""
+    sock = socket.socket(getattr(socket, 'AF_VSOCK', 40), socket.SOCK_STREAM)
+    sock.connect((2, port_number))
+    channel = sock.fileno()
+    os.makedirs(target, mode=0o755, exist_ok=True)
+    fd = os.open('/dev/fuse', os.O_RDWR | os.O_CLOEXEC)
+    # Root (PID 1 and the relay) must traverse the mount too: FUSE denies every foreign uid without allow_other.
+    options = f'fd={fd},rootmode=40777,user_id={uid},group_id={gid},allow_other,default_permissions'
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(b'agentproof', target.encode(), b'fuse', MS_NOSUID | MS_NODEV, options.encode()):
+        raise OSError(ctypes.get_errno(), f'mount {target}')
+    pid = os.fork()
+    if pid == 0:
+        sock.detach()
+        try:
+            fuse_bridge(fd, channel)
+        except BaseException:
+            import traceback
+            console = os.open('/dev/hvc0', os.O_WRONLY)
+            with os.fdopen(console, 'w') as stream:
+                traceback.print_exc(file=stream)
+        finally:
+            os._exit(0)
+    os.close(fd)
+    sock.close()
 
 
 def loopback():
@@ -176,16 +242,74 @@ def lead(worker):
     os._exit(code if code >= 0 else 128 - code)
 
 
+def lead_pipes(worker, console, to_worker, from_worker):
+    """Lead for a non-terminal host attachment: the agent gets pipes, as on the Linux tier."""
+    for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(number, signal.SIG_IGN)
+    os.set_blocking(from_worker, False)
+    status = 0
+    try:
+        while True:
+            ready, _, _ = select.select([console, from_worker], [], [], 0.05)
+            if console in ready:
+                data = os.read(console, 65536)
+                if data:
+                    write_all(to_worker, data)
+            if from_worker in ready:
+                try:
+                    data = os.read(from_worker, 65536)
+                except BlockingIOError:
+                    data = b''
+                if data:
+                    write_all(console, data)
+            pid, status = os.waitpid(worker, os.WNOHANG)
+            if pid == worker:
+                break
+        while True:
+            ready, _, _ = select.select([from_worker], [], [], 0.2)
+            if not ready:
+                break
+            try:
+                data = os.read(from_worker, 65536)
+            except BlockingIOError:
+                continue
+            if not data:
+                break
+            write_all(console, data)
+    except Exception:
+        status = 1
+    code = os.waitstatus_to_exitcode(status)
+    os._exit(code if code >= 0 else 128 - code)
+
+
 def agent(config, console, ctl):
     """Child: the agent's session on the console, the handshake on 3, then the guard."""
     try:
-        os.setsid()
-        fcntl.ioctl(console, termios.TIOCSCTTY, 0)
-        for fd in (0, 1, 2):
-            os.dup2(console, fd)
-        worker = os.fork()
-        if worker:
-            lead(worker)
+        if config.get('console_tty', True):
+            os.setsid()
+            fcntl.ioctl(console, termios.TIOCSCTTY, 0)
+            for fd in (0, 1, 2):
+                os.dup2(console, fd)
+            worker = os.fork()
+            if worker:
+                lead(worker)
+        else:
+            tty.setraw(console)
+            to_worker_r, to_worker_w = os.pipe()
+            from_worker_r, from_worker_w = os.pipe()
+            worker = os.fork()
+            if worker:
+                os.close(to_worker_r)
+                os.close(from_worker_w)
+                lead_pipes(worker, console, to_worker_w, from_worker_r)
+            os.close(to_worker_w)
+            os.close(from_worker_r)
+            os.dup2(to_worker_r, 0)
+            os.dup2(from_worker_w, 1)
+            os.dup2(from_worker_w, 2)
+            for fd in (to_worker_r, from_worker_w):
+                if fd > 2:
+                    os.close(fd)
         if ctl == 3:  # dup2 onto itself would keep close-on-exec
             os.set_inheritable(3, True)
         else:
@@ -242,6 +366,9 @@ def job(config, console, ctl):
         else:
             argv = ['/guard', '/agent', *config['command']]
         os.execve('/guard', argv, env)
+    except Exception:
+        import traceback
+        traceback.print_exc()
     finally:
         os._exit(126)
 
@@ -250,8 +377,16 @@ def main():
     config = json.loads(Path('/boot/config.json').read_text())
     CONSOLE_PORTS.extend(config.get('ports', ()))
     socket.sethostname('agentproof-vm')
+    passwd = Path('/boot/passwd')
+    if passwd.is_file() and not Path('/etc/passwd').is_symlink():
+        Path('/etc/passwd').write_bytes(passwd.read_bytes())
     loopback()
     tools(config['tools'])
+    fuses = config.get('fuse') or {}
+    if 'work' in fuses:
+        fuse_mount(fuses['work'], '/work', config['uid'], config['gid'])
+    if config.get('mode') != 'job' and 'home' in fuses:
+        fuse_mount(fuses['home'], '/home/agent', config['uid'], config['gid'])
     ctl = port('agentproof.ctl')
     console = os.open('/dev/hvc0', os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
     if config.get('mode') == 'job':

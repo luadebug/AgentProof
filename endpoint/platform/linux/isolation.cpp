@@ -28,6 +28,7 @@ namespace fs = std::filesystem;
 using std::string;
 
 const char* const setup_failed = "Sandbox, resource limit or Landlock setup failed before execution";
+std::chrono::seconds setup_timeout() { return std::chrono::seconds(30); }
 
 namespace {
 void check(bool ok, const char* operation) {

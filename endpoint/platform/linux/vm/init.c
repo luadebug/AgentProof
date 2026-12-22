@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -48,9 +49,18 @@ int main(void) {
         share("usr", "/usr", MS_RDONLY);
     // The guard, launcher and agent executable.
     share("boot", "/boot", MS_RDONLY);
-    share("work", "/work", 0);
-    // The agent's own state, for example omp's SQLite databases.
-    share("home", "/home/agent", 0);
+    // The FUSE tier (agentproof-fuse=1) mounts /work and /home/agent in guest.py from the host's
+    // interception file systems; the virtiofs tier gets them as shares.
+    char command[1024] = {};
+    int command_fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    ssize_t used = command_fd >= 0 ? read(command_fd, command, sizeof command - 1) : 0;
+    if (command_fd >= 0) close(command_fd);
+    const int fuse_tier = used > 0 && strstr(command, "agentproof-fuse=1");
+    if (!fuse_tier) {
+        share("work", "/work", 0);
+        // The agent's own state, for example omp's SQLite databases.
+        share("home", "/home/agent", 0);
+    }
     // A demonstration job sees the original read-only; other sessions have no such share.
     if (mkdir("/original", 0755) == 0 &&
         mount("original", "/original", "virtiofs", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0)
