@@ -205,7 +205,11 @@ struct WinFsp final : Policy {
                           BOOLEAN append, BOOLEAN constrained, PULONG count, FSP_FSCTL_FILE_INFO* out) {
         return safely([&]() -> NTSTATUS {
             auto& s = self(fs); s.touch(); auto& c = *static_cast<OpenFile*>(context); *count = 0;
-            std::lock_guard guard(s.mutation); const auto old = win::size(c.file), initial = c.truncate ? 0 : old;
+            std::lock_guard guard(s.mutation);
+            // Like the FUSE backend, consume the deferred truncate before the review: a denied replacement
+            // must leave the previous bytes in place, not truncate them at handle close.
+            const bool truncate = c.truncate; c.truncate = false;
+            const auto old = win::size(c.file), initial = truncate ? 0 : old;
             if (append) offset = initial;
             if (constrained) { if (offset >= initial) return info(c.file, out); length = static_cast<ULONG>(std::min<UINT64>(length, initial - offset)); }
             if (offset > INT64_MAX || length > INT64_MAX - offset) return STATUS_DISK_FULL;
@@ -216,7 +220,7 @@ struct WinFsp final : Policy {
             }
             std::lock_guard accounting(s.quota->mutex); const auto reserve = next > old ? next - old : 0;
             if (!s.quota->charge(reserve)) return STATUS_DISK_FULL;
-            if (c.truncate) { win::resize(c.file, 0); c.truncate = false; }
+            if (truncate) win::resize(c.file, 0);
             win::position(c.file, offset);
             const auto success = WriteFile(c.file, buffer, length, count, nullptr); const auto failure = GetLastError();
             const auto actual = win::size(c.file); if (actual < old + reserve) s.quota->release(old + reserve - actual);
