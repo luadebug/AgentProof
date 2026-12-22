@@ -12,7 +12,7 @@ VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository
 
 | Part | Runs on | Read |
 | --- | --- | --- |
-| `endpoint/`: desktop app, controller, sandbox, model broker | each laptop (Linux) | this file |
+| `endpoint/`: desktop app, controller, sandbox, model broker | each laptop (Linux, Windows or macOS) | this file |
 | `qwen-server/`: guarded model server, LAN gateway, Cloudflare wizard | the GPU workstation | [qwen-server/README.md](qwen-server/README.md) |
 
 [docs/architecture.md](docs/architecture.md) shows how the parts connect and what a session goes
@@ -70,8 +70,9 @@ address, port `8443`, model `qwen2.5-7b` and the token.
 
 ### Administrator-managed connections
 
-To fix the allowed servers for every employee, write `/etc/agentproof/connections.json` (not writable
-by group or others). Employees can then only enter their own keys:
+To fix the allowed servers for every employee, write `connections.json` in the
+[administrator's directory](#files-and-directories), `/etc/agentproof` on Linux (not writable by group
+or others). Employees can then only enter their own keys:
 
 ```json
 {"profiles": [{"id": "work", "name": "Qwen", "host": "qwen.sz.cn.eu.org", "port": 443,
@@ -83,32 +84,69 @@ authorization type. A changed address never receives the old key.
 
 ## Step 3. Install AgentProof on the laptop
 
-Use an ordinary account on x86-64 Linux with Landlock ABI 5 or newer, unprivileged user namespaces,
-FUSE 3 (`fusermount3`) and Bubblewrap. Install [omp](https://github.com/can1357/oh-my-pi) for that
-account. Pixi provides the toolchain and libraries:
+Use an ordinary account on an x86-64 machine. Install [omp](https://github.com/can1357/oh-my-pi) for
+that account, [Pixi](https://pixi.sh) 0.85 or newer, and what the system needs:
+
+| System | Install first |
+| --- | --- |
+| Linux | Landlock ABI 5 or newer (Linux 6.10), unprivileged user namespaces, FUSE 3 (`fusermount3`), X11 or XWayland |
+| Windows 11 | [WinFsp](https://winfsp.dev) with its developer files, Python 3.13 or newer in `C:\Program Files\Python314`, and Visual Studio Build Tools with the C++ workload |
+| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework |
+
+Pixi provides the rest of the toolchain and the libraries, as prebuilt packages:
 
 ```sh
 git submodule update --init -- third_party/aui
-pixi install --locked
-pixi run test        # unit, controller and headless UI tests
-pixi run desktop
+pixi run --locked test        # unit, controller and headless UI tests
+pixi run --locked desktop
 ```
 
-CMake uses AUI.Boot and the framework sources from the [AUI fork](https://github.com/luadebug/aui)
-in `third_party/aui`. The checkout's commit identifies the cached build in `build/aui`. Without
-the submodule, CMake fetches the pinned revision from the same fork and checks the bootstrap script's SHA-256.
-The desktop needs X11 or XWayland. ImGit is only needed to record the Git demonstration.
+xmake builds the application together with the framework sources from the
+[AUI fork](https://github.com/luadebug/aui) in `third_party/aui`. The programs land in
+`build/xmake/bin`. ImGit is only needed to record the Git demonstration. Never run these programs as
+root or as an administrator.
 
-Without Pixi, install GCC with C++20, CMake 3.24+, Ninja, OpenSSL, libseccomp, libcurl, libfuse3,
-nlohmann-json, pkg-config, GTK 3, Fontconfig, a Cyrillic font and the X11 libraries, then:
+On Windows, an administrator runs `build\xmake\bin\agentproof-prepare.exe install` once. Sandboxed
+programs may not open the `NUL` device by default, and omp needs it. The tool grants that access and
+registers a task that grants it again after each start of the computer.
+
+### How each system isolates the agent
+
+| | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Isolation | Bubblewrap, Landlock and seccomp | AppContainer without network rights, on a desktop of its own | a disposable Linux virtual machine without a network device (Virtualization.framework) |
+| Kernel | shared with the laptop | shared with the laptop | its own |
+| Project copy | FUSE | WinFsp | FUSE-T, shared into the machine |
+| CPU, memory and process limits | systemd scope (cgroup v2) | job object | size of the machine, cgroup v2 and `RLIMIT_NPROC` inside it |
+| Policy `"backend": "vm"` | QEMU/KVM | refused | every session already runs this way |
+| Agent's shell and tools | the laptop's `/usr` | the laptop's Windows and `C:\Program Files` | Alpine Linux in the machine, not the Mac's own tools |
+
+The review, the policy, the interventions and the event log are the same everywhere.
+
+### Files and directories
+
+| | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Administrator's directory | `/etc/agentproof` | `%ProgramFiles%\AgentProof` | `/Library/Application Support/AgentProof` |
+| Sessions and events | `~/.local/state/agentproof` | `%LOCALAPPDATA%\AgentProof` | `~/.local/state/agentproof` |
+
+Only an administrator can create or change the administrator's directory, on every system. The rest of
+this file uses the Linux paths.
+
+Sessions hold full private copies of your projects, so you may want them on another disk. Choose the
+folder under **Сеансы** > **Папка сеансов**, or in a terminal:
 
 ```sh
-cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/native -j2 --target all Tests
-./build/native/bin/agentproof-desktop
+build/xmake/bin/agentproof-endpoint storage                 # where sessions are now
+build/xmake/bin/agentproof-endpoint storage /data/agents    # new sessions go to /data/agents/agentproof
+build/xmake/bin/agentproof-endpoint storage default
 ```
 
-Add `-DAGENTPROOF_DESKTOP=OFF` for a headless build. Never run these programs as root.
+The folder must be local, and AgentProof creates a directory inside it that only you can open.
+Earlier sessions stay where they are and remain in the list and the event log. While the chosen disk is
+disconnected, no session starts. Your own `policy.json`, the decisions about agent settings and the
+quarantine stay in the directory from the table. The administrator's directory cannot be moved: if an
+employee could point AgentProof at another one, they could replace the rules.
 
 ## Step 4. Run the agent on the remote model
 
@@ -315,7 +353,7 @@ The command line uses the same controller:
 ```sh
 project=$(mktemp -d)
 printf 'one\n' > "$project/example.txt"
-ap=./build/pixi/bin/agentproof-endpoint
+ap=./build/xmake/bin/agentproof-endpoint
 "$ap" start "$project" /usr/bin/sh -ec 'printf "two\n" > example.txt'
 "$ap" list
 ```
@@ -329,7 +367,7 @@ creates a project of 1 000 files and shows a deletion and an edit being stopped 
 
 | Command | What it covers |
 | --- | --- |
-| `pixi run test` | controller, policy and review; the broker; a real shell as the agent against every control in [docs/security.md](docs/security.md); the headless desktop UI tests (screenshots in `build/pixi/reports/`) |
+| `pixi run test` | controller, policy and review; the broker; a real shell as the agent against every control in [docs/security.md](docs/security.md); the headless desktop UI tests (screenshots in `build/xmake/reports/`) |
 | `pixi run test-e2e` | real omp with a scripted model in the Terraform sandbox: the deletion is stopped and every original file is compared by hash |
 | `pixi run --manifest-path qwen-server/pixi.toml --locked test` | the model server guard and limits, and the LAN gateway through a real Caddy, on the CPU with fakes |
 
@@ -337,11 +375,19 @@ Destructive tests run only in `build/sandbox`, which `pixi run sandbox` creates 
 `pixi run sandbox-destroy` removes. `disposable-vm` and the VM test in `agent-sessions` boot a real
 machine; without `/dev/kvm` the agent test is skipped and the runner test fails.
 
+On Windows and macOS, run the tests on a disposable machine as an ordinary account. The tests write
+policies, so an administrator first creates the [administrator's directory](#files-and-directories) and
+gives that account write access to it. Windows also needs two small NTFS volumes, for example attached
+virtual disks: an empty one of about 64 MB whose root is named in `AGENTPROOF_TEST_VOLUME`, and one
+mounted in a folder of a project named in `AGENTPROOF_TEST_NESTED`. Without them the free space and
+nested mount tests fail.
+
 ## Resource limits and isolation tiers
 
-Every session runs in its own systemd user scope (cgroup v2). AgentProof checks the scope's limit
-files before the agent starts. If the user manager or a cgroup controller is unavailable, the
-session fails and no agent code runs.
+On Linux, every session runs in its own systemd user scope (cgroup v2). AgentProof checks the scope's
+limit files before the agent starts. If the user manager or a cgroup controller is unavailable, the
+session fails and no agent code runs. The table shows Linux; the limits and defaults are the same on
+[Windows and macOS](#how-each-system-isolates-the-agent).
 
 | Limit | Default | Offline program | Interactive agent | VM tier |
 | --- | --- | --- | --- | --- |
@@ -362,7 +408,7 @@ starts a session.
 
 ### The VM tier
 
-Set `"backend": "vm"` in a policy to run the agent in a QEMU/KVM machine with its own kernel. A kernel
+On Linux, set `"backend": "vm"` in a policy to run the agent in a QEMU/KVM machine with its own kernel. A kernel
 exploit inside the agent then reaches the guest, not the laptop. The machine boots in about 2 seconds
 and uses the host kernel image and the host `/usr`, read-only. It has no network device; the model
 bridge uses a virtio-serial port. QEMU runs in bwrap with `-sandbox on` and no capabilities.
@@ -401,8 +447,11 @@ piece. When AgentProof knows the fix, the answer carries it as `fix`, and the wi
 | QEMU or virtiofsd | `Disposable VM unavailable: QEMU is not installed ...` or `virtiofsd is not installed` | the install command for the distribution in `/etc/os-release` |
 | A readable kernel image | `Disposable VM unavailable: ... is readable only by root` | `sudo chmod 0644` for the image |
 | virtiofs in the kernel | `Disposable VM unavailable: the host kernel has no virtiofs support` | none |
+| The `NUL` grant (Windows) | `Sandbox unavailable: AppContainer sandboxes may not open the NUL device` | `agentproof-prepare.exe install`, as an administrator |
+| WinFsp (Windows) | `Sandbox unavailable: WinFsp is not installed` | `winget install -e --id WinFsp.WinFsp` |
+| FUSE-T (macOS) | `Sandbox unavailable: FUSE-T is not installed` | none; install it from its site |
 
-Run `/usr/bin/python3 -I build/pixi/bin/vm/run.py --check` to see the VM tier's check on its own.
+Run `/usr/bin/python3 -I build/xmake/bin/vm/run.py --check` to see the VM tier's check on its own.
 
 ### Host tools
 
@@ -495,7 +544,7 @@ Release builds omit it.
 
 ```sh
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-build/pixi-dev/bin/aui-remote cli launch -- "$PWD/build/pixi-dev/bin/agentproof-desktop"
+build/xmake/bin/aui-remote cli launch -- "$PWD/build/xmake/bin/agentproof-desktop"
 ```
 
 ## Offline GRC review
@@ -506,22 +555,22 @@ Signing and verification belong to the administrator and the GRC reviewer, not t
 keys="$HOME/.local/share/agentproof-keys"
 mkdir -m 700 -p "$keys"
 python3 endpoint/evidence.py keygen --private-key "$keys/signing.pem" --public-key "$keys/reviewer.pem"
-./build/native/bin/agentproof-endpoint events | python3 endpoint/evidence.py export --private-key "$keys/signing.pem" --output bundle.json
+./build/xmake/bin/agentproof-endpoint events | python3 endpoint/evidence.py export --private-key "$keys/signing.pem" --output bundle.json
 python3 endpoint/evidence.py verify --public-key "$keys/reviewer.pem" --input bundle.json
 ```
 
 `verify` returns a JSON summary. Add `--expected-policy DIGEST` to require the same approved policy for every event. Obtain the expected digest from an independently checked configuration, not the submitted file. A bundle omits paths but contains the machine name, employee UID and agent name. The Ed25519 signature authenticates the exported data, not the completeness of a local history. This is an offline handoff, not a live BI.ZONE connector.
 
-The reviewer needs no Linux endpoint. Run `python3 endpoint/tests/evidence.py -v` for the portable checks without an endpoint. Windows key generation needs Python 3.13 or later and a filesystem supporting hard links. Windows and macOS desktop enforcement still require native adapters and on-device tests.
+The reviewer needs no endpoint. Run `python3 endpoint/tests/evidence.py -v` for the portable checks without one. Windows key generation needs Python 3.13 or later and a filesystem supporting hard links.
 
 ## Limits and evidence
  
 - Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
-- State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. Keep this outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
+- State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. `storage` moves new sessions to another folder. Keep both outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
 - `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
 - `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
-- The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares, Windows and macOS are not supported by this build.
+- The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares are not supported.
  
 ## Earlier procurement prototype
 

@@ -247,7 +247,7 @@ void preflight(const nlohmann::json& rules) {
 }
 
 nlohmann::json run(const Job& job, const std::function<void()>& ready) {
-    const auto kit = tools::resolve(job.rules, job.original, job.directory.parent_path());
+    const auto kit = tools::resolve(job.rules, job.original);
     const auto guard = bin() / "agentproof-guard";
     fs::current_path(job.directory);
     fs::create_directory("memory");

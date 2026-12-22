@@ -20,5 +20,5 @@ struct Mounts {
 // The policy's tool directories for this user. A directory that does not exist is skipped.
 // Throws when one would expose the home directory, the project, session data, Git metadata
 // or a credential.
-Mounts resolve(const nlohmann::json& rules, const std::filesystem::path& project, const std::filesystem::path& state);
+Mounts resolve(const nlohmann::json& rules, const std::filesystem::path& project);
 } // namespace tools

@@ -22,6 +22,8 @@ json policy(const fs::path& home);
 void event(json& doc, const std::string& action, const std::string& outcome, const std::string& path = "",
            bool reviewed = false);
 json visible(json doc);
+// PATH is BASE or lies inside it. Compares names, not files.
+bool within(const fs::path& path, const fs::path& base);
 bool git_metadata(const fs::path& path);
 bool bare_repository(const fs::path& dir);
 // Validates an employee-selected project directory and returns its canonical path.

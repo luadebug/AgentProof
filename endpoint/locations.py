@@ -2,6 +2,7 @@
 
 Helpers import this module beside themselves (python -I omits the script directory from sys.path).
 """
+import json
 import os
 from pathlib import Path
 import sys
@@ -48,8 +49,9 @@ if sys.platform == 'win32':
         finally:
             kernel.CloseHandle(token)
 
-    # The administrator's directory, which holds policy.json, connections.json and approvals.
-    SYSTEM = _known_folder('{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}') / 'AgentProof'  # FOLDERID_ProgramData
+    # The administrator's directory, which holds policy.json, connections.json and approvals. It is in Program Files
+    # because every user may create folders and files in ProgramData, so an employee could supply the policy there.
+    SYSTEM = _known_folder('{905E63B6-C1BF-494E-B29C-65B732D3D21A}') / 'AgentProof'  # FOLDERID_ProgramFiles
     _ACCOUNT = _token_sid()
 
     def user_config():
@@ -69,3 +71,12 @@ else:
 
     def account():
         return os.getuid()
+
+
+def stores(state):
+    """Every directory that may hold sessions: the state directory and the folders store.cpp recorded in it."""
+    try:
+        chosen = json.loads((state / 'storage.json').read_text(encoding='utf-8'))['folders']
+    except FileNotFoundError:
+        chosen = []
+    return list(dict.fromkeys([state, *map(Path, chosen)]))

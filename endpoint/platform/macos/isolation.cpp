@@ -186,7 +186,7 @@ Agent::~Agent() {
 }
 
 json run(const Job& job, const std::function<void()>& ready) {
-    const auto kit = tools::resolve(job.rules, job.original, job.directory.parent_path());
+    const auto kit = tools::resolve(job.rules, job.original);
     const auto work = job.directory / "job-work", staged = job.directory / "staged";
     fs::create_directory(job.directory / "job-home");
     fs::create_directory(staged);

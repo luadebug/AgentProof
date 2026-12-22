@@ -159,11 +159,14 @@ def start_upstream(context=None):
 
 def make_ca(root):
     # The PATH OpenSSL (the pixi environment's OpenSSL 3) comes first: macOS's /usr/bin/openssl is LibreSSL,
-    # which has no -addext, and Git for Windows ships a MinGW OpenSSL CLI that does not rewrite /CN= arguments.
-    candidates = [shutil.which('openssl'), shutil.which('openssl', path='/usr/bin:/bin')]
+    # which has no -addext. On Windows the PATH of the environment starts with an MSYS OpenSSL that rewrites /CN=
+    # arguments into file paths, so the native ones are named.
     if WINDOWS:
-        candidates.append(str(Path(os.environ.get('ProgramFiles', r'C:\Program Files')) /
-                              'Git/mingw64/bin/openssl.exe'))
+        candidates = [str(Path(os.environ[name]) / rest) for name, rest in
+                      (('CONDA_PREFIX', 'Library/bin/openssl.exe'), ('ProgramFiles', 'Git/mingw64/bin/openssl.exe'))
+                      if name in os.environ]
+    else:
+        candidates = [shutil.which('openssl'), shutil.which('openssl', path='/usr/bin:/bin')]
     openssl = next((path for path in candidates if path and Path(path).is_file()), None)
     if not openssl:
         return None

@@ -22,6 +22,7 @@ GIT = ['git', '-c', 'user.email=dev@example.test', '-c', 'user.name=Developer', 
 FILES = 30
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import Administrator
+import locations
 import support
 WINDOWS = sys.platform == 'win32'
 PYTHON = support.PYTHON if WINDOWS else sys.executable
@@ -759,6 +760,24 @@ while True:
 
     # --- host tools ---
 
+    def test_agent_works_in_the_session_folder_the_employee_chose(self):
+        disk = self.home / 'big disk' / ('deep-' * 8)
+        disk.mkdir(parents=True)
+        store = Path(self.cli('storage', disk)['folder'])
+        session, prompts, output = self.session("printf 'changed\\n' > main.py",
+                                                native="open('main.py', 'wb').write(b'changed\\n')")
+        self.assertFalse(prompts)
+        self.assertEqual(session['state'], 'review', output)
+        self.assertTrue((store / session['id'] / 'session.json').is_file())
+        self.assertFalse((self.state / session['id']).exists())
+        self.cli('decide', session['id'], session['revision'], 'main.py')
+        self.assertEqual((self.project / 'main.py').read_bytes(), b'changed\n')
+        self.assertEqual({path.name for path in (store / session['id']).iterdir()} - {'lock', 'session.json'}, set())
+
+    def test_only_an_administrator_can_create_the_administrator_directory(self):
+        with self.assertRaises(PermissionError):
+            Path(tempfile.mkdtemp(dir=locations.SYSTEM.parent)).rmdir()
+
     def test_administrator_tools_are_on_path_and_read_only(self):
         tools = self.toolbox()
         absent = '/opt/not-installed-here' if not WINDOWS else str(self.home / 'not-installed-here')
@@ -804,6 +823,9 @@ Path('made.txt').write_text(run('hello'))
             offline = self.cli('show', offline['id'])
         self.assertEqual(offline['state'], 'review', offline.get('message'))
         self.assertEqual({c['path'] for c in offline['changes']}, {'out.txt', 'greeting.txt'})
+        if WINDOWS:  # Each session's AppContainer may read the tools only while the session runs.
+            for path in (tools, tools / 'hello.cmd'):
+                self.assertNotIn('S-1-15-2', support.sddl(path))
         # The employee's own policy can drop tools but never add them.
         other = '/opt/other' if not WINDOWS else str(self.home / 'other-tools')
         self.policy({'tools': [other]})

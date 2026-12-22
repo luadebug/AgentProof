@@ -70,8 +70,8 @@ json snapshot(const path& home, const path& root, const path& copy, json& rules)
 void resume(const path& dir, const json& doc, json& rules) {
     const path root = doc.at("project").get<string>();
     if (doc.contains("excluded")) include_exclusions(rules, doc.at("excluded"));
-    preflight(dir.parent_path(), root, rules);
-    preflight(dir.parent_path(), root, rules, dir / "workspace");
+    preflight(platform::state_root(), root, rules);
+    preflight(platform::state_root(), root, rules, dir / "workspace");
 }
 
 // A superset of the detector's paths. Only the detector classifies a candidate.
@@ -121,7 +121,7 @@ json inspect_change(const path& dir, const path& root, const json& item) {
     const auto& name = item.at("path").get_ref<const string&>();
     if (!candidate(name) || (item.at("type") != "file" && item.at("kind") != "replace")) return {};
     const bool removed = item.at("kind") == "delete" || item.at("type") != "file";
-    auto result = inspect(dir.parent_path(), root, name, removed ? path{} : dir / "staged" / name);
+    auto result = inspect(platform::state_root(), root, name, removed ? path{} : dir / "staged" / name);
     if (!result.at("control").get<bool>()) return {};
     return result;
 }

@@ -1,7 +1,7 @@
 #include "agent.hpp"
 #include "configs.hpp"
 #include "isolation.hpp"
-#include "state.hpp"
+#include "store.hpp"
 #include "supervisor.hpp"
 #include "tree.hpp"
 #include <algorithm>
@@ -15,10 +15,6 @@
 namespace {
 using namespace state;
 using std::string;
-
-bool valid_id(const string& id) {
-    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == string::npos;
-}
 
 // A session whose controller vanished is never left looking active. Interactive
 // agent sessions keep their private workspace and wait for an explicit resume.
@@ -69,9 +65,7 @@ void expire(const fs::path& dir, const json& rules) {
 }
 
 void sweep(const fs::path& home, const json& rules) {
-    for (const auto& entry : fs::directory_iterator(home))
-        if (valid_id(entry.path().filename().string()) && fs::is_regular_file(entry.path() / "session.json"))
-            expire(entry.path(), rules);
+    for (const auto& dir : store::sessions(home)) expire(dir, rules);
 }
 
 void populate(const fs::path& project) {
@@ -145,7 +139,7 @@ json start(const fs::path& home, const Args& args) {
     sweep(home, rules);
     job.rules = rules;
     string id = random_id();
-    job.directory = home / id;
+    job.directory = store::current(home) / id;
     if (demo) {
         require((args.size() == 2 || args.size() == 3) && (args[1] == "delete" || args[1] == "edit"), "Expected demo delete|edit [all|part-0..part-9]");
         job.demo = args[1];
@@ -213,7 +207,7 @@ json start(const fs::path& home, const Args& args) {
 // The detached half of `start`, in the process `platform::detach` started.
 int detached(const fs::path& home, const fs::path& dir) {
     try {
-        require(dir.parent_path() == home && valid_id(dir.filename().string()), "Invalid session worker");
+        require(dir == store::session(home, dir.filename().string()), "Invalid session worker");
         Lock lock(platform::inherited());
         isolation::Job job;
         job.directory = dir;
@@ -276,12 +270,12 @@ json review(const fs::path& dir, const Args& args) {
         event(doc, "review", "rejected", ".", true);
         doc["history"].back()["rejected"] = changes.size();
     } else {
-        Lock transaction(dir.parent_path() / "apply.lock", true);
+        Lock transaction(platform::state_root() / "apply.lock", true);
         const auto seal = sealed();
-        auto rules = policy(dir.parent_path());
+        auto rules = policy(platform::state_root());
         if (doc.contains("excluded")) configs::include_exclusions(rules, doc.at("excluded"));
         if (doc.at("demo") == "" && std::any_of(selected.begin(), selected.end(), configs::candidate)) {
-            const auto project = configs::command(dir.parent_path(), {"project", root.string()});
+            const auto project = configs::command(platform::state_root(), {"project", root.string()});
             configs::include_exclusions(rules, project.at("excluded"));
         }
         for (const auto& path : selected) {
@@ -305,7 +299,7 @@ json review(const fs::path& dir, const Args& args) {
         doc["history"].back()["rejected"] = changes.size() - selected.size();
         save(file, doc);
         try {
-            require(policy(dir.parent_path())["version"] == doc["policy"], "Policy changed. Start a fresh review.");
+            require(policy(platform::state_root())["version"] == doc["policy"], "Policy changed. Start a fresh review.");
             tree::apply(root, dir / "staged", seal.at("original"), seal.at("staged"), selected,
                 [&](const string& path, bool applied) {
                     if (!applied) {
@@ -340,7 +334,7 @@ json run(const fs::path& home, const Args& args) {
     // For agent harnesses: one protected command, answered only after the employee has decided.
     Args launch = args;
     launch.front() = "start";
-    const auto dir = home / start(home, launch).at("id").get<string>();
+    const auto dir = store::session(home, start(home, launch).at("id").get<string>());
     for (;;) {
         auto doc = observed(dir);
         const auto& state = doc.at("state");
@@ -363,12 +357,13 @@ json run(const fs::path& home, const Args& args) {
 json dispatch(const Args& args) {
     require(!platform::privileged(), "Run as an ordinary user");
     require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
-                           "preview, decide, stop, events, policy, connections, configure, probe, inventory, configs");
+                           "preview, decide, stop, events, policy, connections, configure, probe, inventory, configs, storage");
     const auto& cmd = args.front();
     // Inference profiles and secrets belong to the broker; this process never sees credentials.
     if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
     const auto home = platform::state_root();
     if (cmd == "policy") return policy(home);
+    if (cmd == "storage") return store::command(home, args);
     if (cmd == "configs") return configs::command(home, Args(args.begin() + 1, args.end()));
     if (cmd == "inventory") return agent::inventory(home);
     if (cmd == "demo" || cmd == "start") return start(home, args);
@@ -387,9 +382,8 @@ json dispatch(const Args& args) {
     if (cmd == "list" || cmd == "events") {
         sweep(home, policy(home));
         json out = json::array();
-        for (const auto& entry : fs::directory_iterator(home)) {
-            if (!valid_id(entry.path().filename().string()) || !fs::is_regular_file(entry.path() / "session.json")) continue;
-            auto d = observed(entry.path());
+        for (const auto& dir : store::sessions(home)) {
+            auto d = observed(dir);
             if (cmd == "events") {
                 for (auto& e : d.at("history")) out.push_back(std::move(e));
             } else out.push_back(visible(std::move(d)));
@@ -402,9 +396,8 @@ json dispatch(const Args& args) {
         std::sort(out.begin(), out.end(), [key](const json& a, const json& b) { return a.at(key) > b.at(key); });
         return out;
     }
-    require(args.size() >= 2 && valid_id(args[1]), "Invalid session identifier");
-    const auto dir = home / args[1];
-    require(fs::is_directory(dir) && !fs::is_symlink(dir), "Session not found");
+    require(args.size() >= 2, "Invalid session identifier");
+    const auto dir = store::session(home, args[1]);
     if (cmd == "preview" || cmd == "decide") return review(dir, args);
     if (cmd == "show") return visible(observed(dir));
     if (cmd == "attach") return visible(supervisor::attach(home, dir));

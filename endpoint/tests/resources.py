@@ -268,6 +268,26 @@ class ResourceTests(unittest.TestCase):
                         self.cli('stop', session['id'])
             self.assertEqual(json.loads(run.communicate(timeout=60)[0])['state'], 'stopped')
 
+    @unittest.skipUnless(DARWIN, 'Elsewhere the limit is read from the kernel object that enforces it')
+    def test_cpu_limit_below_one_processor_covers_every_process_of_the_guest(self):
+        # A virtual machine has whole processors only; half of one has to be enforced inside the guest.
+        self.policy({'cpu_percent': 50})
+        busy = ('import os, resource, time\n'
+                'start = time.monotonic()\n'
+                'for _ in range(2):\n'
+                '    if not os.fork():\n'
+                '        while time.monotonic() - start < 4: pass\n'
+                '        os._exit(0)\n'
+                'for _ in range(2): os.wait()\n'
+                'used = resource.getrusage(resource.RUSAGE_CHILDREN)\n'
+                'share = (used.ru_utime + used.ru_stime) / (time.monotonic() - start)\n'
+                'assert 0.1 < share < 0.65, share\n')
+        run = subprocess.run([BIN, 'run', self.project, '/bin/sh', '-ec', f'python3 -c "{busy}"'], env=self.env,
+                             capture_output=True, text=True, timeout=150, stdin=subprocess.DEVNULL)
+        # Nothing to review after a clean exit; a share outside the bounds fails the session instead.
+        state = json.loads(run.stdout.rstrip().rpartition('\n')[2])['state']
+        self.assertEqual((run.returncode, state), (0, 'rejected'), run.stdout + run.stderr)
+
     def windows_job_limits(self, policy):
         # The protected workload keeps two sleepers alive; the job is then found and read from outside.
         workload = ("import subprocess, sys; children = [subprocess.Popen([sys.executable, '-c', "

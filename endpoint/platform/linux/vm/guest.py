@@ -22,7 +22,7 @@ import tty
 import threading
 
 RB_POWER_OFF = 0x4321FEDC
-MS_RDONLY, MS_NOSUID, MS_NODEV = 0x1, 0x2, 0x4
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 0x1, 0x2, 0x4, 0x8
 SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
 
 
@@ -195,6 +195,25 @@ def fuse_mount(port_number, target, uid, gid):
     sock.close()
 
 
+CGROUPS = Path('/sys/fs/cgroup')
+
+
+def cpu_limit(percent):
+    """Cap the agent's processes: on macOS the machine itself has only whole processors."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(b'cgroup2', os.fsencode(CGROUPS), b'cgroup2', MS_NOSUID | MS_NODEV | MS_NOEXEC, None):
+        raise OSError(ctypes.get_errno(), f'mount {CGROUPS}')
+    (CGROUPS / 'cgroup.subtree_control').write_text('+cpu')
+    (CGROUPS / 'agent').mkdir()
+    (CGROUPS / 'agent/cpu.max').write_text(f'{percent * 1000} 100000')
+
+
+def limited():
+    """In the agent's child, before it drops root: the limit covers it and everything it starts."""
+    if (CGROUPS / 'agent').is_dir():
+        (CGROUPS / 'agent/cgroup.procs').write_text(str(os.getpid()))
+
+
 def loopback():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         flags = struct.unpack('16sH14x', fcntl.ioctl(probe, SIOCGIFFLAGS, struct.pack('16sH14x', b'lo', 0)))[1]
@@ -285,6 +304,7 @@ def lead_pipes(worker, console, to_worker, from_worker):
 def agent(config, console, ctl):
     """Child: the agent's session on the console, the handshake on 3, then the guard."""
     try:
+        limited()
         if config.get('console_tty', True):
             os.setsid()
             fcntl.ioctl(console, termios.TIOCSCTTY, 0)
@@ -348,6 +368,7 @@ def job(config, console, ctl):
     """Child for a non-interactive session: the guard's job handshake rides on ctl (stdout), the
     agent's output on the console (stderr), matches the guard's --job mode."""
     try:
+        limited()
         os.setsid()
         null = os.open('/dev/null', os.O_RDONLY)
         os.dup2(null, 0)
@@ -381,6 +402,9 @@ def main():
     if passwd.is_file() and not Path('/etc/passwd').is_symlink():
         Path('/etc/passwd').write_bytes(passwd.read_bytes())
     loopback()
+    # A Linux host caps the whole machine in its systemd scope instead.
+    if 'cpu_percent' in config:
+        cpu_limit(config['cpu_percent'])
     tools(config['tools'])
     fuses = config.get('fuse') or {}
     if 'work' in fuses:

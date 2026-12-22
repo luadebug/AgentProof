@@ -1,7 +1,7 @@
 #include "tools.hpp"
 #include "agent.hpp"
 #include "isolation.hpp"
-#include "state.hpp"
+#include "store.hpp"
 
 #include <algorithm>
 
@@ -9,16 +9,11 @@ namespace tools {
 namespace fs = std::filesystem;
 using nlohmann::json;
 using state::require;
+using state::within;
 using isolation::reserved;
 
 namespace {
 constexpr std::size_t scan_limit = 200000;
-
-// PATH lies inside BASE or is BASE.
-bool within(const fs::path& path, const fs::path& base) {
-    const auto relative = path.lexically_relative(base);
-    return !relative.empty() && *relative.begin() != "..";
-}
 
 fs::path home() { return fs::weakly_canonical(platform::home()); }
 
@@ -37,12 +32,13 @@ fs::path install_root(const fs::path& target) {
     return target.parent_path();
 }
 
-void admit(const fs::path& dir, const fs::path& project, const fs::path& state) {
+void admit(const fs::path& dir, const fs::path& project, const std::vector<fs::path>& stores) {
     const auto name = "Tool directory " + dir.string();
     require(!reserved(dir), name + " is reserved for the sandbox");
     require(!within(home(), dir), name + " would expose the home directory");
     require(!within(project, dir) && !within(dir, project), name + " overlaps the project");
-    require(!within(state, dir) && !within(dir, state), name + " overlaps protected session data");
+    for (const auto& store : stores)
+        require(!within(store, dir) && !within(dir, store), name + " overlaps protected session data");
     // Every name the project copy withholds, plus Git metadata, must be absent.
     const json secrets{{"exclude", json::array()}, {"git_history", false}};
     std::size_t entries = 0;
@@ -80,9 +76,10 @@ json Mounts::describe() const {
     return result;
 }
 
-Mounts resolve(const json& rules, const fs::path& project, const fs::path& state) {
+Mounts resolve(const json& rules, const fs::path& project) {
     Mounts result;
-    const auto project_path = fs::weakly_canonical(project), state_path = fs::weakly_canonical(state);
+    const auto project_path = fs::weakly_canonical(project);
+    const auto stores = store::folders(platform::state_root());
     auto covered = [&](const fs::path& path) {
         return std::any_of(result.mounts.begin(), result.mounts.end(), [&](const fs::path& m) { return within(path, m); });
     };
@@ -95,7 +92,7 @@ Mounts resolve(const json& rules, const fs::path& project, const fs::path& state
         require(fs::is_directory(status), "Tool directory " + named.string() + " must be a directory, not a link");
         const auto dir = fs::canonical(named);
         if (!covered(dir)) {
-            admit(dir, project_path, state_path);
+            admit(dir, project_path, stores);
             result.mounts.push_back(dir);
         }
         result.path.push_back(dir);
@@ -105,7 +102,7 @@ Mounts resolve(const json& rules, const fs::path& project, const fs::path& state
             if (error || covered(target)) continue; // dangling, or already lent
             const auto root = install_root(target);
             if (reserved(root)) continue; // for example /usr, which every sandbox has already
-            admit(root, project_path, state_path);
+            admit(root, project_path, stores);
             result.mounts.push_back(root);
         }
     }

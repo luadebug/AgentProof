@@ -453,8 +453,9 @@ def _enter_job():
     kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     kernel.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
     job = kernel.CreateJobObjectW(None, None)
-    desktop = ctypes.c_uint32(0x40)  # JOB_OBJECT_UILIMIT_DESKTOP: a UI-limited parent, like another sandbox's
-    if not job or not kernel.SetInformationJobObject(job, 4, ctypes.byref(desktop), 4) or \
+    # JOB_OBJECT_UILIMIT_EXITWINDOWS: any UI limit prevents nesting, and this one leaves the desktop usable.
+    limit = ctypes.c_uint32(0x80)
+    if not job or not kernel.SetInformationJobObject(job, 4, ctypes.byref(limit), 4) or \
             not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(-1)):
         raise ctypes.WinError(ctypes.get_last_error())
 
@@ -554,7 +555,7 @@ def _run_with_map(command, directory):
 
 
 class Administrator:
-    """Linux overlays a private /etc; native guests provision a writable policy fixture directory."""
+    """Linux overlays a private /etc; elsewhere an administrator lends the test account the real directory."""
     def __init__(self, scratch):
         self.saved = {}
         self.preexec = None
@@ -578,16 +579,6 @@ class Administrator:
             self.preexec = setup
         else:
             self.dir = locations.SYSTEM
-            self.dir.mkdir(parents=True, exist_ok=True)
-
-    @classmethod
-    def unavailable(cls):
-        if sys.platform == 'linux':
-            return None
-        directory = locations.SYSTEM
-        if directory.is_dir() and os.access(directory, os.W_OK):
-            return None
-        return f'Guest provisioning must grant the test account write access to {directory}'
 
     def write(self, name, value):
         file = self.dir / name

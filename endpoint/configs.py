@@ -149,7 +149,7 @@ class Decisions:
         source = Path(source or root)
         if not root.is_absolute() or root.resolve(strict=True) != root or source.resolve(strict=True) != source:
             raise ValueError('Выберите каталог без символических ссылок.')
-        if source != root and not source.is_relative_to(self.state):
+        if source != root and not any(map(source.is_relative_to, locations.stores(self.state))):
             raise ValueError('Рабочая копия вне хранилища AgentProof.')
         rules, approvals = settings(self.state)
         base = (scope, str(root))

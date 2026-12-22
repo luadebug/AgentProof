@@ -90,12 +90,6 @@ if is_plat("linux") then
         set_targetdir(is_mode("debug") and "$(builddir)/dev/bin/vm" or "$(builddir)/bin/vm")
         add_ldflags("-static", {force = true})
 elseif is_plat("macosx") then
-    target("agentproof-guard")
-        set_kind("binary")
-        add_rules("agentproof.native")
-        add_files("endpoint/platform/macos/guard.cpp")
-        add_syslinks("sandbox")
-
     -- Boots one disposable Linux guest with Apple Virtualization.framework for a protected session.
     target("agentproof-vz")
         set_kind("binary")
@@ -132,7 +126,8 @@ target("agentproof-endpoint")
     set_kind("binary")
     add_rules("agentproof.native", "agentproof.binaries")
     add_files("endpoint/session.cpp", "endpoint/state.cpp", "endpoint/tree.cpp", "endpoint/agent.cpp",
-              "endpoint/supervisor.cpp", "endpoint/workspace.cpp", "endpoint/tools.cpp", "endpoint/configs.cpp")
+              "endpoint/supervisor.cpp", "endpoint/workspace.cpp", "endpoint/tools.cpp", "endpoint/configs.cpp",
+              "endpoint/store.cpp")
     add_includedirs("endpoint", "endpoint/platform/" .. endpoint_platform)
     set_values("binaries", "libcrypto", "nlohmann_json")
     -- Copied beside the endpoint, which runs them from its own directory.
@@ -165,7 +160,7 @@ target("agentproof-endpoint")
         add_sysincludedirs("/usr/local/include")
         add_rpathdirs("/usr/local/lib")
         add_frameworks("CoreFoundation")
-        add_deps("agentproof-guard", "agentproof-vz")
+        add_deps("agentproof-vz")
         set_values("agentproof.vm", "endpoint/platform/macos/vm/vz.entitlements",
                    "endpoint/platform/macos/vm/run.py", "endpoint/platform/linux/vm/guest.py")
     elseif is_plat("windows") then
@@ -242,7 +237,7 @@ if has_config("desktop") then
             -- The remote agent aui-remote drives the window with, and the aui-remote client beside the desktop.
             add_deps("aui.dev_extras", "aui.remote")
         end
-        set_policy("build.across_targets_in_parallel", false)
+        set_policy("build.fence", true)
 
     -- AUI UI tests of the desktop (aui_enable_tests): the desktop sources with AUI_TESTS_MODULE and GoogleTest.
     target("Tests")
@@ -265,7 +260,7 @@ if has_config("desktop") then
         if is_mode("debug") then
             add_deps("aui.dev_extras")
         end
-        set_policy("build.across_targets_in_parallel", false)
+        set_policy("build.fence", true)
 end
 
 -- Everything `pixi run build` delivers, and every test suite `pixi run test` runs (`xmake test 'agentproof/*'`).

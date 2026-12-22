@@ -71,7 +71,13 @@ inline constexpr char quarantine[] = "В карантин";
 inline constexpr char restore[] = "Восстановить";
 inline constexpr char erase[] = "Удалить навсегда";
 inline constexpr char approval[] = "Запросить разрешение";
+#if defined(_WIN32)
+inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для %ProgramFiles%\\AgentProof\\approved-configs.json.";
+#elif defined(__APPLE__)
+inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для /Library/Application Support/AgentProof/approved-configs.json.";
+#else
 inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для /etc/agentproof/approved-configs.json.";
+#endif
 inline constexpr char danger[] = "Опасно";
 inline constexpr char unreviewed[] = "Не проверено";
 inline constexpr char inspect[] = "Разобрать";
@@ -278,6 +284,10 @@ inline constexpr char pausedHelp[] = "Сеанс приостановлен. Р�
 inline constexpr char resume[] = "Продолжить";
 inline constexpr char finish[] = "Завершить и проверить";
 inline constexpr char noSessions[] = "Сеансов пока нет.";
+inline constexpr char storageTitle[] = "Папка сеансов";
+inline constexpr char storageHelp[] = "Здесь лежат рабочие копии и журнал сеансов. Новые сеансы откроются в выбранной папке, прежние останутся в списке.";
+inline constexpr char storageDefault[] = "Вернуть стандартную";
+inline constexpr char storageUnavailable[] = "Папка недоступна, поэтому её сеансов нет в списке: ";
 inline constexpr char back[] = "Назад";
 inline constexpr char next[] = "Далее";
 inline constexpr char previous[] = "Ранее";
@@ -513,6 +523,15 @@ inline std::optional<std::string> known(std::string_view text) {
         return "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof.";
     if (text == "Sandbox, resource limit or Landlock setup failed before execution")
         return "Не удалось подготовить изоляцию, агент не запущен.";
+    if (auto folder = between(text, "Session folder unavailable: ", ""))
+        return "Папка сеансов недоступна: " + *folder + ". Подключите диск или выберите другую папку в разделе «Сеансы».";
+    if (text == "Choose a folder outside the existing session folders") return "Выберите папку вне хранилища сеансов.";
+    if (text == "Other users can replace this folder. Choose one that only you can change")
+        return "Другие пользователи могут подменить эту папку. Выберите папку, которую можете изменять только вы.";
+    if (auto folder = between(text, "The session folder must be private to you: ", ""))
+        return "Доступ к папке сеансов нельзя ограничить только вами: " + *folder;
+    if (auto folder = between(text, "Choose a project outside the session folder ", ""))
+        return "Выберите проект вне папки сеансов " + *folder + ".";
     if (text == "Controller closed") return "Контроллер сеанса закрыт.";
     if (text == "Idle time limit reached") return "Сеанс приостановлен из-за бездействия.";
     if (text == "Session time limit reached") return "Время сеанса истекло, изменения переданы на проверку.";

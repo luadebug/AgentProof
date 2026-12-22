@@ -89,23 +89,32 @@ fs::path home() {
     const fs::path path = value && *value ? fs::path(value) : fs::path();
     return path.is_absolute() ? path : win::known(FOLDERID_Profile);
 }
-fs::path system_config() { return win::known(FOLDERID_ProgramData) / L"AgentProof"; }
+// Not ProgramData: every user may create folders and files there, so an employee could supply the policy.
+fs::path system_config() { return win::known(FOLDERID_ProgramFiles) / L"AgentProof"; }
 fs::path python() { fs::path p = win::path(AGENTPROOF_HELPER_PYTHON); p.make_preferred(); return p; }
 fs::path state_root() {
     const auto base = _wgetenv(L"LOCALAPPDATA");
     fs::path root = base && *base ? fs::path(base) : win::known(FOLDERID_LocalAppData);
     require(root.is_absolute(), "State directory must be absolute"); root /= L"AgentProof";
     fs::create_directories(root.parent_path());
+    create_private(root);
+    require(private_directory(root), "State directory must be private and owned by the current user");
+    return root;
+}
+void create_private(const fs::path& dir) {
     const auto user = win::account();
     win::Security sd(L"O:" + user + L"G:" + user + L"D:P(A;OICI;FA;;;" + user + L")");
     SECURITY_ATTRIBUTES sa{sizeof sa, sd.descriptor, FALSE};
-    if (!CreateDirectoryW(root.c_str(), &sa)) win::check(GetLastError() == ERROR_ALREADY_EXISTS, "Create private state directory");
-    win::Handle dir(CreateFileW(root.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+    if (!CreateDirectoryW(dir.c_str(), &sa)) win::check(GetLastError() == ERROR_ALREADY_EXISTS, "Create private directory");
+}
+bool private_directory(const fs::path& path) {
+    const auto user = win::account();
+    win::Handle dir(CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     BY_HANDLE_FILE_INFORMATION info{};
-    require(dir.valid() && GetFileInformationByHandle(dir, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "State directory must be private and owned by the current user");
+    if (!dir.valid() || !GetFileInformationByHandle(dir, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
     PSECURITY_DESCRIPTOR actual = nullptr; PSID owner = nullptr; PACL acl = nullptr;
     const auto status = GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                        &owner, nullptr, &acl, nullptr, &actual);
@@ -120,9 +129,10 @@ fs::path state_root() {
         if (win::sid(reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart))) != user) { private_dir = false; break; }
     }
     LocalFree(actual);
-    require(private_dir, "State directory must be private and owned by the current user");
-    return root;
+    return private_dir;
 }
+// Another user cannot own the replacement, so private_directory refuses it. Windows has no sticky bit to look for.
+bool replaceable(const fs::path&) { return false; }
 void random_bytes(void* data, std::size_t size) {
     auto bytes = static_cast<PUCHAR>(data);
     while (size) {

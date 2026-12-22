@@ -141,6 +141,7 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
                        'fuse': {'work': FUSE_PORTS['work']}})
         port_names = JOB_PORTS
         fuse_names = ('work',)
+    config['cpu_percent'] = cpu_percent
     (boot_dir / 'config.json').write_text(json.dumps(config))
     shares = [{'tag': 'boot', 'path': str(boot_dir), 'readonly': True}]
     shares += [{'tag': f'tool{index}', 'path': str(path), 'readonly': True}
@@ -152,6 +153,8 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
     processors = max(1, min(os.cpu_count() or 1, math.ceil(cpu_percent / 100)))
     fuse = [{'port': FUSE_PORTS[name], 'socket': f'/tmp/agentproof-{session.name}-{FUSE_SOCKETS[name]}.sock'}
             for name in fuse_names]
+    # clearcpuid=250 hides IBPB: with it the guest kernel faults in its own code patching (__text_poke) and panics
+    # when the first FUSE mount switches a static call.
     spec = {'kernel': str(HERE / KERNEL), 'initrd': str(HERE / INITRD),
             'cmdline': 'quiet loglevel=0 panic=-1 rdinit=/init clearcpuid=250 agentproof-fuse=1',
             'cpus': processors, 'memory_mib': memory_mib, 'shares': shares, 'ports': child_fds, 'fuse': fuse}

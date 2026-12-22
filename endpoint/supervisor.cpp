@@ -2,6 +2,7 @@
 #include "agent.hpp"
 #include "configs.hpp"
 #include "isolation.hpp"
+#include "store.hpp"
 #include "tools.hpp"
 #include "tree.hpp"
 #include "workspace.hpp"
@@ -71,9 +72,9 @@ json create(const fs::path& home, const Args& args) {
     }
     // Refuse before anything is copied: the host must run the tier, and the tools must be safe to lend.
     isolation::preflight(rules);
-    tools::resolve(rules, root, home);
+    tools::resolve(rules, root);
     const auto id = random_id();
-    const auto dir = home / id;
+    const auto dir = store::current(home) / id;
     require(fs::create_directory(dir), "Failed to create private session");
     fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace);
     Lock lock(dir / "lock");
@@ -141,7 +142,7 @@ json attach(const fs::path& home, const fs::path& dir) {
         std::optional<isolation::Agent> sandbox;
         if (outcome.empty()) try {
             isolation::preflight(rules);
-            const auto kit = tools::resolve(rules, doc.at("project").get<string>(), home);
+            const auto kit = tools::resolve(rules, doc.at("project").get<string>());
             if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
             isolation::private_mounts();
             const auto baseline = load(dir / "baseline.json");

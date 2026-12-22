@@ -735,6 +735,87 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(r['changes'])
         self.assertEqual(path.read_text(), 'changed\n')
 
+    @unittest.skipUnless(WINDOWS, 'Window stations and desktops are Windows objects')
+    def test_session_cannot_reach_the_desktop_of_the_user(self):
+        # Reading a desktop's objects is enough to capture the screen of every window on it.
+        self.finish(self.workload('', '''
+            user32 = ctypes.WinDLL('user32', use_last_error=True)
+            user32.OpenDesktopW.restype = ctypes.c_void_p
+            for access in (0x1, 0x8, 0x10, 0x80):  # read, hook, journal and write objects
+                assert not user32.OpenDesktopW('Default', 0, False, access), hex(access)
+        '''))
+
+    def test_session_folder_is_the_employees_choice_and_hides_no_earlier_session(self):
+        def edit():
+            return self.finish(self.workload("printf 'changed\\n' > source.txt",
+                                             "Path('source.txt').write_bytes(b'changed\\n')"))
+
+        earlier = edit()
+        self.assertEqual(self.cli('storage'), {'folder': str(self.state), 'available': True,
+                                               'default': str(self.state), 'earlier': []})
+        disk = self.home / 'big disk' / ('deep-' * 8)
+        disk.mkdir(parents=True)
+        rules = self.cli('policy')['version']
+        chosen = disk / support.STATE_NAME
+        moved = {'folder': str(chosen), 'available': True, 'default': str(self.state),
+                 'earlier': [{'folder': str(self.state), 'available': True}]}
+        self.assertEqual(self.cli('storage', disk), moved)
+        self.assertEqual(self.cli('storage', disk), moved, 'choosing it again changes nothing')
+        self.assertEqual(self.cli('storage', chosen), moved, 'nor does choosing the directory shown')
+        self.assertEqual(self.cli('policy')['version'], rules)
+
+        later = edit()
+        self.assertTrue((chosen / later['id'] / 'session.json').is_file())
+        self.assertFalse((self.state / later['id']).exists())
+        self.assertEqual({run['id'] for run in self.cli('list')}, {earlier['id'], later['id']})
+        self.assertLessEqual({earlier['id'], later['id']}, {event['session'] for event in self.cli('events')})
+        for overlapping in (disk, chosen / later['id']):
+            self.assertIn('outside the session folder', self.cli('start', overlapping, *TRUE, ok=False)['error'])
+
+        # A disconnected disk stops new sessions but not the review of the ones that are still here.
+        away = self.home / 'disconnected'
+        disk.rename(away)
+        self.assertFalse(self.cli('storage')['available'])
+        self.assertEqual([run['id'] for run in self.cli('list')], [earlier['id']])
+        self.assertEqual(self.cli('start', self.project, *TRUE, ok=False)['error'],
+                         f'Session folder unavailable: {chosen}')
+        self.assertFalse(disk.exists(), 'nothing is written where the disk was')
+        self.cli('decide', earlier['id'], earlier['revision'], 'source.txt')
+        self.assertEqual(self.src.read_bytes(), b'changed\n')
+        away.rename(disk)
+        self.assertEqual(self.cli('decide', later['id'], later['revision'])['state'], 'rejected')
+
+        self.assertEqual(self.cli('storage', 'default')['folder'], str(self.state))
+        self.assertEqual({run['id'] for run in self.cli('list')}, {earlier['id'], later['id']})
+
+    def test_unsafe_session_folders_are_refused(self):
+        file = self.home / 'file'
+        file.write_text('')
+        taken = self.home / 'taken'
+        taken.mkdir()
+        (taken / support.STATE_NAME).mkdir()  # inherits access for others
+        if not WINDOWS:
+            (taken / support.STATE_NAME).chmod(0o755)
+        before = self.cli('storage')
+        inside = self.state / 'inside'
+        inside.mkdir()
+        for folder, reason in [('relative', 'existing folder'), (self.home / 'missing', 'existing folder'),
+                               (file, 'existing folder'), (inside, 'outside the existing session folders'),
+                               (taken, 'must be private')]:
+            with self.subTest(folder=str(folder)):
+                self.assertIn(reason, self.cli('storage', folder, ok=False)['error'])
+        if not WINDOWS:
+            shared = self.home / 'shared'
+            (shared / 'mine').mkdir(parents=True)
+            shared.chmod(0o777)
+            self.assertIn('Other users', self.cli('storage', shared / 'mine', ok=False)['error'])
+            shared.chmod(0o1777)
+            linked = self.home / 'linked'
+            linked.mkdir()
+            (linked / support.STATE_NAME).symlink_to(shared / 'mine')
+            self.assertIn('must be private', self.cli('storage', linked, ok=False)['error'])
+        self.assertEqual(self.cli('storage'), before)
+
     def policy(self, rules):
         support.private_directory(self.state)
         (self.state / 'policy.json').write_text(json.dumps(rules))

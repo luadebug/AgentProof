@@ -9,6 +9,10 @@ import locations
 KNOWN = {'omp', 'claude', 'codex', 'aider', 'opencode', 'gemini', 'pi', 'copilot'}
 
 
+def sessions(state):
+    return (file for store in locations.stores(state) for file in store.glob('[0-9a-f]' * 32 + '/session.json'))
+
+
 def inventory(storage):
     policy = locations.SYSTEM / 'prohibited-agents.json'
     prohibited = set(json.loads(policy.read_text(encoding='utf-8'))) if policy.exists() else set()
@@ -16,7 +20,7 @@ def inventory(storage):
         import winipc
         import winprocess
         packages = set()
-        for file in storage.glob('[0-9a-f]' * 32 + '/session.json'):
+        for file in sessions(storage):
             record = json.loads(file.read_text(encoding='utf-8'))
             if record['state'] in ('running', 'intervention'):
                 packages.add(winipc.profile_sid(file.parent.name))
@@ -37,7 +41,7 @@ def inventory(storage):
                                    'status': 'prohibited' if name in prohibited else 'unprotected'})
         return result
     active = set()
-    for file in storage.glob('[0-9a-f]' * 32 + '/session.json'):
+    for file in sessions(storage):
         session = json.loads(file.read_text(encoding='utf-8'))
         if session['state'] == 'running' and session.get('profile'):
             try:

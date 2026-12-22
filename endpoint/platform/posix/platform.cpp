@@ -145,11 +145,27 @@ fs::path state_root() {
     fs::path root = base && *base ? fs::path(base) : fs::path(home) / ".local/state";
     require(root.is_absolute(), "State directory must be absolute");
     root /= "agentproof";
-    fs::create_directories(root);
-    struct stat st{};
-    require(lstat(root.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
-            !(st.st_mode & 0077), "State directory must be private and owned by the current user");
+    fs::create_directories(root.parent_path());
+    create_private(root);
+    require(private_directory(root), "State directory must be private and owned by the current user");
     return fs::canonical(root);
+}
+
+void create_private(const fs::path& dir) {
+    require(mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST, "Cannot create " + dir.string());
+}
+
+bool private_directory(const fs::path& dir) {
+    struct stat st{};
+    return lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 0077);
+}
+
+bool replaceable(const fs::path& dir) {
+    for (auto at = dir;; at = at.parent_path()) {
+        struct stat st{};
+        if (stat(at.c_str(), &st) != 0 || ((st.st_mode & S_IWOTH) && !(st.st_mode & S_ISVTX))) return true;
+        if (at == at.root_path()) return false;
+    }
 }
 
 void random_bytes(void* data, std::size_t size) {

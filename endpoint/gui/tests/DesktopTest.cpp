@@ -68,6 +68,10 @@ public:
             if (name == "list") return sessions;
             if (name == "policy") return policy;
             if (name == "events") return events;
+            if (name == "storage") {
+                if (command.size() > 1 && command[1] == "default") storage["folder"] = storage["default"];
+                return storage;
+            }
             if (name == "inventory") return inventory;
             if (name == "configs") {
                 if (command.at(1) == "demo") return Json{{"project", "/tmp/demo"}, {"findings", demo}};
@@ -135,6 +139,8 @@ public:
     }
 
     Json events = Json::array();
+    Json storage = {{"folder", "/home/user/.local/state/agentproof"}, {"available", true},
+                    {"default", "/home/user/.local/state/agentproof"}, {"earlier", Json::array()}};
     Json inventory = Json::array();
     Json demo = Json::array();
     Json threats = Json::array();
@@ -658,6 +664,24 @@ TEST_F(DesktopTest, PausedSessionResumesOrFinishes) {
     await("Завершить и проверить");
     By::text("Завершить и проверить").perform(click());
     awaitCommand({"finish", sessionId});
+}
+
+TEST_F(DesktopTest, SessionFolderIsShownAndCanBeReset) {
+    open(Json::array({session("applied")}));
+    endpoint->storage["folder"] = "/data/agents/agentproof";
+    endpoint->storage["earlier"] = {{{"folder", "/media/usb/agentproof"}, {"available", false}}};
+    showOverview();
+    By::text("Сеансы").perform(click());
+    await("Папка сеансов");
+    idle();
+    By::text("/data/agents/agentproof").check(visible());
+    By::text("Папка недоступна, поэтому её сеансов нет в списке: /media/usb/agentproof").check(visible());
+    By::text("Выбрать…").check(visible());
+    saveScreenshot("session-folder");
+    press("Вернуть стандартную");
+    awaitCommand({"storage", "default"});
+    await("/home/user/.local/state/agentproof");
+    EXPECT_TRUE(absent("Вернуть стандартную"));
 }
 
 TEST_F(DesktopTest, UnavailableIsolationShowsTheReasonAndTheFix) {

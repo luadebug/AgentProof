@@ -44,6 +44,12 @@ bool reported(ConfigWatch& watch) {
     return false;
 }
 
+// FSEvents may still deliver what happened just before the watch began, such as the creation of the directory.
+void settle(ConfigWatch& watch) {
+    std::this_thread::sleep_for(500ms);
+    watch.changed();
+}
+
 Json paths(std::initializer_list<fs::path> list) {
     Json result = Json::array();
     for (const auto& path : list) result.push_back(path.string());
@@ -55,7 +61,7 @@ TEST(ConfigWatchTest, NewEntryInWatchedDirectoryIsReported) {
     Scratch scratch;
     ConfigWatch watch;
     ASSERT_TRUE(watch.install(paths({scratch.root})));
-    EXPECT_FALSE(watch.changed());
+    settle(watch);
     write(scratch.root / "settings.json", "{}");
     EXPECT_TRUE(reported(watch));
 }
@@ -65,8 +71,7 @@ TEST(ConfigWatchTest, RewrittenConfigFileIsReported) {
     write(scratch.root / "settings.json", "{}");
     ConfigWatch watch;
     ASSERT_TRUE(watch.install(paths({scratch.root})));
-    std::this_thread::sleep_for(200ms);
-    watch.changed();
+    settle(watch);
     write(scratch.root / "settings.json", R"({"hooks": {}})");
     EXPECT_TRUE(reported(watch));
 }
@@ -77,6 +82,7 @@ TEST(ConfigWatchTest, RemovedWatchedDirectoryIsReported) {
     fs::create_directory(directory);
     ConfigWatch watch;
     ASSERT_TRUE(watch.install(paths({directory})));
+    settle(watch);
     fs::remove(directory);
     EXPECT_TRUE(reported(watch));
 }
@@ -85,6 +91,7 @@ TEST(ConfigWatchTest, MissingDirectoryLeavesTheWatchIncompleteButActive) {
     Scratch scratch;
     ConfigWatch watch;
     EXPECT_FALSE(watch.install(paths({scratch.root, scratch.root / "missing"})));
+    settle(watch);
     write(scratch.root / "settings.json", "{}");
     EXPECT_TRUE(reported(watch));
 }
@@ -97,6 +104,7 @@ TEST(ConfigWatchTest, ReplacementWatchesOnlyTheNewDirectories) {
     ConfigWatch watch;
     ASSERT_TRUE(watch.install(paths({before})));
     ASSERT_TRUE(watch.install(paths({after})));
+    settle(watch);
     write(before / "settings.json", "{}");
     std::this_thread::sleep_for(1s);
     EXPECT_FALSE(watch.changed());

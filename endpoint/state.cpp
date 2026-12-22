@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "agent.hpp"
 #include "configs.hpp"
+#include "store.hpp"
 #include "tools.hpp"
 #include "tree.hpp"
 #include <algorithm>
@@ -24,6 +25,11 @@ std::string hex(const unsigned char* data, size_t size) {
     return text;
 }
 } // namespace
+
+bool within(const fs::path& path, const fs::path& base) {
+    const auto relative = path.lexically_relative(base);
+    return !relative.empty() && *relative.begin() != "..";
+}
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -166,14 +172,11 @@ bool bare_repository(const fs::path& dir) {
 fs::path project(const fs::path& home, const std::string& selected) {
     require(fs::path(selected).is_absolute(), "Expected an absolute project directory");
     auto root = fs::canonical(selected);
-    auto inside = [](const fs::path& path, const fs::path& base) {
-        auto relative = path.lexically_relative(base);
-        return !relative.empty() && *relative.begin() != "..";
-    };
     fs::path source = fs::path(selected).lexically_normal();
     if (!source.has_filename()) source = source.parent_path();
-    require(fs::is_directory(root) && root == source && !inside(root, home) && !inside(home, root),
-            "Choose a local, non-linked project outside the state directory");
+    require(fs::is_directory(root) && root == source, "Choose a local, non-linked project");
+    for (const auto& folder : store::folders(home))
+        require(!within(root, folder) && !within(folder, root), "Choose a project outside the session folder " + folder.string());
     require(!git_metadata(root), "Do not select Git metadata as a project");
     for (auto dir = root; dir != dir.root_path(); dir = dir.parent_path())
         require(!bare_repository(dir), "A bare Git repository cannot be a project");
@@ -236,7 +239,8 @@ void withheld(json& doc, const json& baseline, const json& rules) {
 }
 
 void discard_data(const fs::path& dir) {
-    for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm"})
+    for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm",
+                             "runtime"})
         fs::remove_all(dir / name);
     for (const char* name : {"seal.json", "baseline.json", "job.json", "launch.json", "profile.json", "passwd",
                              "decision", "finish", "api", "api.offline", "cancel"}) {

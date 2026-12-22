@@ -297,6 +297,8 @@ private:
     Json events;
     Json policy;
     AAsyncHolder dialogs;
+    Json storage;
+    string chosenFolder; // picked in a dialog while another command may still run
     _<AWindow> alert;
     std::set<string> announced;
     string alertId;
@@ -354,6 +356,8 @@ private:
         if (page == Page::overview || page == Page::threats) nextScan = {};
         if (page == Page::events || page == Page::session) {
             request({"events"}, [this](Json value) { events = std::move(value); dirty = true; });
+        } else if (page == Page::sessions) {
+            showStorage({"storage"});
         } else if (page == Page::overview) {
             request({"policy"}, [this](Json value) {
                 policy = std::move(value);
@@ -400,6 +404,7 @@ private:
             }
             nextPoll = {};
         }
+        if (!chosenFolder.empty() && !operation.valid()) showStorage({"storage", std::exchange(chosenFolder, {})});
         if (poll.valid() && poll.wait_for(0ms) == std::future_status::ready) {
             if (discardPoll) {
                 poll = {};
@@ -514,7 +519,8 @@ private:
         failure.clear();
         notice();
         dirty = navDirty = true;
-        if (page == Page::events || page == Page::launch || page == Page::overview || page == Page::threats) refresh();
+        if (page == Page::events || page == Page::launch || page == Page::overview ||
+            page == Page::sessions || page == Page::threats) refresh();
     }
 
     void openSession(string id) {
@@ -743,6 +749,35 @@ private:
         for (auto i = pageOffset; i < std::min(sessions.size(), pageOffset + pageSize); ++i)
             table->addView(sessionRow(sessions.at(i)));
         body->addView(table);
+        if (!storage.is_null()) storageSection(body);
+    }
+
+    void storageSection(const Box& body) {
+        auto folder = section(ru::storageTitle);
+        folder->addView(detail(field(storage, "folder")));
+        folder->addView(text(ru::storageHelp, muted));
+        const auto unavailable = [&](const Json& place) {
+            if (!place.at("available").get<bool>()) folder->addView(detail(ru::storageUnavailable + field(place, "folder"), red));
+        };
+        unavailable(storage);
+        for (const auto& place : storage.at("earlier")) unavailable(place);
+        auto actions = row({button(ru::choose, [this] {
+            auto chosen = ADesktop::browseForDir(this);
+            chosen.onValue([this](const APath& path) {
+                if (!path.empty()) getThread()->enqueue([this, path] { chosenFolder = path.toStdString(); });
+            });
+            dialogs << std::move(chosen);
+        })});
+        if (storage.at("folder") != storage.at("default"))
+            actions->addView(button(ru::storageDefault, [this] { chosenFolder = "default"; }));
+        actions->addView(space());
+        folder->addView(actions);
+        folder->setCustomStyle({LayoutSpacing{8_dp}, Expanding{1, 0}});
+        body->addView(folder);
+    }
+
+    void showStorage(Command command) {
+        request(std::move(command), [this](Json value) { storage = std::move(value); dirty = true; });
     }
 
     Box picker(const _<ATextField>& field, bool directory) {

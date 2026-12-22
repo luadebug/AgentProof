@@ -6,6 +6,7 @@
 #include "files.hpp"
 #include <userenv.h>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 namespace isolation {
@@ -16,48 +17,95 @@ const char* const setup_failed = "Sandbox, resource limit or Landlock setup fail
 std::chrono::seconds setup_timeout() { return std::chrono::seconds(30); }
 namespace {
 std::uint64_t limit(const json& rules, const char* key) { return rules.at(key).get<std::uint64_t>(); }
-std::wstring package(const fs::path& dir) {
-    PSID sid = nullptr; const auto status = DeriveAppContainerSidFromAppContainerName(win::profile(dir).c_str(), &sid);
-    if (FAILED(status)) throw std::runtime_error("Cannot derive AppContainer SID");
-    const auto out = win::sid(sid); FreeSid(sid); return out;
-}
 fs::path bin() { return platform::program().parent_path(); }
-void grant(const fs::path& path, const std::wstring& sid, DWORD access, bool inherit) {
-    const auto program_files = win::known(FOLDERID_ProgramFiles).native();
-    const auto program_files_x86 = win::known(FOLDERID_ProgramFilesX86).native();
-    if (path.native().starts_with(program_files) || path.native().starts_with(program_files_x86)) return;
-    PSECURITY_DESCRIPTOR descriptor = nullptr; PACL old = nullptr, acl = nullptr;
-    const auto error = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor);
-    if (error != ERROR_SUCCESS) throw std::system_error(error, std::system_category(), "Read sandbox grant");
-    PSID principal = nullptr; win::check(ConvertStringSidToSidW(sid.c_str(), &principal), "Create sandbox grant");
-    EXPLICIT_ACCESSW entry{}; entry.grfAccessPermissions = access; entry.grfAccessMode = GRANT_ACCESS;
-    entry.grfInheritance = inherit ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
-    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID; entry.Trustee.ptstrName = static_cast<LPWSTR>(principal);
-    const auto composed = SetEntriesInAclW(1, &entry, old, &acl);
-    const auto applied = composed == ERROR_SUCCESS ? SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) : composed;
-    LocalFree(acl); LocalFree(principal); LocalFree(descriptor);
-    if (applied != ERROR_SUCCESS) throw std::system_error(applied, std::system_category(), "Grant sandbox tool access");
-}
-// user32's initialisation needs the AppContainer to reach the window station and desktop it inherits,
-// otherwise loading user32 (and through it ole32, which python's _ctypes links) fails with 1114.
-void allow_desktop(PSID sid) {
-    auto add = [&](HANDLE object) {
-        if (!object) return;
-        PSECURITY_DESCRIPTOR descriptor = nullptr; PACL old = nullptr;
-        const auto error = GetSecurityInfo(object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor);
-        if (error != ERROR_SUCCESS) return;
-        EXPLICIT_ACCESSW entry{}; entry.grfAccessPermissions = GENERIC_ALL; entry.grfAccessMode = GRANT_ACCESS;
-        entry.grfInheritance = NO_INHERITANCE;
-        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID; entry.Trustee.ptstrName = static_cast<LPWSTR>(sid);
-        PACL acl = nullptr;
-        const auto composed = SetEntriesInAclW(1, &entry, old, &acl);
-        if (composed == ERROR_SUCCESS) SetSecurityInfo(object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
+// A grant reads, changes and writes back an ACL other sessions of the account may be changing too.
+class GrantLock {
+    win::Handle mutex;
+public:
+    GrantLock() : mutex(CreateMutexW(nullptr, FALSE, (L"Global\\AgentProof-grants-" + win::account()).c_str())) {
+        win::check(mutex.valid(), "Lock sandbox grants");
+        const auto result = WaitForSingleObject(mutex, INFINITE);
+        win::check(result == WAIT_OBJECT_0 || result == WAIT_ABANDONED, "Lock sandbox grants");
+    }
+    GrantLock(const GrantLock&) = delete;
+    ~GrantLock() { ReleaseMutex(mutex); }
+};
+// The access one session's AppContainer has to objects outside the session. It ends with the session.
+class Grants {
+    struct Entry { fs::path path; HANDLE object; };
+    PSID sid;
+    std::vector<Entry> entries;
+    DWORD edit(const Entry& entry, ACCESS_MODE mode, DWORD access, DWORD inheritance) const {
+        PSECURITY_DESCRIPTOR descriptor = nullptr; PACL old = nullptr, acl = nullptr;
+        auto name = const_cast<LPWSTR>(entry.path.c_str());
+        auto error = entry.object
+            ? GetSecurityInfo(entry.object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor)
+            : GetNamedSecurityInfoW(name, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor);
+        if (error == ERROR_SUCCESS) {
+            EXPLICIT_ACCESSW change{}; change.grfAccessPermissions = access; change.grfAccessMode = mode;
+            change.grfInheritance = inheritance;
+            change.Trustee.TrusteeForm = TRUSTEE_IS_SID; change.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+            error = SetEntriesInAclW(1, &change, old, &acl);
+        }
+        if (error == ERROR_SUCCESS)
+            error = entry.object
+                ? SetSecurityInfo(entry.object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr)
+                : SetNamedSecurityInfoW(name, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
         LocalFree(acl); LocalFree(descriptor);
-    };
-    add(GetProcessWindowStation());
-    add(GetThreadDesktop(GetCurrentThreadId()));
-}
+        return error;
+    }
+    void add(Entry entry, DWORD access, DWORD inheritance) {
+        const GrantLock lock;
+        // Recorded first: a grant that fails halfway through a directory tree is withdrawn too.
+        entries.push_back(std::move(entry));
+        const auto error = edit(entries.back(), GRANT_ACCESS, access, inheritance);
+        if (error != ERROR_SUCCESS)
+            throw std::system_error(static_cast<int>(error), std::system_category(), "Grant sandbox access");
+    }
+public:
+    explicit Grants(PSID sid) : sid(sid) {}
+    Grants(const Grants&) = delete;
+    ~Grants() {
+        try {
+            const GrantLock lock;
+            for (const auto& entry : entries) edit(entry, REVOKE_ACCESS, 0, NO_INHERITANCE);
+        } catch (const std::system_error&) {
+            // The SID belongs to this session alone; without its profile no process can use the grant.
+        }
+    }
+    void file(const fs::path& path, bool inherit) {
+        // Program Files and Windows are already readable to AppContainers.
+        for (const auto& id : {FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows})
+            if (path.native().starts_with(win::known(id).native() + L"\\")) return;
+        add({path, nullptr}, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, inherit ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE);
+    }
+    void window_station(HWINSTA station) {
+        // What user32 initialises with, and the name. No clipboard, screen or new desktops; the job keeps atoms private.
+        add({{}, station}, READ_CONTROL | WINSTA_ACCESSGLOBALATOMS | WINSTA_READATTRIBUTES, NO_INHERITANCE);
+    }
+};
+// user32 cannot initialise (error 1114) without a window station and a desktop, and ole32 and python's
+// _ctypes load it. The session gets a desktop of its own: on the user's desktop it could read the screen.
+class Desktop {
+    HDESK desktop;
+public:
+    std::wstring name;
+    Desktop(const fs::path& session, const std::wstring& principal) {
+        const auto station = GetProcessWindowStation(); DWORD size = 0;
+        GetUserObjectInformationW(station, UOI_NAME, nullptr, 0, &size);
+        std::wstring prefix(size / sizeof(wchar_t), 0);
+        win::check(GetUserObjectInformationW(station, UOI_NAME, prefix.data(), size, &size), "Inspect window station");
+        prefix.resize(wcslen(prefix.c_str()));
+        const auto own = win::profile(session);
+        win::Security security(L"D:P(A;;GA;;;" + win::account() + L")(A;;GA;;;" + principal + L")S:(ML;;NW;;;LW)");
+        SECURITY_ATTRIBUTES attributes{sizeof attributes, security.descriptor, FALSE};
+        desktop = CreateDesktopW(own.c_str(), nullptr, nullptr, 0, GENERIC_ALL, &attributes);
+        win::check(desktop != nullptr, "Create private desktop");
+        name = prefix + L"\\" + own;
+    }
+    Desktop(const Desktop&) = delete;
+    ~Desktop() { CloseDesktop(desktop); }
+};
 void readonly_profile(PSID sid) {
     PWSTR raw = nullptr; const auto name = win::sid(sid);
     const auto status = GetAppContainerFolderPath(name.c_str(), &raw);
@@ -82,6 +130,8 @@ DWORD rate(const json& rules) {
 struct Sandbox {
     fs::path directory;
     PSID sid = nullptr;
+    std::optional<Grants> grants;
+    std::optional<Desktop> desktop;
     win::Handle job, process, thread;
     json rules;
     bool released = false;
@@ -91,7 +141,9 @@ struct Sandbox {
                                              std::to_string(static_cast<unsigned long>(status)) + ")", "");
         try {
             readonly_profile(sid);
-            allow_desktop(sid);
+            grants.emplace(sid);
+            grants->window_station(GetProcessWindowStation());
+            desktop.emplace(dir, win::sid(sid));
             job.reset(CreateJobObjectW(nullptr, nullptr)); win::check(job.valid(), "Create protected process tree");
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY |
@@ -107,13 +159,14 @@ struct Sandbox {
                 JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
                 JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
             win::check(SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof ui), "Restrict protected desktop access");
-        } catch (...) { FreeSid(sid); sid = nullptr; DeleteAppContainerProfile(win::profile(dir).c_str()); throw; }
+        } catch (...) { grants.reset(); FreeSid(sid); sid = nullptr; DeleteAppContainerProfile(win::profile(dir).c_str()); throw; }
     }
     ~Sandbox() {
         if (job) { TerminateJobObject(job, 125); job.reset(); }
         // A suspended process the job never received (assignment failed) is outside the job's reach.
         if (process && !released) TerminateProcess(process, 125);
         if (process) WaitForSingleObject(process, INFINITE);
+        grants.reset();
         if (sid) { FreeSid(sid); DeleteAppContainerProfile(win::profile(directory).c_str()); }
     }
     void spawn(const std::vector<std::string>& args, const fs::path& cwd, const fs::path& home,
@@ -130,12 +183,10 @@ struct Sandbox {
         for (const auto& entry : fs::recursive_directory_iterator(runtime))
             win::check(SetFileSecurityW(entry.path().c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                                        acl.descriptor), "Protect sandbox launch files");
-        // Program Files is already readable to AppContainers. Explicit tool grants never add write access.
-        for (const auto& path : tools) grant(path, principal, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true);
+        // Tool grants never add write access.
+        for (const auto& path : tools) grants->file(path, true);
         const auto executable = win::path(args.at(0));
-        if (!executable.native().starts_with(win::known(FOLDERID_ProgramFiles).native()) &&
-            !executable.native().starts_with(win::known(FOLDERID_Windows).native()))
-            grant(executable, principal, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false);
+        grants->file(executable, false);
         win::Handle nil(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
         win::check(nil.valid(), "Open sandbox standard handles");
         auto standard = [&](DWORD id) {
@@ -149,6 +200,7 @@ struct Sandbox {
         attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities, sizeof capabilities);
         attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof handles);
         STARTUPINFOEXW info{}; info.StartupInfo.cb = sizeof info; info.lpAttributeList = attributes.list;
+        info.StartupInfo.lpDesktop = desktop->name.data();
         info.StartupInfo.dwFlags = STARTF_USESTDHANDLES; info.StartupInfo.hStdInput = input;
         info.StartupInfo.hStdOutput = output; info.StartupInfo.hStdError = error;
         auto env = std::map<std::wstring, std::wstring>{
@@ -253,7 +305,7 @@ Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
     // The launch helper and its read-only inputs live outside either writable filesystem.
     fs::create_directories(launch.dir / "runtime"); python_aliases(launch.dir);
     const auto executable = launch.doc.at("executable").get<std::string>();
-    grant(win::path(executable), package(launch.dir), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false);
+    impl->sandbox->grants->file(win::path(executable), false);
     impl->sandbox->spawn({win::text(platform::python()), "-I", win::text(launch.dir / "runtime/launch.py"),
                          win::text(launch.dir / "runtime"), executable}, win::volume(launch.dir / "mnt"), home,
                         session_path(launch.dir, launch.kit), launch.resumed, launch.kit.mounts);
@@ -262,7 +314,7 @@ bool Agent::started() { return impl->sandbox->started(); }
 bool Agent::exited() { return impl->sandbox->exited(); }
 Agent::~Agent() = default;
 json run(const Job& job, const std::function<void()>& ready) {
-    const auto kit = tools::resolve(job.rules, job.original, job.directory.parent_path());
+    const auto kit = tools::resolve(job.rules, job.original);
     fs::create_directories(job.directory / "memory/work"); fs::create_directory(job.directory / "staged");
     const auto work = job.directory / "memory/work"; tree::snapshot(job.directory / "lower", work);
     fs::create_directory(job.directory / "mnt"); fs::create_directory(job.directory / "home"); fs::create_directory(job.directory / "home-mnt");

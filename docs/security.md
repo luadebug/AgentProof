@@ -27,6 +27,7 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
 | Kernel exploits | Optional: `"backend": "vm"` runs the agent in a QEMU/KVM guest with its own kernel and no network device. Each virtiofs share is served by its own unprivileged `virtiofsd` in bwrap that sees only that directory. | `test_vm_backend_runs_the_agent_in_a_separate_kernel`, `endpoint/platform/linux/vm/test_vm.py` |
 | Silent weaker isolation | Before anything is copied, the endpoint checks Landlock, unprivileged user namespaces and, for the VM tier, KVM, QEMU, virtiofsd and the kernel image. A missing piece refuses the session with the reason and a fix command; nothing falls back to a weaker tier. | `resources.py: test_unavailable_vm_names_the_reason_and_the_fix`, `test_blocked_user_namespaces_are_explained_before_anything_is_copied`, `test_vm.py: KernelModules` |
 | Host tools as an escape route | Only the administrator's policy lends tool directories. They are mounted read-only, and a directory that holds the home directory, the project, session data, Git metadata or a credential file refuses the session. | `test_administrator_tools_are_on_path_and_read_only`, `test_tools_that_would_expose_secrets_or_the_home_directory_are_refused` |
+| Rules supplied in the administrator's name | The administrator's directory is in `/etc`, `%ProgramFiles%` or `/Library/Application Support`, where ordinary accounts cannot create or change anything. An employee's own policy can only tighten the rules. | `test_only_an_administrator_can_create_the_administrator_directory` |
 | Credentials of the host (`~/.ssh`, `~/.aws`, `~/.omp`, keyrings) | The sandbox has a private, empty home; the host home is not mounted. | `test_credentials_and_private_keys_are_unreadable` |
 | Sensitive data sent to the model | The broker rejects requests that contain private keys or known token formats (403 `credential_blocked`). | `broker.py: test_credential_material_never_leaves` |
 | Network exfiltration | Private network namespace with loopback only. Seccomp refuses netlink, packet and other socket families; DNS does not resolve. | `test_network_is_limited_to_loopback` |
@@ -42,6 +43,19 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
 | Stale decisions | An intervention or review decision must name the current revision. | `test_stale_intervention_is_rejected` |
 | Audit | Every decision is recorded with time, endpoint, employee, agent, session and policy hash. Prompts and model output are not recorded. | `evidence.py`, `omp_e2e.py` |
 
+## Windows and macOS
+
+The table above names the Linux mechanisms. The same test files run on Windows and macOS, where other
+mechanisms carry the controls. A missing one refuses the session there too.
+
+| Control | Windows | macOS |
+| --- | --- | --- |
+| Separation from the host's files | AppContainer. The agent can open the session copy, its private home, lent tools, and the parts of Windows and `C:\Program Files` that every app may read. | A Linux guest under Virtualization.framework, booted from a pinned Alpine image. It sees only the session copy, its home and lent tools, over virtiofs. Inside, the Linux guard applies seccomp and Landlock. |
+| Network | The AppContainer has no network capability, loopback included. The model is reached through a named pipe. | The guest has no network device. The model is reached through a virtio socket. |
+| Screen, windows and clipboard | Each session has a desktop of its own and may not open the employee's (`test_session_cannot_reach_the_desktop_of_the_user`). The job object blocks the clipboard and the window handles of other programs. | The guest has no display. |
+| Limits | A job object, verified before the agent starts | Processors and memory of the machine; a CPU quota (cgroup v2) and `RLIMIT_NPROC` inside it (`test_cpu_limit_below_one_processor_covers_every_process_of_the_guest`) |
+| End of a session | The job object ends every process. The read access lent for the session is taken back. | The guest is powered off. |
+
 ## Limits
 
 - Secrets already committed to Git history are readable through `.git/objects` unless the policy
@@ -53,7 +67,7 @@ theft, exfiltration, repository tampering, escape from the agent's scope and pro
   appear in the review instead of an intervention.
 - The model sees whatever project content the agent reads. Use a self-hosted model (qwen-server) for
   confidential code.
-- Linux only. Landlock ABI 5 (kernel 6.10) or newer and a systemd user manager with the `cpu`,
+- On Linux, Landlock ABI 5 (kernel 6.10) or newer and a systemd user manager with the `cpu`,
   `memory` and `pids` controllers are required; without them sessions refuse to start.
 
 ## What each tier does not protect against

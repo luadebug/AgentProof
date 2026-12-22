@@ -47,8 +47,14 @@ std::string host();
 bool privileged();
 // The employee's home directory.
 fs::path home();
-// The private per-user session store, created owner-only and verified.
+// The private per-user state directory, created owner-only and verified.
 fs::path state_root();
+// Creates DIR, unless it exists, for the employee only. Its parent must exist.
+void create_private(const fs::path& dir);
+// Whether DIR is a real directory that belongs to the employee and that no other user may open.
+bool private_directory(const fs::path& dir);
+// Whether another user could put a different directory in the place of something inside DIR.
+bool replaceable(const fs::path& dir);
 // The administrator's configuration directory, which holds policy.json.
 fs::path system_config();
 // The interpreter for endpoint helpers. It never comes from the employee's PATH.
