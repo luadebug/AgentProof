@@ -28,7 +28,7 @@ TIMEOUT = 90 if WINDOWS else 20
 
 
 def observe(project):
-    return {str(p.relative_to(project)): ('directory' if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest())
+    return {p.relative_to(project).as_posix(): ('directory' if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest())
             for p in project.rglob('*')}
 
 
@@ -170,7 +170,11 @@ class SessionTests(unittest.TestCase):
                     kernel.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
                                                                  ctypes.c_uint32, ctypes.c_uint32]
                     name = ctypes.create_unicode_buffer(1024)
-                    inherited = kernel.GetFinalPathNameByHandleW({msvcrt.get_osfhandle(inherited.fileno())}, name, 1024, 0)
+                    try:
+                        inherited = kernel.GetFinalPathNameByHandleW({msvcrt.get_osfhandle(inherited.fileno())}, name, 1024, 0)
+                    except OSError:
+                        # The number is the parent's handle value; in the child it is usually not open at all.
+                        inherited = 0
                     assert not inherited or {self.sentinel.name!r} not in name.value, name.value
                     absent({str(self.sentinel)!r})
                     denied(lambda: open(r'\\.\PhysicalDrive0', 'rb').read(512))
@@ -509,7 +513,7 @@ class SessionTests(unittest.TestCase):
             original = record.read_bytes()
             document = json.loads(original)
             # Another employee: the next uid, or on Windows another account SID of the same machine.
-            document['employee'] = f'{support.account()[:-1]}{int(support.account()[-1]) ^ 1}' if WINDOWS \
+            document['owner'] = f'{support.account()[:-1]}{int(support.account()[-1]) ^ 1}' if WINDOWS \
                 else os.getuid() + 1
             record.write_text(json.dumps(document))
             self.cli('decide', r['id'], r['revision'], 'source.txt', ok=False)

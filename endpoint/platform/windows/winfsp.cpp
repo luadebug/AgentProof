@@ -358,7 +358,11 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& original, const 
 }
 Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, const json& rules, std::shared_ptr<Quota> quota) {
     auto backend = std::make_unique<WinFsp>(); auto& s = *backend; impl = std::move(backend);
-    s.interactive = false; s.rules = rules; s.quota = std::move(quota); s.serve(backing, backing, mountpoint);
+    s.interactive = false;
+    // Without exclusions the Unix job runs on an unfiltered overlay; the WinFsp mount is still needed for the
+    // AppContainer, so keep the unfiltered semantics (reviewed Git edits are never applied).
+    s.plain = rules.at("exclude").empty();
+    s.rules = rules; s.quota = std::move(quota); s.serve(backing, backing, mountpoint);
 }
 Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, std::shared_ptr<Quota> quota) {
     auto backend = std::make_unique<WinFsp>(); auto& s = *backend; impl = std::move(backend);

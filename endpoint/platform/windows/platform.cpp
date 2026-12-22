@@ -148,7 +148,13 @@ void save_file(const fs::path& file, const std::string& bytes) {
                 "Cannot persist session record"); done += n;
     }
     require(FlushFileBuffers(out), "Cannot persist session record"); out.reset();
-    require(MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH), "Cannot persist session record");
+    // A concurrent reader may hold the target without FILE_SHARE_DELETE for a moment; retry the replace.
+    for (int attempt = 0; ; ++attempt) {
+        if (MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
+        require((GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_ACCESS_DENIED) && attempt < 100,
+                "Cannot persist session record");
+        Sleep(10);
+    }
 }
 Lock::Lock(const fs::path& file, bool wait) : handle(no_handle), held(false) {
     // Exclusive sharing survives handle inheritance, unlike process-owned byte-range locks.

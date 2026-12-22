@@ -8,6 +8,7 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <thread>
 #include <openssl/sha.h>
 #include <stdexcept>
 
@@ -51,7 +52,14 @@ std::string now() {
 }
 
 json load(const fs::path& file) {
-    std::ifstream in(file);
+    // On Windows a concurrent atomic replace of session.json can briefly hold the name; retry before giving up.
+    std::ifstream in;
+    for (int attempt = 0; ; ++attempt) {
+        in.open(file);
+        if (in.good() || attempt == 100) break;
+        in.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     require(in.good(), "Session data unavailable");
     return json::parse(in);
 }

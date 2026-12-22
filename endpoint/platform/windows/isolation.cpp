@@ -236,12 +236,19 @@ std::string system_path() {
     return win::text(win::known(FOLDERID_System)) + ';' + win::text(win::known(FOLDERID_Windows)) + ';' +
            win::text(win::known(FOLDERID_ProgramFiles) / "Git/cmd");
 }
+// AppContainer processes get LOCALAPPDATA and TEMP redirected under %LOCALAPPDATA%\Packages\<profile>\AC;
+// without the directory git and other tools cannot create their temporary files.
+void sandbox_home(const fs::path& home, const fs::path& directory) {
+    fs::create_directories(home / "tmp");
+    fs::create_directories(home / "AppData/Local/Packages" / win::profile(directory) / "AC/Temp");
+    fs::create_directories(home / "AppData/Roaming");
+}
 void private_mounts() {}
 struct Agent::Impl { std::unique_ptr<Sandbox> sandbox; };
 Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
     impl->sandbox = std::make_unique<Sandbox>(launch.dir, launch.rules);
     const auto home = win::volume(launch.dir / "home-mnt");
-    fs::create_directories(home / "tmp"); fs::create_directories(home / "AppData/Local"); fs::create_directories(home / "AppData/Roaming");
+    sandbox_home(home, launch.dir);
     // The launch helper and its read-only inputs live outside either writable filesystem.
     fs::create_directories(launch.dir / "runtime"); python_aliases(launch.dir);
     const auto executable = launch.doc.at("executable").get<std::string>();
@@ -264,7 +271,7 @@ json run(const Job& job, const std::function<void()>& ready) {
         workspace::Filesystem workspace(work, job.directory / "mnt", job.rules, quota);
         workspace::Filesystem private_home(job.directory / "home", job.directory / "home-mnt", quota);
         Sandbox sandbox(job.directory, job.rules);
-        const auto home = win::volume(job.directory / "home-mnt"); fs::create_directories(home / "tmp");
+        const auto home = win::volume(job.directory / "home-mnt"); sandbox_home(home, job.directory);
         state::save(job.directory / "launch.json", {{"model", ""}, {"inference", false}, {"command", nullptr}});
         fs::create_directory(job.directory / "runtime"); python_aliases(job.directory);
         auto args = job.command;
