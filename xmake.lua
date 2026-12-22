@@ -259,20 +259,22 @@ target("agentproof")
     on_test(function (target, opt)
         return import("agentproof.suite").run(target, opt)
     end)
+    -- The Windows guest is a virtual machine: a thousand-file session takes about a minute there.
+    local scale = is_plat("windows") and 4 or 1
     add_tests("control_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/control_scan.py", "-v"},
-        run_timeout = 60000})
+        run_timeout = 60000 * scale})
     add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "-v"},
-        run_timeout = 60000})
+        run_timeout = 60000 * scale})
     add_tests("protected-sessions", {program = "python",
-        runargs = {"endpoint/tests/sessions.py", "{endpoint}", "-v"}, run_timeout = 180000})
+        runargs = {"endpoint/tests/sessions.py", "{endpoint}", "-v"}, run_timeout = 180000 * scale})
     add_tests("evidence", {program = "python", runargs = {"endpoint/tests/evidence.py", "{endpoint}", "-v"},
-        run_timeout = 180000})
+        run_timeout = 180000 * scale})
     add_tests("agent-sessions", {program = "python", runargs = {"endpoint/tests/agent.py", "{endpoint}", "-v"},
-        run_timeout = 180000})
+        run_timeout = 180000 * scale})
     add_tests("inference-broker", {program = "helper_python", runargs = {"-I", "endpoint/tests/broker.py", "-v"},
-        run_timeout = 180000})
+        run_timeout = 180000 * scale})
     add_tests("resource-limits", {program = "python", runargs = {"endpoint/tests/resources.py", "{endpoint}", "-v"},
-        run_timeout = 180000})
+        run_timeout = 180000 * scale})
     if is_plat("linux") then
         add_tests("disposable-vm", {program = "helper_python", runargs = {"-I",
             "endpoint/platform/linux/vm/test_vm.py", "{bin}/vm/run.py", get_config("bwrap") or "bwrap",

@@ -212,17 +212,35 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(json.loads(run.communicate(timeout=5)[0])['state'], 'stopped')
 
     def windows_job_limits(self, policy):
-        # The protected workload reports its two sleepers; the job is then found and read from outside.
+        # The protected workload keeps two sleepers alive; the job is then found and read from outside.
         workload = ("import subprocess, sys; children = [subprocess.Popen([sys.executable, '-c', "
-                    "'import time; time.sleep(20)']) for _ in range(2)]; "
-                    "print(*(c.pid for c in children), flush=True); [c.wait() for c in children]")
+                    "'import time; time.sleep(20)']) for _ in range(2)]; [c.wait() for c in children]")
         with subprocess.Popen([BIN, 'run', self.project, support.PYTHON, '-c', workload], env=self.env,
                               stdout=subprocess.PIPE, text=True) as run:
             try:
-                line = run.stdout.readline()
-                sleepers = [int(pid) for pid in line.split() if pid.isdigit()]
-                if len(sleepers) != 2:
-                    self.fail(f'Protected children did not start: {line}')
+                deadline = time.monotonic() + 15
+                sleepers = []
+                while time.monotonic() < deadline:
+                    if run.poll() is not None:
+                        self.fail(f'Controller exited early: {run.stdout.read()}')
+                    # The agent's own children are Python processes under a Python parent.
+                    rows = support.processes()
+                    parents = {pid: parent for pid, parent, _ in rows}
+                    images = {pid: image.lower() for pid, _, image in rows}
+                    owned, frontier = set(), [run.pid]
+                    while frontier:
+                        pid = frontier.pop()
+                        for child, parent in parents.items():
+                            if parent == pid and child not in owned:
+                                owned.add(child)
+                                frontier.append(child)
+                    sleepers = [pid for pid in owned
+                                if images.get(pid) == 'python.exe' and images.get(parents.get(pid, 0)) == 'python.exe']
+                    if len(sleepers) == 2:
+                        break
+                    time.sleep(0.025)
+                else:
+                    self.fail('Protected children did not start')
                 job = protected_job(run.pid, sleepers)
                 self.assertIsNotNone(job, 'No job holds the protected children')
                 self.addCleanup(KERNEL.CloseHandle, job)

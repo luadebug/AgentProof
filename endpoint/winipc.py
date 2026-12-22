@@ -133,7 +133,8 @@ class Pipe:
 
     def recv(self, size):
         buffer = ctypes.create_string_buffer(size)
-        return buffer.raw[:self._io(K.ReadFile, buffer, size)]
+        count = self._io(K.ReadFile, buffer, size)
+        return buffer.raw[:count]
 
     def sendall(self, data):
         buffer = bytes(data)

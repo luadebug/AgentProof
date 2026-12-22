@@ -482,16 +482,75 @@ def _mask_nul(stand_in):
         if status:
             raise OSError(f'{operation}: NTSTATUS 0x{status & 0xffffffff:08x}')
 
-    shadow, directory, link = wintypes.HANDLE(), wintypes.HANDLE(), wintypes.HANDLE()
-    check(ntdll.NtOpenDirectoryObject(ctypes.byref(shadow), 0x3, ctypes.byref(attributes(text('\\GLOBAL??')))),
-          'Open global device names')
-    check(ntdll.NtCreateDirectoryObjectEx(ctypes.byref(directory), 0xF000F, ctypes.byref(attributes()), shadow, 0),
+    # Prototypes matter: ctypes defaults to 32-bit results and arguments, which truncates handles.
+    ntdll.NtCreateDirectoryObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+    ntdll.NtCreateSymbolicLinkObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p]
+    ntdll.NtSetInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    ntdll.NtCreateDirectoryObject.restype = ntdll.NtCreateSymbolicLinkObject.restype = \
+        ntdll.NtSetInformationProcess.restype = ctypes.c_long
+    directory, link = ctypes.c_void_p(), ctypes.c_void_p()
+    check(ntdll.NtCreateDirectoryObject(ctypes.byref(directory), 0xF000F, ctypes.byref(attributes())),
           'Create device map')
     target = text('\\GLOBAL??\\' + str(Path(stand_in).resolve()))
     check(ntdll.NtCreateSymbolicLinkObject(ctypes.byref(link), 0xF0001, ctypes.byref(attributes(text('NUL'), directory)),
                                            ctypes.byref(target)), 'Replace NUL')
-    check(ntdll.NtSetInformationProcess(wintypes.HANDLE(-1), 23, ctypes.byref(directory),
+    handle = ctypes.c_void_p(directory.value)
+    check(ntdll.NtSetInformationProcess(wintypes.HANDLE(-1), 23, ctypes.byref(handle),
                                         ctypes.sizeof(wintypes.HANDLE)), 'Set device map')
+    return directory
+
+
+def _run_with_map(command, directory):
+    """The device map is per process, not inherited: start the child suspended, set its map, then resume it."""
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    ntdll = ctypes.WinDLL('ntdll')
+
+    class Startup(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('reserved', wintypes.LPWSTR), ('desktop', wintypes.LPWSTR),
+                    ('title', wintypes.LPWSTR), ('x', wintypes.DWORD), ('y', wintypes.DWORD),
+                    ('xsize', wintypes.DWORD), ('ysize', wintypes.DWORD), ('xcount', wintypes.DWORD),
+                    ('ycount', wintypes.DWORD), ('fill', wintypes.DWORD), ('flags', wintypes.DWORD),
+                    ('show', wintypes.WORD), ('cbr', wintypes.WORD), ('reserved2', ctypes.c_void_p),
+                    ('stdin', wintypes.HANDLE), ('stdout', wintypes.HANDLE), ('stderr', wintypes.HANDLE)]
+
+    class Process(ctypes.Structure):
+        _fields_ = [('process', wintypes.HANDLE), ('thread', wintypes.HANDLE),
+                    ('pid', wintypes.DWORD), ('tid', wintypes.DWORD)]
+
+    kernel.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                                      wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    kernel.CreateProcessW.restype = wintypes.BOOL
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    ntdll.NtSetInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    ntdll.NtSetInformationProcess.restype = ctypes.c_long
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+    startup = Startup(cb=ctypes.sizeof(Startup), flags=0x100)  # STARTF_USESTDHANDLES
+    startup.stdin, startup.stdout, startup.stderr = (kernel.GetStdHandle(-10), kernel.GetStdHandle(-11),
+                                                     kernel.GetStdHandle(-12))
+    info = Process()
+    if not kernel.CreateProcessW(command[0], line, None, None, True, 0x00000004, None, None,
+                                 ctypes.byref(startup), ctypes.byref(info)):  # CREATE_SUSPENDED
+        raise OSError(ctypes.get_last_error(), 'Start wrapped child')
+    try:
+        handle = ctypes.c_void_p(directory.value)
+        status = ntdll.NtSetInformationProcess(info.process, 23, ctypes.byref(handle),
+                                               ctypes.sizeof(wintypes.HANDLE))
+        if status:
+            raise OSError(f'Set child device map: NTSTATUS 0x{status & 0xffffffff:08x}')
+        kernel.ResumeThread(info.thread)
+        kernel.WaitForSingleObject(info.process, 0xFFFFFFFF)
+        code = wintypes.DWORD()
+        kernel.GetExitCodeProcess(info.process, ctypes.byref(code))
+        return code.value
+    finally:
+        kernel.CloseHandle(info.thread)
+        kernel.CloseHandle(info.process)
 
 
 class Administrator:
@@ -550,5 +609,8 @@ if __name__ == '__main__':
     # The wrapper behind wrapped(): standard handles pass through, never reopened through the changed process.
     change, *rest = sys.argv[1:]
     split = rest.index('--')
-    {'job': _enter_job, 'nul': _mask_nul}[change](*rest[:split])
-    sys.exit(subprocess.call(rest[split + 1:], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
+    command = rest[split + 1:]
+    if change == 'nul':
+        sys.exit(_run_with_map(command, _mask_nul(*rest[:split])))
+    {'job': _enter_job}[change](*rest[:split])
+    sys.exit(subprocess.call(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))
