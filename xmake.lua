@@ -258,6 +258,8 @@ if has_config("desktop") then
             add_frameworks("CoreServices")
             -- The tests above draw into a stub window; this one draws into a native window.
             add_files("third_party/aui/aui.views/tests/macos/SoftwareRenderingContextTest.mm")
+        elseif is_plat("windows") then
+            add_files("third_party/aui/aui.views/tests/win32/WindowPositionTest.cpp")
         end
         if is_mode("debug") then
             add_deps("aui.dev_extras")
