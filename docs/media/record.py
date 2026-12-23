@@ -7,7 +7,7 @@
 Everything on screen is real: the release desktop, the endpoint, alacritty, omp and the model behind
 PROFILE (a connection saved with `agentproof-endpoint configure`). The recorder only gives input a
 person would give: XTest on a private Xvfb display, or QMP input events in a guest. Guest setup and
-observations use the existing command relay and record_guest.py in the guest checkout. Long waits
+observations use a command relay (see README) and record_guest.py in the guest checkout. Long waits
 for the model play faster in the GIF and carry a visible speed label.
 
 The desktop runs with an empty home directory, so the GIFs show the built-in demos and never the agent
@@ -506,7 +506,7 @@ class QmpScreen:
 
 
 class Guest:
-    """The existing polling relay runs only setup and observation; all pointer/key input goes through QMP."""
+    """The command relay runs only setup and observation; all pointer/key input goes through QMP."""
     def __init__(self, options):
         self.url = options.relay.rstrip('/')
         self.os = options.guest

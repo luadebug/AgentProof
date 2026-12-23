@@ -7,6 +7,18 @@ reaches the original until the employee reviews the changes and picks the ones t
 
 ![the console: overview, launch, sessions, threats with quarantine, and the event log](docs/media/00-console-tour.gif)
 
+<details><summary>Windows</summary>
+
+![the console: overview, launch, sessions, threats with quarantine, and the event log, on Windows](docs/media/windows/00-console-tour.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![the console: overview, launch, sessions, threats with quarantine, and the event log, on macOS](docs/media/macos/00-console-tour.gif)
+
+</details>
+
 The model is Qwen2.5-7B-Instruct on one GPU workstation. Laptops reach it over the office network, a
 VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository holds both parts:
 
@@ -304,16 +316,52 @@ each finding from the session and continues the launch:
 
 ![every finding is explained, excluded from the session, and the launch continues](docs/media/10-dangerous-configs.gif)
 
+<details><summary>Windows</summary>
+
+![every finding is explained, excluded from the session, and the launch continues, on Windows](docs/media/windows/10-dangerous-configs.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![every finding is explained, excluded from the session, and the launch continues, on macOS](docs/media/macos/10-dangerous-configs.gif)
+
+</details>
+
 **В карантин** on the skill moves its whole folder out of the project and keeps a backup. The skill
 then appears under **Угрозы** > **Карантин**, where **Восстановить** puts it back:
 
 ![the skill goes to quarantine and is restored](docs/media/11-config-quarantine.gif)
+
+<details><summary>Windows</summary>
+
+![the skill goes to quarantine and is restored, on Windows](docs/media/windows/11-config-quarantine.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![the skill goes to quarantine and is restored, on macOS](docs/media/macos/11-config-quarantine.gif)
+
+</details>
 
 The same check runs before a real agent starts. Here a fresh project has a `.mcp.json` that pipes a
 download into a shell. **Открыть терминал** stops before omp starts. **Запросить разрешение** copies
 the approval line for the administrator, and **Отменить запуск** leaves no session behind:
 
 ![a real omp launch is blocked by a malicious .mcp.json](docs/media/12-agent-launch-blocked.gif)
+
+<details><summary>Windows</summary>
+
+![a real omp launch is blocked by a malicious .mcp.json, on Windows](docs/media/windows/12-agent-launch-blocked.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![a real omp launch is blocked by a malicious .mcp.json, on macOS](docs/media/macos/12-agent-launch-blocked.gif)
+
+</details>
 
 ## Step 6. Review and apply the changes
 
@@ -537,6 +585,34 @@ pixi run --locked env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY \
   --stop-server 'systemctl --user stop agentproof-qwen.service' \
   --start-server 'systemctl --user start agentproof-qwen.service'
 ```
+
+### Record a Windows or macOS guest
+
+The recorder can also drive a QEMU guest. It clicks, types and takes the picture through the QEMU
+monitor (QMP), so the guest needs no recording software:
+
+```sh
+pixi run --locked python -I docs/media/record.py s02-directory-deletion office \
+  --qmp /path/to/qmp.sock --guest windows --relay http://127.0.0.1:8768 \
+  --guest-root 'C:\src\AgentProof'
+```
+
+Use `--guest macos` for macOS. The GIF goes to `docs/media/windows/` or `docs/media/macos/`. Before
+you record:
+
+- Start QEMU with `-qmp unix:/path/to/qmp.sock,server=on,wait=off` and a USB tablet. Set the guest
+  display to 1920x1080.
+- Build this checkout in the guest at `--guest-root`. Install omp and Python 3 there, and pass
+  `--guest-python` if Python is not in its default place. The connection (`office` here) must be
+  saved in the guest.
+- Run a command relay between the host and the guest's desktop session. The recorder sends a script
+  with `PUT /submit`, gets a job number back, and polls `GET /result/<job>`, which answers 404 until
+  the guest has run the script and returned its output. The script is PowerShell on Windows and a
+  shell script on macOS.
+- On macOS, allow the relay's application to control Terminal and System Events (Automation) and
+  give it Accessibility access.
+
+The relay runs any command it receives. Bind it to the loopback address and stop it after recording.
 
 ## Inspect a debug build
 

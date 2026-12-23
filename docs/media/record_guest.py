@@ -87,6 +87,15 @@ def window_action(request):
             user.GetClientRect(hwnd, ctypes.byref(client))
             user.ClientToScreen(hwnd, ctypes.byref(origin))
             x, y, width, height = request['geometry']
+            # A dialog that is already open stays where it was centred, so move it along.
+            dx = x + width // 2 - origin.x - client.right // 2
+            dy = y + height // 2 - origin.y - client.bottom // 2
+            for dialog in windows({}):
+                if dialog['owner'] == window['id']:
+                    frame = wt.RECT()
+                    user.GetWindowRect(wt.HWND(dialog['id']), ctypes.byref(frame))
+                    if not user.SetWindowPos(wt.HWND(dialog['id']), None, frame.left + dx, frame.top + dy, 0, 0, 0x0015):
+                        raise ctypes.WinError(ctypes.get_last_error())
             if not user.SetWindowPos(hwnd, None, x - (origin.x - outer.left), y - (origin.y - outer.top),
                                      width + outer.right - outer.left - client.right,
                                      height + outer.bottom - outer.top - client.bottom, 0x0040):
