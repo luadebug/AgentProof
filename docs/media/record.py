@@ -608,10 +608,11 @@ class QmpRecorder(Recorder):
         self.started, self.segments = time.monotonic(), []
         if scenario.prepare:
             scenario.prepare(self)
-        self.start_capture()
+        self.qmp.move(240, 600, size)       # off the title bar, whose buttons open a menu on macOS
         suffix = '.exe' if self.guest.os == 'windows' else ''
         self.desktop = self.guest.call('spawn', argv=[str(self.bin / ('agentproof-desktop' + suffix))], env=self.env)
         self.main = self.place('AgentProof Endpoint Protection', scenario.geometry)
+        self.start_capture()                # the guest puts new windows elsewhere first
 
     def windows(self):
         return [(data['title'], GuestWindow(self.guest, data)) for data in self.guest.call('windows')]
@@ -627,7 +628,10 @@ class QmpRecorder(Recorder):
         window = self.find(title)
         self.guest.call('place', window=window.data, geometry=geometry)
         time.sleep(1)
-        return next(w for _, w in self.windows() if w.id == window.id)
+        # macOS Terminal adds the window size and the running program to the title, and the id holds the title.
+        window = next(w for name, w in self.windows() if w.data['pid'] == window.data['pid'] and title in name)
+        window.data['match'] = title
+        return window
 
     def origin(self, window):
         return SimpleNamespace(x=-window.data['x'], y=-window.data['y'])
@@ -685,6 +689,10 @@ class QmpRecorder(Recorder):
         window = self.place(title, geometry)
         self.extra.append(window)
         self.others.add(window.id)
+        if self.guest.os == 'macos':
+            self.focus(window)              # Terminal has printed its greeting and the script's path
+            self.type('clear\n')
+            time.sleep(0.5)
         return window, window
 
     def endpoint(self, *args):

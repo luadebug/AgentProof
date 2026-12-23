@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -102,7 +103,7 @@ def window_action(request):
         return True
     pid = window['pid']
     source = (f"const p=Application('System Events').processes.whose({{unixId:{pid}}})()[0]; "
-              f"const w=p.windows.whose({{name:{json.dumps(window['title'])}}})()[0];")
+              f"const w=p.windows.whose({{name:{{_contains:{json.dumps(window.get('match', window['title']))}}}}})()[0];")
     if action == 'place':
         x, y, width, height = request['geometry']
         source += f'w.position=[{x},{y - 28}]; w.size=[{width},{height + 28}];'
@@ -111,7 +112,16 @@ def window_action(request):
     elif action == 'hide':
         source += 'w.attributes.byName("AXMinimized").value=true;'
     elif action == 'close_window':
-        source += 'w.buttons.whose({subrole:"AXCloseButton"})()[0].click();'
+        # Terminal asks before it closes a window whose shell still runs. The title loses its text with the shell.
+        number, tty = json.loads(applescript(
+            "const w=Application('Terminal').windows.whose({name:{_contains:" + json.dumps(window['match']) + "}})()[0];"
+            "JSON.stringify([w.id(), w.tabs[0].tty()])"))
+        for line in subprocess.check_output(['ps', '-t', tty.removeprefix('/dev/'), '-o', 'pid=,uid='], text=True).splitlines():
+            pid, uid = map(int, line.split())
+            if uid == os.getuid():          # not Terminal's own login process, which ends with the shell
+                os.kill(pid, 9)
+        time.sleep(0.5)
+        source = f"Application('Terminal').windows.byId({number}).close({{saving:'no'}});"
     applescript(source)
     return True
 
@@ -162,7 +172,8 @@ def main(request):
         clipboard(request['text'])
         return None
     if op == 'setup':
-        work = Path(tempfile.mkdtemp(prefix='agentproof-record.'))
+        # Resolved: AgentProof does not check agent settings through links, and /var is one on macOS.
+        work = Path(tempfile.mkdtemp(prefix='agentproof-record.')).resolve()
         for name in ('home', 'state'):
             (work / name).mkdir(mode=0o700)
         env = dict(HOME=str(work / 'home'), XDG_STATE_HOME=str(work / 'state'),
