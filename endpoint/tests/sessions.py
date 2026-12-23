@@ -498,6 +498,11 @@ class SessionTests(unittest.TestCase):
         self.cli('demo', 'delete', '../outside', ok=False)
         self.assertEqual(self.sentinel.read_text(), 'keep me')
 
+    @unittest.skipIf(WINDOWS, 'POSIX descriptors')
+    def test_session_stays_locked_when_the_caller_closed_a_standard_stream(self):
+        r = self.workload('sleep 2', setup=lambda: os.close(2))
+        self.assertIn(self.cli('list')[0]['state'], ('starting', 'running'))
+        self.finish(r)
 
     def test_proposal_and_identity_are_bound(self):
         expected = r"Path('source.txt').write_bytes(b'expected\n')"

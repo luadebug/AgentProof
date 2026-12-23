@@ -141,7 +141,7 @@ void random_bytes(void* data, std::size_t size) {
         bytes += count; size -= count;
     }
 }
-void private_files() {}
+void prepare() {}
 void save_file(const fs::path& file, const std::string& bytes) {
     const auto temp = fs::path(file.native() + L".new");
     win::Handle out(CreateFileW(temp.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, nullptr,

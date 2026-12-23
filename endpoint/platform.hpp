@@ -60,8 +60,9 @@ fs::path system_config();
 // The interpreter for endpoint helpers. It never comes from the employee's PATH.
 fs::path python();
 void random_bytes(void* data, std::size_t size);
-// New files and directories are private to the employee.
-void private_files();
+// Prepares this process: new files and directories are private to the employee, and no file it opens can take
+// the place of a standard stream its caller closed.
+void prepare();
 
 // Replaces FILE with BYTES atomically and durably: temporary file, flush, rename, directory sync.
 void save_file(const fs::path& file, const std::string& bytes);

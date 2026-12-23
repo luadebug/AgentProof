@@ -181,7 +181,11 @@ void random_bytes(void* data, std::size_t size) {
 #endif
 }
 
-void private_files() { umask(0077); }
+void prepare() {
+    umask(0077);
+    for (int fd = 0; fd < 3; ++fd)
+        if (fcntl(fd, F_GETFD) < 0) require(open("/dev/null", O_RDWR) == fd, "Cannot open the null device");
+}
 
 void save_file(const fs::path& file, const std::string& bytes) {
     const auto temp = file.string() + ".new";

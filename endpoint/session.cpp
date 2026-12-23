@@ -429,8 +429,8 @@ json dispatch(const Args& args) {
 } // namespace
 
 int main(int argc, char** argv) {
-    platform::private_files();
     try {
+        platform::prepare();
         const auto all = platform::arguments(argc, argv);
         const Args args(all.begin() + 1, all.end());
         if (args.size() == 2 && args[0] == "__worker" && !platform::privileged())

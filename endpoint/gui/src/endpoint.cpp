@@ -268,6 +268,8 @@ std::pair<std::string, Exit> run(const Command& args, const std::string& input) 
     }
 #ifdef __APPLE__
     check(posix_spawnattr_setflags(&actions.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT));
+    if (input.empty() && fcntl(STDERR_FILENO, F_GETFD) >= 0)
+        check(posix_spawn_file_actions_addinherit_np(&actions.value, STDERR_FILENO));
 #else
     check(posix_spawn_file_actions_addclosefrom_np(&actions.value, 3));
 #endif
