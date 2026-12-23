@@ -185,7 +185,10 @@ protected:
 
     // The window is disabled while a command runs; wait until it shows the result.
     void idle() {
-        until([] { return By::text("Выполняется…").toSet().empty(); });
+        until([] {
+            return By::text("Выполняется…").toSet().empty() &&
+                   By::text("Проверяем настройки агентов. Новые навыки проверяются дольше…").toSet().empty();
+        });
     }
 
     void awaitCommand(const Command& command) {

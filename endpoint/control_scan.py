@@ -247,8 +247,8 @@ def unsafe_file(root: Path, relative: str, scope: str, rule='UNSAFE') -> dict:
                     harness or _HARNESSES.get(name, _SHARED), '', {rule: _hit(rule)})
 
 
-def scan(root: Path, source: Path, scope: str, rules: dict, watched=None):
-    """Read from source, retaining the original logical identity for a staged project."""
+def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within=''):
+    """Read from source, retaining the original logical identity for a staged project. `within` limits it to one folder."""
     host = scope == 'host'
     excluded = set(rules.get('_exclude', ()))
 
@@ -259,6 +259,8 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None):
             for child in children:
                 name = child.name
                 rel = parent + '/' + name if parent else name
+                if within and not (rel + '/').startswith(within + '/') and not within.startswith(rel + '/'):
+                    continue
                 if name == '.git' or (not host and (_withheld(name) or rel in excluded)):
                     continue
                 try:
@@ -353,7 +355,7 @@ def _label(text):
     return text if len(text) <= 120 else text[:119] + '…'
 
 
-def _shown(text, pos=0, end=None):
+def excerpt(text, pos=0, end=None):
     """The whole lines from pos to end, with secrets replaced. Very long lines are cut around pos."""
     end = pos if end is None else max(pos, end - 1)
     start = text.rfind('\n', 0, pos) + 1
@@ -370,7 +372,7 @@ def _shown(text, pos=0, end=None):
 
 def _check_text(text, line, rules, hits):
     def record(rule, pos, end=None):
-        hits[rule] = _hit(rule, line + text.count('\n', 0, pos), _shown(text, pos, end))
+        hits[rule] = _hit(rule, line + text.count('\n', 0, pos), excerpt(text, pos, end))
 
     if _BINARY.search(text):
         hits.setdefault('BINARY', _hit('BINARY', line))
@@ -444,7 +446,7 @@ def _mcp(config, line, rules, hits):
     executable = command[0] if command else ''
     args = command[1:] + args
     name = os.path.basename(executable)
-    shown = _shown(shlex.join([executable, *args]))
+    shown = excerpt(shlex.join([executable, *args]))
     temporary = r'^(?:/tmp|/dev/shm|~/Downloads|\$HOME/Downloads|/home/[^/]+/Downloads)(?:/|$)'
     if sys.platform == 'win32':
         # Configurations on Windows hold native, POSIX-style and environment-relative paths.
@@ -479,9 +481,9 @@ def _mcp(config, line, rules, hits):
             except ValueError:
                 local = False
             if not local:
-                hits['M4'] = _hit('M4', line, _shown(url))
+                hits['M4'] = _hit('M4', line, excerpt(url))
         if any(host == item.lower() or host.endswith('.' + item.lower()) for item in rules.get('banned_hosts', ())):
-            hits['ADMIN_HOST'] = _hit('ADMIN_HOST', line, _shown(url))
+            hits['ADMIN_HOST'] = _hit('ADMIN_HOST', line, excerpt(url))
 
 
 def _pointer(parts):
@@ -627,7 +629,7 @@ def _structured(text, relative, default, rules):
                 item = 'approval_policy = ' + item
             if ((key == 'approval_mode' and item == 'approve') or
                     ('permissions' in path and re.fullmatch(r'Bash\(\*\)|mcp__.*\*.*', item, re.I))):
-                hits['D1'] = _hit('D1', item_line, _shown(item))
+                hits['D1'] = _hit('D1', item_line, excerpt(item))
             _check_text(item, item_line, rules, hits)
         yield pointer, family, hits, _entry_subject(relative, family, path, value)
 

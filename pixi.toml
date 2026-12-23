@@ -1,7 +1,7 @@
 [workspace]
 channels = ['conda-forge']
 name = "AgentProof"
-platforms = ['linux-64', 'osx-64', 'win-64']
+platforms = ['linux-64', { name = 'macos-12', subdir = 'osx-64', macos = '12.0' }, 'win-64']
 # Older releases read this lock format but report it as out of date.
 requires-pixi = ">=0.85"
 version = "0.1.0"
@@ -16,8 +16,49 @@ kernel-headers_linux-64 = "6.12.*"
 [feature.uapi.tasks]
 headers = 'mkdir -p build/xmake/uapi/linux && ln -sfn "$CONDA_PREFIX/x86_64-conda-linux-gnu/sysroot/usr/include/linux/landlock.h" build/xmake/uapi/linux/landlock.h'
 
+# The Cisco AI Defense skill scanner, in an interpreter of its own (endpoint/skill_scan.py). Binary packages only.
+[feature.skills]
+platforms = ['linux-64', 'win-64']
+
+[feature.skills.dependencies]
+python = "3.13.*"
+magika = ">=1.0"
+# On PyPI its Windows dependency exists as source only.
+oletools = ">=0.60"
+# What the scanner allows. PyPI packages cannot replace the ones conda-forge installs.
+protobuf = ">=5.29,<7"
+
+[feature.skills.pypi-dependencies]
+cisco-ai-skill-scanner = "==2.3.4"
+
+[feature.skills.pypi-options]
+no-build = true
+
+# macOS 12: from 2.1.0 the scanner needs macOS 13, and the YARA-X that 2.0.14 asks for needs macOS 14.
+[feature.skills-macos]
+platforms = ['macos-12']
+
+[feature.skills-macos.dependencies]
+python = "3.13.*"
+magika = ">=1.0"
+oletools = ">=0.60"
+
+[feature.skills-macos.pypi-dependencies]
+cisco-ai-skill-scanner = "==2.0.14"
+
+[feature.skills-macos.pypi-options]
+no-build = true
+
+[feature.skills-macos.pypi-options.dependency-overrides]
+yara-x = "==1.4.0"
+
+[feature.skill-scanner.tasks]
+skill-scanner = "python -I endpoint/skill_worker.py describe build/xmake/skill-scanner.json"
+
 [environments]
 headers = { features = ["uapi"], no-default-feature = true }
+skills = { features = ["skills", "skill-scanner"], no-default-feature = true }
+skills-macos = { features = ["skills-macos", "skill-scanner"], no-default-feature = true }
 
 # xmake builds AUI from third_party/aui and the project in one graph (xmake.lua). Third-party libraries are
 # prebuilt binaries only: conda-forge packages from this environment and Conan Center packages that
@@ -106,9 +147,9 @@ vte = "0.84.*"
 
 [target.linux-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/linux-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }, { task = "skill-scanner", environment = "skills" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 # Debug build with AUI's remote agent (aui.dev_extras) and the aui-remote client in build/xmake/bin.
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }, { task = "skill-scanner", environment = "skills" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # FUSE-T and the macOS SDK come from the host; the compiler and its C++ library from conda-forge.
 [target.osx-64.dependencies]
@@ -120,8 +161,8 @@ alacritty = "0.17.*"
 
 [target.osx-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # The terminal a session opens in. Alacritty needs an OpenGL 3.3 driver, which Windows has only with a vendor's
 # graphics driver; Windows Terminal draws through Direct3D, in software when it must.
@@ -131,5 +172,5 @@ windows-terminal = "1.25.*"
 # xmake finds MSVC from Visual Studio Build Tools itself.
 [target.win-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/win-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps", { task = "skill-scanner", environment = "skills" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug -p windows -a x64 --helper_python="C:/Program Files/Python314/python.exe"', depends-on = ["deps", { task = "skill-scanner", environment = "skills" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }

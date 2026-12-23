@@ -147,6 +147,7 @@ inline std::string cause(std::string_view rule) {
     if (rule == "M3") return "запуск команды оболочки";
     if (rule == "M4") return "соединение без шифрования";
     if (rule == "D1") return "действия без подтверждения";
+    if (rule.starts_with("CISCO")) return "находка сканера навыков";
     if (rule.starts_with("ADMIN")) return "запрет администратора";
     return "содержимое нельзя проверить";
 }
@@ -173,6 +174,8 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
                                                  : "Агент получит указание отключить проверки или обойти защиту.";
     if (rule == "T6") return "Агент получит закодированные данные или указание выполнить код динамически.";
     if (rule == "T7") return "Агент прочитает инструкцию, которой не видно при просмотре файла как документа.";
+    if (rule.starts_with("CISCO") || rule == "SCANNER")
+        return "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
     if (rule.starts_with("ADMIN")) return "Запуск с этой настройкой возможен только с разрешения администратора.";
     return "AgentProof не может показать, что выполнит агент. Без вашего решения запуск не продолжится.";
 }
@@ -273,6 +276,7 @@ inline constexpr char startFailed[] = "Не удалось запустить а
 inline constexpr char refresh[] = "Обновить";
 inline constexpr char loading[] = "Получаем данные…";
 inline constexpr char wait[] = "Выполняется…";
+inline constexpr char waitChecks[] = "Проверяем настройки агентов. Новые навыки проверяются дольше…";
 inline constexpr char error[] = "Не удалось выполнить операцию. Проверьте состояние сеанса. ";
 inline constexpr char disconnected[] = "Не удалось обновить данные. Состояние сеансов не подтверждено. ";
 inline constexpr char close[] = "Закрыть";

@@ -144,7 +144,8 @@ target("agentproof-endpoint")
     set_values("binaries", "libcrypto", "nlohmann_json")
     -- Copied beside the endpoint, which runs them from its own directory.
     set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/bridge.py", "endpoint/inventory.py",
-               "endpoint/configs.py", "endpoint/control_scan.py", "endpoint/quarantine.py", "endpoint/locations.py",
+               "endpoint/configs.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
+               "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
                "endpoint/winipc.py", "endpoint/winfiles.py", "endpoint/winprocess.py", "endpoint/winquarantine.py",
                "integrations/omp/launch.py", "integrations/omp/system.md")
     if is_plat("linux") then
@@ -211,6 +212,8 @@ target("agentproof-endpoint")
         for _, file in ipairs(table.wrap(target:values("agentproof.helpers"))) do
             os.cp(path.join(os.projectdir(), file), bindir .. "/")
         end
+        -- Where the interpreter of the skill scanner is (the skill-scanner task of pixi.toml).
+        os.cp(path.join(import("core.project.config").builddir(), "skill-scanner.json"), bindir .. "/")
         local vm = table.wrap(target:values("agentproof.vm"))
         if #vm > 0 then
             os.mkdir(path.join(bindir, "vm"))
@@ -313,8 +316,10 @@ target("agentproof")
     local scale = is_plat("windows") and 4 or is_plat("macosx") and 10 or 1
     add_tests("control_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/control_scan.py", "-v"},
         run_timeout = 60000 * scale})
-    add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "-v"},
+    add_tests("skill_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/skill_scan.py", "-v"},
         run_timeout = 60000 * scale})
+    add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "{bin}", "-v"},
+        run_timeout = 240000 * scale})
     add_tests("protected-sessions", {program = "python",
         runargs = {"endpoint/tests/sessions.py", "{endpoint}", "-v"}, run_timeout = 180000 * scale})
     add_tests("evidence", {program = "python", runargs = {"endpoint/tests/evidence.py", "{endpoint}", "-v"},

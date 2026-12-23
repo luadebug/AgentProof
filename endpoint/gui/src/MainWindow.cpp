@@ -554,10 +554,12 @@ private:
             returnPage = Page::sessions;
             openSession(launchedId);
         }, {}, ru::startFailed);
+        busy->setText(ru::waitChecks);
     }
 
     void sessionCommand(Command command, bool open = true) {
-        auto retry = command.front() == "start" ? command : Command{};
+        const bool starts = command.front() == "start";
+        auto retry = starts ? command : Command{};
         request(std::move(command), [this, open, retry = std::move(retry)](Json result) {
             if (result.value("blocked", false)) return showConfigs(std::move(result.at("findings")), retry);
             auto id = field(result, "id");
@@ -571,6 +573,7 @@ private:
             }
             updateSessions();
         });
+        if (starts) busy->setText(ru::waitChecks);
     }
 
     void intervene(const Json& s, const char* decision) {
@@ -811,6 +814,7 @@ private:
                         auto project = field(result, "project");
                         showConfigs(std::move(result.at("findings")), configDemoCommand(std::move(project)));
                     });
+                    busy->setText(ru::waitChecks);
                 }, Tone::primary), space()})}));
             body->addView(column({heading(ru::fixture), text(ru::fixtureHelp, muted)}));
             body->addView(row({run(ru::deleteHelp, ru::testDelete, "delete"), run(ru::editHelp, ru::testEdit, "edit")}, 16_dp));

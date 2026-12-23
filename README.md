@@ -301,6 +301,22 @@ excerpt with hidden characters shown:
 | M1-M4 | MCP servers started from temporary or download folders, unpinned packages or images, shells with commands or dangerous arguments, unencrypted remote servers |
 | D1 | Tools allowed to act without confirmation |
 
+Skills are also read by the [Cisco AI Defense Skill Scanner](https://github.com/cisco-ai-defense/skill-scanner),
+which `pixi run build` installs. It knows more patterns than the rules above, follows data through the
+scripts of a skill and checks the skill as a whole. Its findings are named `CISCO:` and only add to
+the table: a serious one makes the file **Опасно**, a remark is shown with the file.
+
+- It is always on and works on this computer only. AgentProof does not use its optional AI model or
+  online services, and the scanner process may not open connections or start other programs.
+- The first check of a new or changed skill takes 10 to 20 seconds. The result is kept, so later
+  checks are immediate.
+- If it cannot check a skill, the skill counts as **Опасно** (`SCANNER`).
+- It checks what is on disk and the changes proposed by a session. A write the agent is waiting for
+  is judged by our own rules only.
+- Fixed patterns miss threats that need judgement. A skill without findings is **Не проверено**, not safe.
+- Linux and Windows use version 2.3.4. macOS uses 2.0.14, the newest that runs on macOS 12; it finds
+  less and raises more false alarms. The scanner takes about 750 MB on disk.
+
 Symlinks, special files, binary data and files over 1 MiB count as findings, since they cannot be
 checked safely. A finding is **Опасно** if a rule matched and **Не проверено** otherwise.
 
