@@ -12,6 +12,10 @@
         "Windows.Terminal.VisualStudio",
         "Windows.Terminal.Wsl"
     ],
+    "keybindings": [
+        { "id": "Terminal.CopyToClipboard", "keys": "ctrl+c" },
+        { "id": "Terminal.PasteFromClipboard", "keys": "ctrl+v" }
+    ],
     "profiles": {
         "defaults": {
             "bellStyle": "none",

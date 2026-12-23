@@ -224,7 +224,10 @@ target("agentproof-endpoint")
             local settings = path.join(os.projectdir(), "endpoint/platform/windows/terminal.json")
             local terminal = path.join(bindir, "terminal")
             import("core.project.depend").on_changed(function ()
-                os.tryrm(terminal)
+                -- Fails while a session window is open: copying over a folder that stayed would mix two versions.
+                if os.isdir(terminal) then
+                    os.rm(terminal)
+                end
                 os.cp(source, terminal)
                 io.writefile(path.join(terminal, ".portable"), "")
                 os.cp(settings, path.join(terminal, "settings", "settings.json"))
