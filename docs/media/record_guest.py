@@ -135,6 +135,16 @@ def window_action(request):
     return True
 
 
+def shared(path):
+    if sys.platform != 'win32':
+        return path.open('rb')
+    # The session filesystem holds the log with the right to delete it. A reader that does not share that is refused.
+    import _winapi
+    import msvcrt
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0, 0)
+    return open(msvcrt.open_osfhandle(handle, os.O_RDONLY), 'rb')
+
+
 def clipboard(text):
     if sys.platform != 'win32':
         subprocess.run(['pbcopy'], input=text.encode(), check=True)
@@ -190,6 +200,8 @@ def main(request):
         if sys.platform == 'win32':
             env['USERPROFILE'] = str(work / 'home')
             env['LOCALAPPDATA'] = str(work / 'state')
+            # Windows Terminal ignores its settings in a profile without this folder.
+            (work / 'home/AppData/Local').mkdir(parents=True)
         return dict(work=str(work), env=env)
     if op == 'cleanup':
         import shutil
@@ -208,11 +220,11 @@ def main(request):
     if op in ('offsets', 'messages'):
         offsets = request.get('offsets', {})
         result = {} if op == 'offsets' else []
-        for path in Path(request['state']).glob('**/home/omp/sessions/**/*.jsonl'):
+        for path in Path(request['state']).glob('**/home/omp/**/*.jsonl'):
             if op == 'offsets':
                 result[str(path)] = path.stat().st_size
             else:
-                with path.open('rb') as stream:
+                with shared(path) as stream:
                     stream.seek(offsets.get(str(path), 0))
                     for line in stream:
                         if not line.endswith(b'\n'):

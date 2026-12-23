@@ -56,6 +56,10 @@ mechanisms carry the controls. A missing one refuses the session there too.
 | Limits | A job object, verified before the agent starts | Processors and memory of the machine; a CPU quota (cgroup v2) and `RLIMIT_NPROC` inside it (`test_cpu_limit_below_one_processor_covers_every_process_of_the_guest`) |
 | End of a session | The job object ends every process. The read access lent for the session is taken back. | The guest is powered off. |
 
+On Windows, Python 3.14 prints `Failed to find real location of ...\python.exe` in a session and then runs
+normally. It looks up the volume through the mount manager, which Windows closes to every AppContainer.
+Opening it would weaken all of them, so the line stays.
+
 ## Limits
 
 - Secrets already committed to Git history are readable through `.git/objects` unless the policy

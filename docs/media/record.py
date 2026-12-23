@@ -419,7 +419,7 @@ class Recorder:
             chain = f'[0:v]trim={start:.3f}:{end:.3f}'
             for first, last, x, caption in self.captions:
                 if first < end and last > start:
-                    chain += (f",drawtext=fontfile='{font}':text='{caption}':x={x}:y=22:"
+                    chain += (f",drawtext=fontfile='{font}':text='{caption}':x={x}:y=8:"
                               f"fontsize=25:fontcolor=white:enable='between(t,{first:.3f},{last:.3f})'")
             chain += f',setpts=(PTS-STARTPTS)/{speed}'
             if speed > 1:
@@ -724,7 +724,7 @@ class QmpRecorder(Recorder):
         self.type('git branch -v\n', delay=0.04)
         time.sleep(5)
         self.captions.append((start, self.now(), CENTRE[0] + 16,
-                              'Ветки оригинала: ' + ('до запроса' if before else 'после отказа')))
+                              'Ветки оригинала ' + ('до запроса' if before else 'после отказа')))
         window.close()
         self.extra.remove(window)
 
