@@ -109,7 +109,8 @@ class Recorder:
              '-r', str(FPS), '-i', '-', '-c:v', 'libx264rgb', '-preset', 'veryfast', '-qp', '0', '-pix_fmt', 'bgr24',
              str(self.video)], stdin=subprocess.PIPE)
         self.capture_error = None
-        self.capture = threading.Thread(target=self.record)
+        # A daemon: an error before close() must end the recorder, not leave it capturing.
+        self.capture = threading.Thread(target=self.record, daemon=True)
         self.capture.start()
 
     # Capture at a constant frame rate; a frame that takes longer is repeated so the timeline stays real.
