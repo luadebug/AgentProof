@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -133,6 +134,10 @@ TEST(EndpointPaths, NativeAbsolutePathsCanBeLaunched) {
 // The endpoint refuses an unknown command without reading its input. A large input must neither block the desktop
 // on a full pipe nor end it with a broken-pipe signal; the refusal arrives as usual.
 TEST(EndpointTest, UnreadInputStillYieldsTheRefusal) {
+#ifndef _WIN32
+    // Test runners pass on an ignored SIGPIPE; a desktop the user starts has the default, which ends the process.
+    signal(SIGPIPE, SIG_DFL);
+#endif
     try {
         invoke({"no-such-command"}, std::string(8 << 20, 'x'));
         FAIL() << "the endpoint accepted an unknown command";

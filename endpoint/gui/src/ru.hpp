@@ -26,14 +26,12 @@ inline constexpr char active[] = "Защита активна";
 #define AGENTPROOF_ARCH_NAME "x86_64"
 #endif
 inline constexpr char platform[] = AGENTPROOF_OS_NAME "  ·  " AGENTPROOF_ARCH_NAME;
-// The isolation the host provides for native sessions; "vm" sessions run in a disposable virtual machine.
-inline constexpr char nativeIsolation[] = "Песочница " AGENTPROOF_OS_NAME;
+// The isolation of "native" sessions: macOS always runs them in a virtual machine. "vm" sessions run in a disposable one.
 inline constexpr char vmIsolation[] = "Виртуальная машина";
 #if defined(__APPLE__)
-inline constexpr char nativeWarning[] =
-    "Лимиты ресурсов и остановка дерева процессов контролируются наблюдателем; гарантии слабее, чем в Linux и Windows.";
+inline constexpr const char* nativeIsolation = vmIsolation;
 #else
-inline constexpr char nativeWarning[] = "";
+inline constexpr char nativeIsolation[] = "Песочница " AGENTPROOF_OS_NAME;
 #endif
 inline constexpr char protectedHelp[] = "В сеансах AgentProof агенты работают с копиями проектов.";
 inline constexpr char attentionTitle[] = "Требуется ваше решение";
@@ -459,7 +457,7 @@ inline std::optional<std::string> between(std::string_view text, std::string_vie
 }
 
 // Why the host refused isolation (endpoint/platform/<os>/isolation.cpp preflight and
-// endpoint/platform/linux/vm/run.py --check). Program output quoted in brackets stays as is.
+// endpoint/platform/<os>/vm --check). Program output quoted in brackets stays as is.
 inline std::string reason(std::string_view text) {
     if (auto module = between(text, "/dev/kvm does not exist: the ", " module is not loaded"))
         return "нет устройства /dev/kvm: модуль " + *module + " не загружен";
@@ -490,6 +488,21 @@ inline std::string reason(std::string_view text) {
     if (text == "no drive letter is free for the project copy") return "нет свободной буквы диска для копии проекта";
     if (auto error = between(text, "Windows refused to create the AppContainer profile (error ", ")"))
         return "Windows не создала профиль AppContainer (ошибка " + *error + ")";
+    if (text == "FUSE-T is not installed") return "FUSE-T не установлен";
+    if (text == "this Mac has no hardware virtualization (kern.hv_support is 0)")
+        return "этот Mac не поддерживает аппаратную виртуализацию (kern.hv_support равен 0)";
+    if (text == "Virtualization.framework does not support virtual machines on this Mac")
+        return "Virtualization.framework не поддерживает виртуальные машины на этом Mac";
+    if (auto helper = between(text, "", " lacks the com.apple.security.virtualization entitlement"))
+        return "у " + *helper + " нет разрешения com.apple.security.virtualization";
+    if (auto path = between(text, "the guest kernel ", " is missing")) return "нет ядра гостевой системы " + *path;
+    if (auto path = between(text, "the guest initramfs ", " is missing"))
+        return "нет образа initramfs гостевой системы " + *path;
+    if (auto path = between(text, "the virtualization helper ", " is missing"))
+        return "нет программы запуска виртуальной машины " + *path;
+    if (auto output = between(text, "the virtualization helper failed: ", ""))
+        return "программа запуска виртуальной машины завершилась с ошибкой (" + *output + ")";
+    if (text == "the macOS guest runner is not installed") return "модуль запуска виртуальной машины macOS не установлен";
     if (text == "disposable VMs require Linux with KVM")
         return "одноразовые виртуальные машины работают только в Linux с KVM";
     return std::string(text);

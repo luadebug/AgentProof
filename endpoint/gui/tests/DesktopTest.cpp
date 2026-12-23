@@ -246,9 +246,6 @@ TEST_F(DesktopTest, OverviewShowsProtectionComponents) {
     By::text("Компоненты защиты").check(visible());
     By::text("Изоляция проекта").check(visible());
     By::text(ru::nativeIsolation).check(visible());
-#if defined(__APPLE__)
-    By::text(ru::nativeWarning).check(visible());
-#endif
     By::text("Отправка в Git и данные .git").check(visible());
     By::text("Защита активна").check(visible());
     saveScreenshot("welcome");
@@ -747,6 +744,32 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
          "Изоляция недоступна, агент не запущен. Причина: WinFsp не установлен."},
         {"Sandbox unavailable: Windows refused to create the AppContainer profile (error 5)",
          "Изоляция недоступна, агент не запущен. Причина: Windows не создала профиль AppContainer (ошибка 5)."},
+        {"Disposable VM unavailable: this Mac has no hardware virtualization (kern.hv_support is 0)",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "этот Mac не поддерживает аппаратную виртуализацию (kern.hv_support равен 0)."},
+        {"Disposable VM unavailable: Virtualization.framework does not support virtual machines on this Mac",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "Virtualization.framework не поддерживает виртуальные машины на этом Mac."},
+        {"Disposable VM unavailable: /opt/ap/agentproof-vz lacks the com.apple.security.virtualization entitlement",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "у /opt/ap/agentproof-vz нет разрешения com.apple.security.virtualization."},
+        {"Disposable VM unavailable: the guest kernel /opt/ap/vm/kernel is missing",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "нет ядра гостевой системы /opt/ap/vm/kernel."},
+        {"Disposable VM unavailable: the guest initramfs /opt/ap/vm/initrd is missing",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "нет образа initramfs гостевой системы /opt/ap/vm/initrd."},
+        {"Disposable VM unavailable: the virtualization helper /opt/ap/agentproof-vz is missing",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "нет программы запуска виртуальной машины /opt/ap/agentproof-vz."},
+        {"Disposable VM unavailable: the virtualization helper failed: killed",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "программа запуска виртуальной машины завершилась с ошибкой (killed)."},
+        {"Disposable VM unavailable: the macOS guest runner is not installed",
+         "Виртуальная машина недоступна, агент не запущен. Причина: "
+         "модуль запуска виртуальной машины macOS не установлен."},
+        {"Sandbox unavailable: FUSE-T is not installed",
+         "Изоляция недоступна, агент не запущен. Причина: FUSE-T не установлен."},
         {"Disposable VM unavailable: disposable VMs require Linux with KVM",
          "Виртуальная машина недоступна, агент не запущен. Причина: одноразовые виртуальные машины работают только в "
          "Linux с KVM."},

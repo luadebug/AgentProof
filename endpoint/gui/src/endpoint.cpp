@@ -280,12 +280,17 @@ std::pair<std::string, Exit> run(const Command& args, const std::string& input) 
     {
         std::optional<Feeder> feeder;
         if (!input.empty()) feeder.emplace([&] {
-            // An endpoint that exits before reading its input must not kill the desktop with SIGPIPE: blocked on
-            // this thread, the signal stays pending and the write fails with EPIPE instead.
+            // An endpoint that exits before reading its input must not kill the desktop with SIGPIPE: the write fails
+            // with EPIPE instead.
+#ifdef __APPLE__
+            // macOS sends the signal to the process, not to the writing thread.
+            fcntl(writeIn.value, F_SETNOSIGPIPE, 1);
+#else
             sigset_t pipeSignal;
             sigemptyset(&pipeSignal);
             sigaddset(&pipeSignal, SIGPIPE);
             pthread_sigmask(SIG_BLOCK, &pipeSignal, nullptr);
+#endif
             const char* data = input.data();
             std::size_t left = input.size();
             while (left > 0) {
