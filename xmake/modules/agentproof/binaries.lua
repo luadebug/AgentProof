@@ -34,6 +34,7 @@ local catalog = {
     glib          = {pc = {"glib-2.0", "gio-2.0"}},
     epoxy         = {pc = {"epoxy"}},
     opengl        = {pc = {"gl"}},
+    vte           = {pc = {"vte-2.91-gtk4"}},
     libseccomp    = {pc = {"libseccomp"}},
     fuse3         = {pc = {"fuse3"}, min_version = "3.12"},
     -- FUSE-T reports its own release as the version, not libfuse's.
@@ -163,6 +164,10 @@ function apply(target)
             target:add("links", dep.links, opt)
             target:add("ldflags", dep.ldflags, opt)
             target:add("shflags", dep.ldflags, opt)
+            -- System headers are not in the dependency files: only a changed flag makes an update rebuild its users.
+            for module, version in table.orderpairs(dep.versions) do
+                target:add("defines", ("BINARY_%s_%s"):format(module, version):upper():gsub("[^%w]", "_"), opt)
+            end
         end
     end
 end

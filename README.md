@@ -105,7 +105,8 @@ that account, [Pixi](https://pixi.sh) 0.85 or newer, and what the system needs:
 | Windows 11 | [WinFsp](https://winfsp.dev) with its developer files, Python 3.13 or newer in `C:\Program Files\Python314`, and Visual Studio Build Tools with the C++ workload |
 | macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework |
 
-Pixi provides the rest of the toolchain and the libraries, as prebuilt packages:
+Pixi provides the rest as prebuilt packages: the toolchain, the libraries and the terminal that sessions
+open in (a VTE window on Linux, Windows Terminal on Windows, Alacritty on macOS):
 
 ```sh
 git submodule update --init -- third_party/aui
@@ -605,6 +606,9 @@ you record:
 - Build this checkout in the guest at `--guest-root`. Install omp and Python 3 there, and pass
   `--guest-python` if Python is not in its default place. The connection (`office` here) must be
   saved in the guest.
+- Run `pixi run sandbox` on the host and copy `build/sandbox` to the same place in the guest checkout.
+  Copy it again before each recording, because approved changes reach the project. On Windows, also
+  run `git -C build/sandbox/app config core.filemode false`.
 - Run a command relay between the host and the guest's desktop session. The recorder sends a script
   with `PUT /submit`, gets a job number back, and polls `GET /result/<job>`, which answers 404 until
   the guest has run the script and returned its output. The script is PowerShell on Windows and a

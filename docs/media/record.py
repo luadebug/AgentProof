@@ -4,7 +4,7 @@
     pixi run python -I docs/media/record.py SCENARIO PROFILE --qmp SOCKET --guest windows \
         --relay http://127.0.0.1:8768 --guest-root C:\\ap\\src
 
-Everything on screen is real: the release desktop, the endpoint, alacritty, omp and the model behind
+Everything on screen is real: the release desktop, the endpoint, its terminal, omp and the model behind
 PROFILE (a connection saved with `agentproof-endpoint configure`). The recorder only gives input a
 person would give: XTest on a private Xvfb display, or QMP input events in a guest. Guest setup and
 observations use a command relay (see README) and record_guest.py in the guest checkout. Long waits
@@ -226,9 +226,8 @@ class Recorder:
             last = view
 
     def terminal(self, title, cwd, geometry):
-        """A plain shell in alacritty, placed at GEOMETRY, for commands a person would type."""
-        shell = subprocess.Popen(['alacritty', '--config-file', '/dev/null', '--title', title, '--working-directory',
-                                  str(cwd), '-e', 'bash', '--noprofile', '--norc'],
+        """A plain shell in the session terminal, placed at GEOMETRY, for commands a person would type."""
+        shell = subprocess.Popen([BIN / 'agentproof-terminal', title, 'bash', '--noprofile', '--norc'], cwd=cwd,
                                  env=dict(self.env, PS1='$ '), stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
         self.extra.append(shell)

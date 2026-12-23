@@ -1,6 +1,7 @@
 #include "isolation.hpp"
 #include "platform.hpp"
 #include "state.hpp"
+#include "terminal.hpp"
 #include "tree.hpp"
 #include "workspace.hpp"
 #include "files.hpp"
@@ -190,6 +191,7 @@ struct Sandbox {
     std::optional<Grants> grants;
     std::optional<Desktop> desktop;
     std::optional<Drive> drive;
+    std::optional<win::Terminal> terminal;
     win::Handle job, process, thread;
     json rules;
     bool released = false;
@@ -247,22 +249,31 @@ struct Sandbox {
         for (const auto& path : tools) grants->file(path, true);
         const auto executable = win::path(args.at(0));
         grants->file(executable, false);
+        SECURITY_CAPABILITIES capabilities{}; capabilities.AppContainerSid = sid;
+        win::Attributes attributes(2);
+        attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities, sizeof capabilities);
+        STARTUPINFOEXW info{}; info.StartupInfo.cb = sizeof info; info.lpAttributeList = attributes.list;
+        info.StartupInfo.lpDesktop = desktop->name.data(); info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         win::Handle nil(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
         win::check(nil.valid(), "Open sandbox standard handles");
         auto standard = [&](DWORD id) {
             const auto h = GetStdHandle(id);
             return win::duplicate(h && h != INVALID_HANDLE_VALUE ? h : nil.value, true);
         };
-        auto input = standard(STD_INPUT_HANDLE), output = standard(STD_OUTPUT_HANDLE), error = standard(STD_ERROR_HANDLE);
-        std::array<HANDLE, 3> handles{input.value, output.value, error.value};
-        SECURITY_CAPABILITIES capabilities{}; capabilities.AppContainerSid = sid;
-        win::Attributes attributes(2);
-        attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities, sizeof capabilities);
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof handles);
-        STARTUPINFOEXW info{}; info.StartupInfo.cb = sizeof info; info.lpAttributeList = attributes.list;
-        info.StartupInfo.lpDesktop = desktop->name.data();
-        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES; info.StartupInfo.hStdInput = input;
-        info.StartupInfo.hStdOutput = output; info.StartupInfo.hStdError = error;
+        std::array<win::Handle, 3> streams; std::array<HANDLE, 3> handles;
+        // CREATE_NO_WINDOW: the worker is DETACHED_PROCESS (no console), and an AppContainer child
+        // started without a console fails to initialise with STATUS_DLL_INIT_FAILED (0xC0000142).
+        DWORD window = CREATE_NO_WINDOW;
+        if (win::Terminal::available()) {
+            // The child opens the standard handles of its terminal itself.
+            terminal.emplace(); window = 0;
+            attributes.set(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, terminal->console(), sizeof(HPCON));
+        } else {
+            streams = {standard(STD_INPUT_HANDLE), standard(STD_OUTPUT_HANDLE), standard(STD_ERROR_HANDLE)};
+            std::transform(streams.begin(), streams.end(), handles.begin(), [](const win::Handle& h) { return h.value; });
+            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof handles);
+            info.StartupInfo.hStdInput = handles[0]; info.StartupInfo.hStdOutput = handles[1]; info.StartupInfo.hStdError = handles[2];
+        }
         auto env = std::map<std::wstring, std::wstring>{
             {L"PATH", win::wide(search)}, {L"SystemRoot", win::known(FOLDERID_Windows).native()},
             {L"WINDIR", win::known(FOLDERID_Windows).native()}, {L"ComSpec", (win::known(FOLDERID_System) / L"cmd.exe").native()},
@@ -275,11 +286,9 @@ struct Sandbox {
             // git resolves the drive to the network volume before it compares.
             {L"GIT_CONFIG_VALUE_0", win::volume(mountpoint).generic_wstring()}, {L"AGENTPROOF_RESUME", resumed ? L"1" : L"0"}};
         auto block = win::environment(env); auto command = win::command(args); PROCESS_INFORMATION pi{};
-        // CREATE_NO_WINDOW: the worker is DETACHED_PROCESS (no console), and an AppContainer child
-        // started without a console fails to initialise with STATUS_DLL_INIT_FAILED (0xC0000142).
         const auto token = own_desktop_only();
-        win::check(CreateProcessAsUserW(token, executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+        win::check(CreateProcessAsUserW(token, executable.c_str(), command.data(), nullptr, nullptr, !terminal,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | window,
             block.data(), cwd.c_str(), &info.StartupInfo, &pi), "Create AppContainer process");
         process.reset(pi.hProcess); thread.reset(pi.hThread);
         win::check(AssignProcessToJobObject(job, process), "Contain protected process tree");

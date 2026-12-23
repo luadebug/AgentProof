@@ -31,6 +31,11 @@ option("zstd")
     set_description("zstd the Linux disposable VM tier unpacks its image with")
 option_end()
 
+option("alacritty")
+    set_showmenu(true)
+    set_description("alacritty the macOS endpoint opens sessions in")
+option_end()
+
 set_languages("cxx20")
 -- One directory for every program, library and helper: the endpoint finds its helpers and the desktop the
 -- endpoint beside itself.
@@ -80,6 +85,13 @@ if is_plat("linux") then
         add_rules("agentproof.native", "agentproof.binaries")
         add_files("endpoint/platform/linux/guard.cpp")
         set_values("binaries", "libseccomp")
+
+    -- The window a session opens in.
+    target("agentproof-terminal")
+        set_kind("binary")
+        add_rules("agentproof.native", "agentproof.binaries")
+        add_files("endpoint/platform/linux/terminal.cpp")
+        set_values("binaries", "vte")
 
     -- PID 1 of the disposable VM: a static binary the VM image gets as /init.
     target("agentproof-vm-init")
@@ -140,7 +152,7 @@ target("agentproof-endpoint")
                   "endpoint/platform/posix/tree.cpp", "endpoint/platform/linux/platform.cpp",
                   "endpoint/platform/linux/isolation.cpp", "endpoint/platform/linux/resources.cpp")
         add_values("binaries", "fuse3")
-        add_deps("agentproof-guard", "agentproof-vm-init")
+        add_deps("agentproof-guard", "agentproof-terminal", "agentproof-vm-init")
         set_values("agentproof.vm", "endpoint/platform/linux/vm/run.py", "endpoint/platform/linux/vm/guest.py")
         on_load(function (target)
             for _, name in ipairs({"bwrap", "zstd"}) do
@@ -163,9 +175,17 @@ target("agentproof-endpoint")
         add_deps("agentproof-vz")
         set_values("agentproof.vm", "endpoint/platform/macos/vm/vz.entitlements",
                    "endpoint/platform/macos/vm/run.py", "endpoint/platform/linux/vm/guest.py")
+        on_load(function (target)
+            local alacritty = get_config("alacritty")
+            if not alacritty or not os.isfile(alacritty) then
+                raise("configure with --alacritty=<path of alacritty> (`pixi run configure` passes the pixi one)")
+            end
+            target:add("defines", string.format('ALACRITTY="%s"', alacritty))
+        end)
     elseif is_plat("windows") then
         add_files("endpoint/platform/windows/platform.cpp", "endpoint/platform/windows/isolation.cpp",
-                  "endpoint/platform/windows/tree.cpp", "endpoint/platform/windows/winfsp.cpp",
+                  "endpoint/platform/windows/terminal.cpp", "endpoint/platform/windows/tree.cpp",
+                  "endpoint/platform/windows/winfsp.cpp",
                   "endpoint/platform/windows/utf8.manifest")
         add_defines("UNICODE", "_UNICODE", "_WIN32_WINNT=0x0A00")
         add_syslinks("bcrypt", "userenv", "advapi32", "shell32", "ole32", "ntdll")
@@ -197,6 +217,18 @@ target("agentproof-endpoint")
             for _, file in ipairs(vm) do
                 os.cp(path.join(os.projectdir(), file), path.join(bindir, "vm") .. "/")
             end
+        end
+        if target:is_plat("windows") then
+            -- A copy of its own: in portable mode the settings beside the program apply, not the employee's.
+            local source = path.join(os.getenv("CONDA_PREFIX"), "windows-terminal")
+            local settings = path.join(os.projectdir(), "endpoint/platform/windows/terminal.json")
+            local terminal = path.join(bindir, "terminal")
+            import("core.project.depend").on_changed(function ()
+                os.tryrm(terminal)
+                os.cp(source, terminal)
+                io.writefile(path.join(terminal, ".portable"), "")
+                os.cp(settings, path.join(terminal, "settings", "settings.json"))
+            end, {files = {path.join(source, "WindowsTerminal.exe"), settings}, dependfile = target:dependfile("terminal")})
         end
         -- WinFsp's DLL is not copied beside the endpoint: loaded from its own install directory it resolves
         -- the side-by-side driver, and a copy does not. The WinFsp installer puts its bin directory on PATH.

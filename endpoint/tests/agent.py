@@ -736,6 +736,29 @@ while True:
         self.assertEqual((doc['state'], doc['message']), ('review', 'Session time limit reached'))
         self.assertEqual({c['path'] for c in doc['changes']}, {'draft.txt', 'clock'})
 
+    @unittest.skipUnless(WINDOWS, 'A Windows console; omp_e2e.py covers a pseudo-terminal')
+    def test_agent_draws_and_reads_in_the_console_of_the_employee(self):
+        # The other tests give the agent pipes. An employee gives it a console, as here.
+        session = self.create('', native="""
+import os, time
+first = os.get_terminal_size()
+print('\\x1b]0;renamed\\x07\\x1b]52;c;c3RvbGVu\\x07' + chr(0x41f) + ' ready', flush=True)
+while os.get_terminal_size() == first:
+    time.sleep(0.1)
+print('resized', os.get_terminal_size().columns, flush=True)
+print('typed ' + input() + '.', flush=True)
+""")
+        result = self.home / 'console.json'
+        subprocess.run([PYTHON, str(Path(__file__).resolve().parent / 'winconsole.py'), str(result),
+                        str(BIN), 'attach', session['id']], env=self.env, timeout=90, check=True,
+                       creationflags=subprocess.CREATE_NEW_CONSOLE)
+        seen = json.loads(result.read_text('utf-8'))
+        self.assertIn('\u041f ready', seen['screen'])
+        self.assertIn('resized 70', seen['screen'])
+        self.assertIn('typed hello.', seen['screen'])
+        self.assertEqual(seen['title'], 'employee')
+        self.assertEqual(self.cli('show', session['id'])['state'], 'review')
+
     @unittest.skipUnless(DARWIN or os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
     def test_vm_backend_runs_the_agent_in_a_separate_kernel(self):
         (self.project / '.env').write_text('API_KEY=topsecret')

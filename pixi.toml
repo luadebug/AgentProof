@@ -56,7 +56,7 @@ cryptography = ">=44"
 zlib = ">=1.3.2,<2"
 fmt = "12.1.*"
 range-v3 = "0.12.*"
-simdutf = "7.3.*"
+simdutf = "9.3.*"
 gtest = "1.17.*"
 libpng = "1.6.*"
 libwebp = "1.6.*"
@@ -99,6 +99,10 @@ terraform = ">=1.17.2,<2"
 libfuse3 = ">=3.18"
 python-xlib = ">=0.33,<0.34"
 zstd = ">=1.6.0,<2"
+# The terminal a session opens in (endpoint/platform/linux/terminal.cpp). The ready-made ones do not do: conda-forge's
+# Alacritty cannot open a window on X11, Ghostty cannot use the host's OpenGL driver, and kitty opens host files the
+# program inside it names.
+vte = "0.84.*"
 
 [target.linux-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/linux-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
@@ -111,11 +115,18 @@ configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx
 clangxx_osx-64 = "19.*"
 # ld.lld links the Linux guest binaries (the guard and init) cross-compiled from the Alpine sysroot.
 lld = ">=20"
+# The terminal a session opens in.
+alacritty = "0.17.*"
 
 [target.osx-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps"], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+
+# The terminal a session opens in. Alacritty needs an OpenGL 3.3 driver, which Windows has only with a vendor's
+# graphics driver; Windows Terminal draws through Direct3D, in software when it must.
+[target.win-64.dependencies]
+windows-terminal = "1.25.*"
 
 # xmake finds MSVC from Visual Studio Build Tools itself.
 [target.win-64.tasks]

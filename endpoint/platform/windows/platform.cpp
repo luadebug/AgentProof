@@ -1,4 +1,5 @@
 #include "platform.hpp"
+#include "terminal.hpp"
 #include "win32.hpp"
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -250,11 +251,18 @@ Child::~Child() {
     if (impl->process) WaitForSingleObject(impl->process, INFINITE);
 }
 void open_terminal(const Args& args) {
-    Args command{win::text(program())}; command.insert(command.end(), args.begin(), args.end());
-    auto nil = null(); auto io = win::duplicate(nil, true);
-    // A new console gives the agent a real terminal even when the desktop has none.
+    const auto terminal = program().parent_path() / "terminal/WindowsTerminal.exe";
+    Args command{win::text(terminal), "--window", "new", "new-tab", "--title", "AgentProof | omp",
+                 "--suppressApplicationTitle", "--"};
+    // Windows Terminal starts its next command at a semicolon.
+    auto literal = [&](const std::string& arg) {
+        std::string text;
+        for (const char c : arg) { if (c == ';') text += '\\'; text += c; }
+        command.push_back(std::move(text));
+    };
+    literal(win::text(program())); for (const auto& arg : args) literal(arg);
     auto line = win::command(command); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{};
-    win::check(CreateProcessW(program().c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE,
+    win::check(CreateProcessW(terminal.c_str(), line.data(), nullptr, nullptr, FALSE, 0,
                              nullptr, nullptr, &si, &pi), "Cannot start terminal");
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 }
@@ -269,5 +277,5 @@ Console::~Console() {
     if (impl->out) SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), impl->output);
     SetConsoleCtrlHandler(ignore, FALSE);
 }
-std::optional<double> Console::idle() const { return std::nullopt; }
+std::optional<double> Console::idle() const { return win::Terminal::idle(); }
 }

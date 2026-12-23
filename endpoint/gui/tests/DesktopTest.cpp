@@ -775,7 +775,7 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
          "Linux с KVM."},
         {"Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof",
          "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof."},
-        {"alacritty is not installed on PATH", "Программа alacritty не найдена в PATH."},
+        {"omp is not installed on PATH", "Программа omp не найдена в PATH."},
         {"Protected process exited with status 3", "Процесс агента завершился с кодом 3."},
         {"Tool directory /opt/my tools overlaps the project",
          "Каталог инструментов /opt/my tools из политики отклонён: пересекается с проектом."},
