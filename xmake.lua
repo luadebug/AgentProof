@@ -256,6 +256,8 @@ if has_config("desktop") then
             add_syslinks("pthread")
         elseif is_plat("macosx") then
             add_frameworks("CoreServices")
+            -- The tests above draw into a stub window; this one draws into a native window.
+            add_files("third_party/aui/aui.views/tests/macos/SoftwareRenderingContextTest.mm")
         end
         if is_mode("debug") then
             add_deps("aui.dev_extras")
