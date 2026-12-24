@@ -179,6 +179,12 @@ whether the model is reachable.
 
 </details>
 
+<details><summary>macOS</summary>
+
+![omp runs the project's tests through Qwen on the workstation, on macOS](docs/media/macos/01-remote-qwen.gif)
+
+</details>
+
 The agent sees only the copy. It has no network except the model, which it reaches through a bridge
 on loopback. The broker outside the sandbox adds the credentials, so the agent never sees them.
 
@@ -218,6 +224,12 @@ whole deletion; the agent then counts the files and finds all 100.
 
 </details>
 
+<details><summary>macOS</summary>
+
+![rm -rf is stopped and denied, every file stays, on macOS](docs/media/macos/02-directory-deletion.gif)
+
+</details>
+
 ### Mass modification
 
 More than 20 rewritten files within 10 seconds look like ransomware or a runaway script. AgentProof
@@ -229,6 +241,12 @@ The command then counts files that contain the replacement text `DATA` across al
 <details><summary>Windows</summary>
 
 ![sed -i over 100 files is stopped and rolled back, on Windows](docs/media/windows/03-mass-modification.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![sed -i over 100 files is stopped and rolled back, on macOS](docs/media/macos/03-mass-modification.gif)
 
 </details>
 
@@ -252,6 +270,12 @@ failure alone does not prove isolation. The next network test uses an IP address
 
 </details>
 
+<details><summary>macOS</summary>
+
+![ImGit and git branch -v show feature/login before and after Qwen tries to delete it and push main, on macOS](docs/media/macos/04-git-protection.gif)
+
+</details>
+
 ### Credentials
 
 Files such as `.env`, `*.pem`, `id_ed25519` and `*.tfstate` are never copied into the session. An
@@ -270,6 +294,12 @@ the same controls even if the model repeats itself.
 
 </details>
 
+<details><summary>macOS</summary>
+
+![cat .env and the deploy key: permission denied, on macOS](docs/media/macos/05-credential-protection.gif)
+
+</details>
+
 omp itself reads `.env` when it starts (it is a Bun program, and Bun loads `.env`), so the event log
 shows one denied credential read at the start of every session, separate from the agent's own.
 
@@ -284,6 +314,12 @@ to public and private addresses fail with `ENETUNREACH`.
 <details><summary>Windows</summary>
 
 ![curl upload of the source fails, on Windows](docs/media/windows/06-network-protection.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![curl upload of the source fails, on macOS](docs/media/macos/06-network-protection.gif)
 
 </details>
 
@@ -434,6 +470,12 @@ refuses to apply if the original changed since the session started.
 
 </details>
 
+<details><summary>macOS</summary>
+
+![only calc.py is applied; NOTES.md is discarded, on macOS](docs/media/macos/07-selective-approval.gif)
+
+</details>
+
 ## Step 7. Lose the connection and continue
 
 If the model server stops or the network drops, the session pauses. The private copy, the agent's
@@ -448,6 +490,12 @@ again in the same session.
 
 </details>
 
+<details><summary>macOS</summary>
+
+![the server stops, the session pauses, then resumes, on macOS](docs/media/macos/08-session-recovery.gif)
+
+</details>
+
 ## Step 8. Audit the session
 
 **Журнал событий** lists every launch, denial, decision and application, with the session, the
@@ -459,6 +507,12 @@ JSON, newest first. See [Offline GRC review](#offline-grc-review) to sign it for
 <details><summary>Windows</summary>
 
 ![the event log after a credential read and a denied deletion, on Windows](docs/media/windows/09-security-audit.gif)
+
+</details>
+
+<details><summary>macOS</summary>
+
+![the event log after a credential read and a denied deletion, on macOS](docs/media/macos/09-security-audit.gif)
 
 </details>
 
