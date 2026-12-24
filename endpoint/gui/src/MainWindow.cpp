@@ -171,6 +171,20 @@ Box evidence(const Json& hit) {
 void interventionDetails(const Box& box, const Json& intervention, std::size_t limit) {
     const auto count = intervention.at("count").get<std::size_t>();
     const auto& kind = field(intervention, "kind");
+    if (kind == "phrase") {
+        auto quote = column({detail(field(intervention, "text"))});
+        quote->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{8_dp, 10_dp}, BorderRadius{3_dp}});
+        box->addView(heading(ru::phraseHeading, 15_dp, amber));
+        box->addView(quote);
+        box->addView(captioned(ru::configReason, {text(field(intervention, "reason"))}));
+        return;
+    }
+    if (kind == "space") {
+        box->addView(heading(ru::spaceHeading, 15_dp, amber));
+        box->addView(text(ru::spaceNow(intervention.at("size_mib").get<std::size_t>(),
+                                       intervention.at("next_mib").get<std::size_t>())));
+        return;
+    }
     auto title = row({heading(ru::attempted + ru::intervention(kind), 15_dp, amber), space()});
     // Programs such as `rm -rf` wait on their first file, so a count of one says nothing about the scope.
     if (count > 1) title->addView(label(ru::affected + ru::count(count)));
@@ -186,6 +200,24 @@ void interventionDetails(const Box& box, const Json& intervention, std::size_t l
         for (const auto& hit : intervention.at("findings")) box->addView(evidence(hit));
     }
     box->addView(text(ru::series(kind), muted, 13_dp));
+}
+
+// The wording of the question an agent waits on, for the dialog and for the page of the session.
+struct Question {
+    const char* title = ru::interventionTitle;
+    const char* help = ru::interventionHelp;
+    string deny = ru::denyOperation;
+    string allow = ru::allowCopy;
+    bool always = false;
+};
+
+Question question(const Json& intervention) {
+    const auto& kind = field(intervention, "kind");
+    if (kind == "phrase") return {ru::phraseTitle, ru::phraseHelp, ru::phraseDeny, ru::phraseAllow, true};
+    if (kind == "space")
+        return {ru::spaceTitle, ru::spaceHelp, ru::denyOperation,
+                ru::spaceGrow(intervention.at("next_mib").get<std::size_t>())};
+    return {};
 }
 
 struct Review {
@@ -309,6 +341,8 @@ private:
     Json policy;
     AAsyncHolder dialogs;
     Json storage;
+    _<ATextField> spaceSize = named(input(), "#session-size");
+    string spaceError;
     string chosenFolder; // picked in a dialog while another command may still run
     _<AWindow> alert;
     std::set<string> announced;
@@ -473,6 +507,13 @@ private:
             return;
         }
         if (alert || page == Page::preview || page == Page::confirm) return;
+        for (const auto& s : sessions) {
+            const auto tools = s.find("hidden_tools");
+            if (tools == s.end() || !announced.insert(field(s, "id") + "/tools/" + std::to_string(tools->size())).second)
+                continue;
+            showHiddenTools(s);
+            return;
+        }
         checkAlerts = false;
         for (const auto& s : sessions) {
             const bool proposal = s.at("state") == "review" && !s.at("changes").empty();
@@ -496,6 +537,9 @@ private:
             for (const auto& s : sessions)
                 if (s.at("state") == "failed" || s.at("state") == "interrupted")
                     announced.insert(field(s, "id") + field(s, "state"));
+            for (const auto& s : sessions)
+                if (!active(s) && s.contains("hidden_tools"))
+                    announced.insert(field(s, "id") + "/tools/" + std::to_string(s.at("hidden_tools").size()));
             initialList = false;
         }
         if (alert && !configOpen && !alert->isClosed()) {
@@ -784,12 +828,36 @@ private:
             actions->addView(button(ru::storageDefault, [this] { chosenFolder = "default"; }));
         actions->addView(space());
         folder->addView(actions);
+        spaceSection(folder);
         folder->setCustomStyle({LayoutSpacing{8_dp}, Expanding{1, 0}});
         body->addView(folder);
     }
 
+    void spaceSection(const Box& body) {
+        const auto& limits = storage.at("space");
+        body->addView(label(ru::spaceLimit, 13_dp, ink, true));
+        body->addView(row({spaceSize, button(ru::spaceSave, [this] {
+            const auto value = trimmed(spaceSize);
+            const bool number = !value.empty() && value.find_first_not_of("0123456789") == string::npos;
+            spaceError = number ? "" : ru::spaceInvalid;
+            dirty = true;
+            if (number) showStorage({"storage", "size", value});
+        }), space()}));
+        if (!spaceError.empty()) body->addView(text(spaceError, red));
+        string about = ru::spaceLimitHelp;
+        if (const auto& free = limits.at("free_mib"); !free.is_null())
+            about += ru::spaceFree(free.get<std::size_t>());
+        if (const auto& largest = limits.at("largest_mib"); !largest.is_null())
+            about += ru::spaceLargest(largest.get<std::size_t>());
+        body->addView(text(about, muted));
+    }
+
     void showStorage(Command command) {
-        request(std::move(command), [this](Json value) { storage = std::move(value); dirty = true; });
+        request(std::move(command), [this](Json value) {
+            storage = std::move(value);
+            spaceSize->setText(AString(storage.at("space").at("size_mib").dump()));
+            dirty = true;
+        });
     }
 
     Box picker(const _<ATextField>& field, bool directory) {
@@ -934,6 +1002,7 @@ private:
     void present(const char* title, AColor color, const Box& info, const Box& actions);
     void showAlert(const Json& s, bool proposal);
     void showIntervention(const Json& s);
+    void showHiddenTools(const Json& s);
     void sessionPage(const Box& body, const Json& session);
     void previewPage(const Box& body, const Json& session);
     void confirmPage(const Box& body, const Json& session);
@@ -1229,13 +1298,16 @@ void Window::renderConfigs() {
             continue;
         }
         auto actions = row({}, 7_dp);
+        const bool document = hit.at("family") == "document";
         if (hit.at("level") == "unreviewed") {
-            actions->addView(button(ru::configContent, [this, hit] { configAction("view", hit); }));
+            // The card already shows the hidden text of a document.
+            if (!document) actions->addView(button(ru::configContent, [this, hit] { configAction("view", hit); }));
             actions->addView(button(ru::trust, [this, hit] { configAction("trust", hit); }));
         }
         if (hit.at("scope") == "project")
             actions->addView(button(ru::exclude, [this, hit] { configAction("exclude", hit); }));
-        actions->addView(button(ru::quarantine, [this, hit] { confirmConfig("quarantine", hit); }));
+        // A document is work, not a setting: it stays where it is.
+        if (!document) actions->addView(button(ru::quarantine, [this, hit] { confirmConfig("quarantine", hit); }));
         if (hit.at("level") == "danger")
             actions->addView(button(ru::approval, [this, hit] {
                 AClipboard::copyToClipboard(AString(hit.at("approval").dump()));
@@ -1504,15 +1576,35 @@ void Window::showIntervention(const Json& s) {
     alertIntervention = true;
     auto info = column({detail(projectLabel(s), muted)}, 9_dp);
     interventionDetails(info, intervention, 8);
-    info->addView(text(ru::interventionHelp, muted));
-    auto actions = row({space(), button(ru::denyOperation, [this, s] {
-        alert->close();
-        intervene(s, "deny");
-    }, Tone::danger), button(ru::allowCopy, [this, s] {
-        alert->close();
-        intervene(s, "allow");
-    }, Tone::primary)});
-    present(ru::interventionTitle, amber, info, actions);
+    const auto asked = question(intervention);
+    info->addView(text(asked.help, muted));
+    const auto decide = [&](const string& caption, const char* decision, Tone tone) {
+        return button(caption, [this, s, decision] {
+            alert->close();
+            intervene(s, decision);
+        }, tone);
+    };
+    auto actions = row({space(), decide(asked.deny, "deny", Tone::danger), decide(asked.allow, "allow", Tone::primary)});
+    if (asked.always) actions->addView(0, decide(ru::phraseAlways, "always", Tone::link));
+    present(asked.title, amber, info, actions);
+}
+
+void Window::showHiddenTools(const Json& s) {
+    alertId = field(s, "id");
+    alertRevision.clear();
+    alertIntervention = false;
+    auto info = column({detail(projectLabel(s), muted)}, 9_dp);
+    const auto& tools = s.at("hidden_tools");
+    constexpr std::size_t most = 5;
+    for (std::size_t i = 0; i < std::min(most, tools.size()); ++i) {
+        Views lines;
+        lines << detail(field(tools.at(i), "tool"), ink, true, 15_dp);
+        for (const auto& reason : tools.at(i).at("reasons")) lines << text(reason.get_ref<const string&>());
+        info->addView(column(std::move(lines), 3_dp));
+    }
+    if (tools.size() > most) info->addView(label(ru::more + ru::count(tools.size() - most), 13_dp, muted));
+    info->addView(text(ru::toolsHelp, muted));
+    present(ru::toolsTitle, amber, info, row({space(), button(ru::understood, [this] { alert->close(); }, Tone::primary)}));
 }
 
 void Window::showAlert(const Json& s, bool proposal) {
@@ -1627,9 +1719,13 @@ void Window::sessionPage(const Box& body, const Json& s) {
     } else if (state == "intervention") {
         auto box = card({}, amberTint);
         interventionDetails(box, s.at("intervention"), 20);
-        box->addView(text(ru::interventionHelp));
-        box->addView(row({button(ru::denyOperation, [this, s] { intervene(s, "deny"); }, Tone::danger), space(),
-                          button(ru::allowCopy, [this, s] { intervene(s, "allow"); }, Tone::primary)}));
+        const auto asked = question(s.at("intervention"));
+        box->addView(text(asked.help));
+        auto actions = row({button(asked.deny, [this, s] { intervene(s, "deny"); }, Tone::danger), space(),
+                            button(asked.allow, [this, s] { intervene(s, "allow"); }, Tone::primary)});
+        if (asked.always)
+            actions->addView(1, button(ru::phraseAlways, [this, s] { intervene(s, "always"); }, Tone::link));
+        box->addView(actions);
         body->addView(box);
     } else if (state == "paused") {
         summary->addView(text(ru::pausedHelp, muted));

@@ -30,10 +30,13 @@ json observed(const fs::path& dir) {
         doc.erase("intervention");
         event(doc, "session", "paused");
         save(dir / "session.json", doc);
-    } else if (!doc.value("interactive", false) && (now == "running" || now == "starting" || now == "applying")) {
+    } else if (const bool now_running = now == "running" || now == "starting";
+               !doc.value("interactive", false) && (now_running || now == "applying")) {
         doc["state"] = "interrupted";
         doc["message"] = "Controller unavailable. Check unfinished operations before starting again.";
         event(doc, "session", "interrupted");
+        // Nothing can continue an unfinished run, and its copy may be large.
+        if (now_running) discard_data(dir);
         save(dir / "session.json", doc);
     } else if (now == "applying") {
         doc["state"] = "interrupted";

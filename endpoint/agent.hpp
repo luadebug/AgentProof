@@ -17,10 +17,17 @@ bool protected_path(const std::filesystem::path& path, const nlohmann::json& rul
 
 // The inference broker for one session. DIRECTORY/api is where the sandbox reaches it.
 class Connection {
+    std::filesystem::path directory;
     std::unique_ptr<platform::Child> broker;
 public:
     Connection(const std::string& profile, const std::filesystem::path& directory);
+    // What the broker asks the employee before it sends some text to the model (outgoing.py), or null.
+    nlohmann::json question() const;
+    // False if the broker does not wait for REVISION.
+    bool answer(const std::string& revision, bool allow, bool always) const;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 };
+// Events the broker of this session logged since OFFSET, which moves on past them.
+nlohmann::json logged(const std::filesystem::path& directory, std::uint64_t& offset);
 } // namespace agent

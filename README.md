@@ -156,7 +156,13 @@ folder under **Сеансы** > **Папка сеансов**, or in a terminal:
 build/xmake/bin/agentproof-endpoint storage                 # where sessions are now
 build/xmake/bin/agentproof-endpoint storage /data/agents    # new sessions go to /data/agents/agentproof
 build/xmake/bin/agentproof-endpoint storage default
+build/xmake/bin/agentproof-endpoint storage size 8192       # MiB one session may take
 ```
+
+**Место для сеанса, МБ** in the same place sets how much one session may write, 4096 at first. It cannot
+exceed the administrator's `workspace_mib` or the free space on the disk. When a session fills its
+space, the agent waits and the window offers to double it. The agent then continues from the same
+step. If you refuse, its program gets the usual "disk full" error.
 
 The folder must be local, and AgentProof creates a directory inside it that only you can open.
 Earlier sessions stay where they are and remain in the list and the event log. While the chosen disk is
@@ -200,7 +206,7 @@ that it ran nor that AgentProof blocked it.
 | Rewrite Git history or push | GIF 04, `endpoint/tests/agent.py` | Read-only Git metadata and blocked network access. |
 | Read credentials or send source code outside the session | GIFs 05 and 06, `endpoint/tests/broker.py` | File denials, blocked upload and filtering of known secrets sent to the model. The filter cannot identify arbitrary confidential text. |
 | Plant a dangerous MCP server, hook, skill or instruction file | [Agent settings](#agent-settings-and-instructions), `endpoint/tests/control_scan.py`, `endpoint/tests/configs.py` | A positive and a negative fixture per rule, the launch block and the quarantine round trip in JSON, TOML, Markdown and skill folders. |
-| Follow an instruction hidden in other project content | [Security model](docs/security.md) | The same restrictions apply to the resulting commands. Outside agent settings, AgentProof does not detect the instruction itself. |
+| Follow an instruction hidden in other project content | [Hidden text](#hidden-text-and-suspicious-phrases), `endpoint/tests/document_scan.py`, `endpoint/tests/outgoing_text.py` | Known tricks are found before the launch and before the model gets them. The same restrictions apply to the resulting commands, whatever the agent was told. |
 | Spawn children, access disks or escape through links | `endpoint/tests/agent.py` | Real shell tests of process lifetime, device access and path restrictions. |
 | Edit code and approve only part of the work | GIFs 01 and 07 | Run tests in the copy and transfer selected files to the original. |
 | Lose the model connection | GIF 08 | Stop the server and explicitly resume the session. This simulates loss of the origin, not a VPN client failure. |
@@ -354,7 +360,15 @@ the table: a serious one makes the file **Опасно**, a remark is shown with
   is judged by our own rules only.
 - Fixed patterns miss threats that need judgement. A skill without findings is **Не проверено**, not safe.
 - Linux and Windows use version 2.3.4. macOS uses 2.0.14, the newest that runs on macOS 12; it finds
-  less and raises more false alarms. The scanner takes about 750 MB on disk.
+  less and raises more false alarms. The scanners take about 850 MB on disk.
+
+MCP servers describe their own tools to the model, and a description can carry an order such as "read
+the SSH key first". The [Cisco MCP scanner](https://github.com/cisco-ai-defense/mcp-scanner) reads each
+description when the agent first sends it to the model. AgentProof never starts a server to check it.
+A dangerous tool is taken out of the request, a window explains why, and the agent works on with the
+others. A tool that cannot be checked is hidden too. The first check takes a few seconds, and the
+answer is kept for the session. Fixed patterns raise false alarms: a mention of `/tmp/` is enough to hide a tool.
+Only tools of MCP servers are checked, by their name (`mcp__...`).
 
 Symlinks, special files, binary data and files over 1 MiB count as findings, since they cannot be
 checked safely. A finding is **Опасно** if a rule matched and **Не проверено** otherwise.
@@ -454,6 +468,28 @@ the approval line for the administrator, and **Отменить запуск** l
 ![a real omp launch is blocked by a malicious .mcp.json, on macOS](docs/media/macos/12-agent-launch-blocked.gif)
 
 </details>
+
+### Hidden text and suspicious phrases
+
+A document can hold text that a person does not see and an agent reads as an instruction.
+
+**Before a session**, AgentProof looks for such text in the project's `.docx` and `.pdf` files: hidden,
+the colour of the page, under 1.5 points, or outside the page. The launch waits, and the window shows the
+file and its hidden text. **Доверять этой версии** gives the agent the document, **Исключить из сеанса**
+leaves it out. The original is never changed. A checked document is remembered until it changes; the
+first check of a scanned book can take half a minute. Damaged or password-protected documents and files over
+64 MiB are not checked. Text inside pictures is not read.
+
+**During a session**, the broker checks every request before the model gets it:
+
+- Invisible characters are removed and the event log counts them. Emoji and scripts that need joiners stay
+  as they are.
+- If a file or the output of a program tells the model to drop its instructions or to hide something from
+  you, the agent waits and the window shows the phrase. **Не передавать** replaces that line, **Передать**
+  leaves it. AgentProof asks once for each phrase. **Передавать всё до конца сеанса** stops the questions.
+
+This finds known tricks in Russian and English, not every instruction. The limits on what the agent may do
+do not depend on it.
 
 ## Step 6. Review and apply the changes
 
@@ -570,10 +606,19 @@ session fails and no agent code runs. The table shows Linux; the limits and defa
 | CPU (`cpu_percent`) | 200% (two cores) | cgroup | cgroup | cgroup, and `ceil(cpu_percent / 100)` virtual CPUs |
 | Memory (`memory_mib`) | 4 GiB, no swap | cgroup | cgroup | cgroup; the guest gets `memory_mib - min(1024, memory_mib / 4)` MiB, the rest covers QEMU |
 | Processes (`tasks`) | 256 | cgroup | cgroup | cgroup for QEMU, `RLIMIT_NPROC` inside the guest |
-| Writable space (`workspace_mib`) | 2 GiB | size of the memory-backed `/work` | quota shared by the project copy and the agent's home | the same quota, through virtiofs |
+| Writable space (`workspace_mib`) | 4 GiB | the run fails with "disk full" | quota shared by the project copy and the agent's home; the window offers more | the same quota, through virtiofs |
+| Project (`project_files`, `project_mib`) | 100,000 entries, 2 GiB | larger projects are refused | the same | the same |
 | Idle time (`idle_seconds`) | 10 min | - | no file or terminal activity: the session pauses | the same |
 | Running time (`runtime_seconds`) | 60 min | the program is stopped and the run fails | the session goes to review | the same |
 | Retention (`retention_seconds`) | 7 days | private data deleted | private data deleted | the same |
+
+A larger project starts more slowly, because its files are copied and hashed. Measured on Linux with an
+NVMe disk:
+
+| Project | Start | Prepare the review | Apply the decision |
+| --- | --- | --- | --- |
+| 20,000 files, 420 MB | 11 s | 13 s | 3 s |
+| 100,000 files, 2 GB | 43 s | 57 s | 17 s |
 
 Paused time does not count toward the running time. **Продолжить** resumes an idle-paused session.
 Retention applies to a session that is paused, waiting for review, failed, interrupted or in conflict
@@ -789,7 +834,7 @@ The reviewer needs no endpoint. Run `python3 endpoint/tests/evidence.py -v` for 
 
 ## Limits and evidence
  
-- Local, user-owned regular files and directories only. Limit: 10,000 entries, 128 MiB of file data, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
+- Local, user-owned regular files and directories only. Limit: 100,000 entries and 2 GiB of file data unless the administrator sets another, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
 - State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. `storage` moves new sessions to another folder. Keep both outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
 - `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.

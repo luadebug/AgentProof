@@ -16,7 +16,8 @@ kernel-headers_linux-64 = "6.12.*"
 [feature.uapi.tasks]
 headers = 'mkdir -p build/xmake/uapi/linux && ln -sfn "$CONDA_PREFIX/x86_64-conda-linux-gnu/sysroot/usr/include/linux/landlock.h" build/xmake/uapi/linux/landlock.h'
 
-# The Cisco AI Defense skill scanner, in an interpreter of its own (endpoint/skill_scan.py). Binary packages only.
+# The Cisco AI Defense skill and MCP scanners and the reader of PDF files, in an interpreter of their own
+# (endpoint/skill_scan.py, mcp_scan.py, document_scan.py). Binary packages only.
 [feature.skills]
 platforms = ['linux-64', 'win-64']
 
@@ -27,9 +28,13 @@ magika = ">=1.0"
 oletools = ">=0.60"
 # What the scanner allows. PyPI packages cannot replace the ones conda-forge installs.
 protobuf = ">=5.29,<7"
+# On PyPI only some systems have it built.
+yara-python = ">=4.5"
+pypdfium2 = "*"
 
 [feature.skills.pypi-dependencies]
 cisco-ai-skill-scanner = "==2.3.4"
+cisco-ai-mcp-scanner = "==4.8.9"
 
 [feature.skills.pypi-options]
 no-build = true
@@ -42,9 +47,12 @@ platforms = ['macos-12']
 python = "3.13.*"
 magika = ">=1.0"
 oletools = ">=0.60"
+yara-python = ">=4.5"
+pypdfium2 = "*"
 
 [feature.skills-macos.pypi-dependencies]
 cisco-ai-skill-scanner = "==2.0.14"
+cisco-ai-mcp-scanner = "==4.8.9"
 
 [feature.skills-macos.pypi-options]
 no-build = true

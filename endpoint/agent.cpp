@@ -76,7 +76,7 @@ bool protected_path(const fs::path& path, const json& rules) {
     return false;
 }
 
-Connection::Connection(const std::string& profile, const fs::path& directory) {
+Connection::Connection(const std::string& profile, const fs::path& directory) : directory(directory) {
     if (profile.empty()) return;
     validate_profile(profile, directory / "profile.json");
     // The broker creates DIRECTORY/api once it accepts connections: a socket on POSIX, the
@@ -92,5 +92,29 @@ Connection::Connection(const std::string& profile, const fs::path& directory) {
         std::this_thread::sleep_for(20ms);
     }
     throw std::runtime_error("Inference broker did not become ready");
+}
+
+json Connection::question() const {
+    std::ifstream input(directory / "api.question");
+    if (!input) return nullptr;
+    auto asked = json::parse(input, nullptr, false);
+    return asked.is_discarded() ? json() : asked;
+}
+
+bool Connection::answer(const std::string& revision, bool allow, bool always) const {
+    const auto asked = question();
+    if (asked.is_null() || asked.at("revision") != revision) return false;
+    state::save(directory / "api.answer", {{"revision", revision}, {"allow", allow}, {"always", always}});
+    return true;
+}
+
+json logged(const fs::path& directory, std::uint64_t& offset) {
+    json events = json::array();
+    std::ifstream input(directory / "api.events", std::ios::binary);
+    if (!input || !input.seekg(static_cast<std::streamoff>(offset))) return events;
+    // The last line may still be on its way.
+    for (std::string line; std::getline(input, line) && !input.eof(); offset += line.size() + 1)
+        events.push_back(json::parse(line));
+    return events;
 }
 } // namespace agent

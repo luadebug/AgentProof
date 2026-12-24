@@ -552,6 +552,7 @@ class SessionTests(unittest.TestCase):
                                    env=self.env, capture_output=True, text=True, timeout=10, check=True)
             abandoned = self.cli('show', json.loads(child.stdout)['id'])
         self.assertEqual(abandoned['state'], 'interrupted')
+        self.assertFalse((self.state / abandoned['id'] / 'lower').exists(), 'the copy of a dead run stayed on the disk')
         self.cli('decide', abandoned['id'], abandoned['revision'], 'source.txt', ok=False)
 
         locked = self.project / 'z-locked'
@@ -798,17 +799,22 @@ class SessionTests(unittest.TestCase):
                                              "Path('source.txt').write_bytes(b'changed\\n')"))
 
         earlier = edit()
-        self.assertEqual(self.cli('storage'), {'folder': str(self.state), 'available': True,
-                                               'default': str(self.state), 'earlier': []})
+        def storage(*args):
+            report = self.cli('storage', *args)
+            report.pop('space')
+            return report
+
+        self.assertEqual(storage(), {'folder': str(self.state), 'available': True,
+                                     'default': str(self.state), 'earlier': []})
         disk = self.home / 'big disk' / ('deep-' * 8)
         disk.mkdir(parents=True)
         rules = self.cli('policy')['version']
         chosen = disk / support.STATE_NAME
         moved = {'folder': str(chosen), 'available': True, 'default': str(self.state),
                  'earlier': [{'folder': str(self.state), 'available': True}]}
-        self.assertEqual(self.cli('storage', disk), moved)
-        self.assertEqual(self.cli('storage', disk), moved, 'choosing it again changes nothing')
-        self.assertEqual(self.cli('storage', chosen), moved, 'nor does choosing the directory shown')
+        self.assertEqual(storage(disk), moved)
+        self.assertEqual(storage(disk), moved, 'choosing it again changes nothing')
+        self.assertEqual(storage(chosen), moved, 'nor does choosing the directory shown')
         self.assertEqual(self.cli('policy')['version'], rules)
 
         later = edit()
@@ -861,7 +867,46 @@ class SessionTests(unittest.TestCase):
             linked.mkdir()
             (linked / support.STATE_NAME).symlink_to(shared / 'mine')
             self.assertIn('must be private', self.cli('storage', linked, ok=False)['error'])
-        self.assertEqual(self.cli('storage'), before)
+        after = self.cli('storage')
+        for report in (before, after):
+            report['space'].pop('free_mib')  # other programs write to the disk too
+        self.assertEqual(after, before)
+
+    def test_session_size_is_the_employees_choice_within_the_limits(self):
+        space = self.cli('storage')['space']
+        self.assertEqual((space['size_mib'], space['largest_mib']), (4096, None))
+        rules = self.cli('policy')['version']
+        self.assertEqual(self.cli('storage', 'size', '64')['space']['size_mib'], 64)
+        for wrong in ('0', '-1', '1.5', 'many', '', '99999999999999999999999'):
+            with self.subTest(size=wrong):
+                self.assertIn('Expected a session size', self.cli('storage', 'size', wrong, ok=False)['error'])
+        self.assertIn('MiB are free', self.cli('storage', 'size', '2000000000', ok=False)['error'])
+        disk = self.home / 'other disk'
+        disk.mkdir()
+        self.assertEqual(self.cli('storage', disk)['space']['size_mib'], 64, 'the folder and the size are separate')
+        self.assertEqual(self.cli('policy')['version'], rules, 'pending reviews stay valid')
+        self.policy({'workspace_mib': 32})
+        space = self.cli('storage')['space']
+        self.assertEqual((space['size_mib'], space['largest_mib']), (32, 32))
+        self.assertIn('at most 32 MiB', self.cli('storage', 'size', '33', ok=False)['error'])
+        self.assertEqual(self.cli('storage', 'size', '16')['space']['size_mib'], 16)
+
+    def test_project_size_is_limited_by_the_policy(self):
+        for name in ('a', 'b', 'c'):
+            (self.project / name).write_bytes(bytes(600_000))
+        self.policy({'project_files': 3})
+        self.assertIn('Project exceeds 3 entries', self.refusal())
+        self.policy({'project_mib': 1})
+        self.assertIn('Project exceeds 1 MiB', self.refusal())
+        self.policy({'project_files': 4, 'project_mib': 2})
+        self.finish(self.cli('start', self.project, *TRUE))
+
+    def refusal(self):
+        """Why a session with this project does not start: the check runs before it or in its worker."""
+        proc = subprocess.run([BIN, 'start', self.project, *TRUE], env=self.env, capture_output=True, text=True,
+                              timeout=TIMEOUT)
+        answer = json.loads(proc.stdout)
+        return answer['error'] if proc.returncode else self.finish(answer, 'failed')['message']
 
     def policy(self, rules):
         support.private_directory(self.state)
@@ -902,7 +947,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((self.project / '.env').read_text(), 'API_KEY=topsecret-env')
 
     def test_offline_workspace_size_and_runtime_limits(self):
-        # The VM tier's interception file system is slower than tmpfs, so the short runtime limit
+        # The VM tier's interception file system is slower than the disk, so the short runtime limit
         # applies to the runtime case alone.
         if sys.platform == 'darwin':
             self.policy({'workspace_mib': 1})

@@ -16,9 +16,11 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import locations
+import outgoing
 if sys.platform == 'win32':
     import winfiles
     import winipc
@@ -344,7 +346,7 @@ def message(obj):
         require(isinstance(content, str) or (content is None and 'tool_calls' in obj))
 
 
-def chat(data, model, secrets):
+def chat(data, model):
     obj = parse(data)
     require(isinstance(obj, dict) and obj.keys() <= CHAT_FIELDS | CHAT_HINTS)
     require(obj.get('model') == model and obj.get('store', False) is False)
@@ -385,10 +387,7 @@ def chat(data, model, secrets):
         if key in obj:
             # The output limit itself is owned by the inference server.
             require(type(obj[key]) is int and obj[key] > 0)
-    check_strings(obj, secrets, outgoing=True)
-    body = encode(obj)
-    require(len(body) <= MAX_BODY)
-    return body, stream
+    return obj, stream
 
 
 @contextlib.contextmanager
@@ -562,10 +561,32 @@ class Handler(socketserver.StreamRequestHandler):
             while remaining > 0 and (chunk := self.connection.recv(65536)):
                 remaining -= len(chunk)
 
+    def begin(self):
+        if not self.started:
+            self.send(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n'
+                      b'Cache-Control: no-store\r\n\r\n')
+            self.started = True
+
+    def refuse(self, message, kind, status=b'403 Forbidden'):
+        error = {'error': {'message': message, 'type': kind}}
+        if self.started:
+            self.send(b'data: ' + encode(error) + b'\n\n')
+        else:
+            self.reply(error, status)
+
+    def waiting(self):
+        """Keep a program that expects a stream from giving up, and notice when it did."""
+        if self.stream and time.monotonic() - self.heard > 2:
+            self.heard = time.monotonic()
+            self.begin()
+            self.send(b': waiting\n\n')
+
     def process(self):
         server = self.server
         model = server.profile['model']
         secrets = server.access.values()
+        self.started = self.stream = False
+        self.heard = time.monotonic()
         try:
             with deadline(10, self.connection):
                 data = request(self.rfile)
@@ -573,27 +594,30 @@ class Handler(socketserver.StreamRequestHandler):
                     self.reply({'error': {'message': 'Inference offline'}}, b'403 Offline')
                     return
                 if data is not None:
-                    body, stream = chat(data, model, secrets)
+                    obj, stream = chat(data, model)
+            if data is not None:
+                self.stream = stream
+                server.guard.prepare(obj, self.waiting)
+                # Only now: an invisible character inside a key must not hide it.
+                check_strings(obj, secrets, outgoing=True)
+                server.guard.decide(obj, self.waiting)
+                body = encode(obj)
+                require(len(body) <= MAX_BODY)
         except Blocked as blocked:
-            self.reply({'error': {'message': str(blocked), 'type': 'credential_blocked'}}, b'403 Forbidden')
+            self.refuse(str(blocked), 'credential_blocked')
             return
         except (OSError, ValueError, RecursionError):
-            self.reply({'error': {'message': 'Request blocked: unsupported request shape.',
-                                  'type': 'invalid_request'}}, b'403 Forbidden')
+            self.refuse('Request blocked: unsupported request shape.', 'invalid_request')
             self.drain()
             return
         if data is None:
             self.reply({'object': 'list', 'data': [{'object': 'model', 'id': model}]})
             return
-        started = False
         try:
             with upstream(server.profile, server.access, body, stream) as response:
                 if stream:
                     for event in events(response, secrets):
-                        if not started:
-                            self.send(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n'
-                                      b'Cache-Control: no-store\r\n\r\n')
-                            started = True
+                        self.begin()
                         self.send(event)
                 else:
                     obj = response_json(response, secrets)
@@ -602,10 +626,7 @@ class Handler(socketserver.StreamRequestHandler):
         except (OSError, ValueError, RecursionError, http.client.HTTPException):
             server.offline = True
             server.marker.touch(mode=0o600)
-            if started:
-                self.send(b'data: {"error":{"message":"Inference offline","type":"connection_error"}}\n\n')
-            else:
-                self.reply({'error': {'message': 'Inference offline'}}, b'403 Offline')
+            self.refuse('Inference offline', 'connection_error', b'403 Offline')
 
 
 class Broker(winipc.PipeServer if sys.platform == 'win32' else socketserver.UnixStreamServer):
@@ -633,12 +654,13 @@ def serve(profile, access, path):
     require(path.is_absolute())
     secure_dir(path.parent)
     marker = Path(str(path) + '.offline')
+    guard = outgoing.Guard(path)
     if sys.platform == 'win32':
         if path.exists():
             path.unlink()
         with Broker(path, Handler) as server:
             marker.unlink(missing_ok=True)
-            server.marker, server.offline = marker, False
+            server.marker, server.offline, server.guard = marker, False, guard
             server.profile, server.access = profile, access
             print('{"ready":true}', flush=True)
             server.serve_forever()
@@ -656,6 +678,7 @@ def serve(profile, access, path):
         marker.unlink(missing_ok=True)
         server.marker = marker
         server.offline = False
+        server.guard = guard
         server.profile = profile
         server.access = access
         print('{"ready":true}', flush=True)

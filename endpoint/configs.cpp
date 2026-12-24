@@ -55,7 +55,7 @@ void preflight(const path& home, const path& root, json& rules, const path& copy
 
 json snapshot(const path& home, const path& root, const path& copy, json& rules) {
     require(fs::create_directory(copy), "Cannot create project copy");
-    auto baseline = tree::snapshot(root, copy, false, &rules);
+    auto baseline = tree::snapshot(root, copy, &rules);
     const auto& entries = baseline.at("entries");
     for (const auto& [name, entry] : entries.items()) {
         if (!name.ends_with("/HEAD")) continue;

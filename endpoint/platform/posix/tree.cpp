@@ -37,8 +37,6 @@
 
 namespace tree {
 namespace {
-constexpr std::uint64_t max_bytes = 128ULL * 1024 * 1024;
-constexpr std::size_t max_entries = 10000;
 constexpr std::size_t preview_bytes = 64 * 1024;
 constexpr auto directory_flags = O_RDONLY | O_DIRECTORY;
 
@@ -80,7 +78,7 @@ Fd open_path(int parent, const std::string& name, int flags, mode_t mode = 0,
 }
 
 // Local APFS or HFS+ only: network, FUSE and removable FAT volumes lack stable identities.
-Fd open_root(const path& root, bool = false) {
+Fd open_root(const path& root) {
     if (!root.is_absolute() || root.native().find('\0') != std::string::npos ||
         std::find(root.begin(), root.end(), "..") != root.end()) fail("Expected an absolute project directory");
     auto dir = open_path(AT_FDCWD, root.native(), directory_flags);
@@ -129,7 +127,7 @@ Fd open_path(int parent, const std::string& name, int flags, mode_t mode = 0,
     return Fd(fd);
 }
 
-Fd open_root(const path& root, bool internal_overlay = false) {
+Fd open_root(const path& root) {
     if (!root.is_absolute() || root.native().find('\0') != std::string::npos ||
         std::find(root.begin(), root.end(), "..") != root.end()) fail("Expected an absolute project directory");
     auto dir = open_path(AT_FDCWD, root.native(), directory_flags);
@@ -141,9 +139,6 @@ Fd open_root(const path& root, bool internal_overlay = false) {
         case XFS_SUPER_MAGIC:
         case F2FS_SUPER_MAGIC:
         case TMPFS_MAGIC: break;
-        case OVERLAYFS_SUPER_MAGIC:
-            if (internal_overlay) break;
-            [[fallthrough]];
         default: fail("Unsupported storage. Select a local project directory");
     }
     return dir;
@@ -308,13 +303,14 @@ void make_dir(int parent, const std::string& name) {
 
 struct Scanner {
     const json* copy_policy;
+    Limits limits;
     json entries = json::object();
-    std::uint64_t remaining = max_bytes;
+    std::uint64_t bytes = 0;
 
     void walk(int dir, const json& parent, const std::string& prefix, int copy, int depth) {
         if (depth > 128) fail("Project directory nesting exceeds 128 levels");
         children(dir, [&](const std::string& name) {
-            if (entries.size() >= max_entries) fail("Project exceeds 10000 entries");
+            limits.entry(entries.size());
             const auto relative = prefix + name;
             if (!plain_text(name, true) || relative.size() >= PATH_MAX) fail("Unsupported project filename");
             const bool include = copy >= 0 && (!copy_policy || !agent::protected_path(relative, *copy_policy));
@@ -329,12 +325,11 @@ struct Scanner {
                 walk(child.fd, entry, relative + '/', next.fd, depth + 1);
             } else {
                 const auto size = info.at("size").get<std::uint64_t>();
-                if (size > remaining) fail("Project exceeds 128 MiB");
-                remaining -= size;
+                limits.file(bytes, size);
                 const auto out = !include ? Fd{} : open_path(copy, name, O_RDWR | O_CREAT | O_EXCL,
                                                           0600 | (info.at("mode").get<mode_t>() & S_IXUSR));
+                // Not flushed: a copy damaged by a power loss no longer matches its digest and is never applied.
                 const auto hash = transfer(child.fd, size, out.fd);
-                if (out.fd >= 0) sync_fd(out.fd);
                 require_current(metadata(child.fd) == info);
                 info["sha256"] = hash;
                 entries[relative] = std::move(info);
@@ -519,8 +514,8 @@ json commit_one(ResolveParent resolve_parent, const std::string& leaf, int stage
 }
 } // namespace
 
-json snapshot(const path& root, const path& destination, bool internal_overlay, const json* copy_policy) {
-    const auto source = open_root(root, internal_overlay);
+json snapshot(const path& root, const path& destination, const json* copy_policy) {
+    const auto source = open_root(root);
     auto root_info = metadata(source.fd);
     const auto copy = destination.empty() ? Fd{} : open_root(destination);
     if (copy.fd >= 0) {
@@ -529,9 +524,9 @@ json snapshot(const path& root, const path& destination, bool internal_overlay, 
         if (relative.empty() || *relative.begin() != ".." || metadata(copy.fd).at("id") == root_info.at("id"))
             fail("Workspace must be outside the project");
     }
-    Scanner scan{copy_policy};
+    Scanner scan{copy_policy, copy_policy ? Limits(*copy_policy) : Limits{}};
     scan.walk(source.fd, root_info, "", copy.fd, 0);
-    require_current(metadata(open_root(root, internal_overlay).fd) == root_info);
+    require_current(metadata(open_root(root).fd) == root_info);
     json manifest;
     manifest["root"] = std::move(root_info);
     manifest["entries"] = std::move(scan.entries);

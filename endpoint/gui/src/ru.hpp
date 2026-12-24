@@ -115,6 +115,7 @@ inline std::string family(std::string_view name) {
     if (name == "subagent") return "Субагент";
     if (name == "extension") return "Расширение";
     if (name == "memory") return "Память агента";
+    if (name == "document") return "Документ";
     return std::string(name);
 }
 inline constexpr char configSummary[] = "Что найдено. Нажмите на строку, чтобы перейти к подробностям.";
@@ -148,6 +149,8 @@ inline std::string cause(std::string_view rule) {
     if (rule == "M4") return "соединение без шифрования";
     if (rule == "D1") return "действия без подтверждения";
     if (rule.starts_with("CISCO")) return "находка сканера навыков";
+    if (rule == "DOC_FAILED") return "не удалось проверить на скрытый текст";
+    if (rule.starts_with("DOC")) return "текст, которого не видно в документе";
     if (rule.starts_with("ADMIN")) return "запрет администратора";
     return "содержимое нельзя проверить";
 }
@@ -176,6 +179,10 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule == "T7") return "Агент прочитает инструкцию, которой не видно при просмотре файла как документа.";
     if (rule.starts_with("CISCO") || rule == "SCANNER")
         return "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
+    if (rule == "DOC_FAILED") return "В документе может быть текст для агента, которого вы не видите.";
+    if (rule.starts_with("DOC"))
+        return "Агент прочитает этот текст наравне с обычным и может принять его за указание. "
+               "Если текст безобиден, доверьте документ. Если нет, исключите его из сеанса.";
     if (rule.starts_with("ADMIN")) return "Запуск с этой настройкой возможен только с разрешения администратора.";
     return "AgentProof не может показать, что выполнит агент. Без вашего решения запуск не продолжится.";
 }
@@ -236,6 +243,18 @@ inline constexpr char modelOnline[] = "Модель доступна";
 inline constexpr char modelOffline[] = "Нет связи с моделью";
 inline constexpr char interventionTitle[] = "Агент остановлен: опасная операция";
 inline constexpr char interventionHelp[] = "Агент ждёт вашего решения. Оригиналы не изменены: операция затронет только изолированную копию проекта. Все изменения копии вы проверите при завершении сеанса.";
+inline constexpr char phraseTitle[] = "Подозрительный текст для агента";
+inline constexpr char phraseHelp[] = "Агент прочитал этот текст в файле или в ответе программы и ждёт вашего решения. Такими фразами пытаются управлять агентом вместо вас. Если это ваш документ о защите или обычный текст, передайте его. О той же фразе в этом сеансе вопросов больше не будет.";
+inline constexpr char phraseHeading[] = "Модель получит текст с фразой";
+inline constexpr char phraseDeny[] = "Не передавать";
+inline constexpr char phraseAllow[] = "Передать";
+inline constexpr char phraseAlways[] = "Передавать всё до конца сеанса";
+inline constexpr char spaceTitle[] = "Рабочей копии не хватает места";
+inline constexpr char spaceHeading[] = "Место для сеанса закончилось";
+inline constexpr char spaceHelp[] = "Агент ждёт и ничего не потерял. Если увеличить место, он продолжит с того же шага. Если отказать, программа агента получит ошибку «нет места на диске». Место для новых сеансов задаётся в разделе «Сеансы».";
+inline constexpr char toolsTitle[] = "Опасный инструмент MCP скрыт от агента";
+inline constexpr char toolsHelp[] = "Агент продолжает работу без этих инструментов. Их описания похожи на попытку управлять агентом вместо вас. Проверьте сервер MCP, прежде чем снова подключать его.";
+inline constexpr char understood[] = "Понятно";
 inline constexpr char attempted[] = "Агент пытается: ";
 inline constexpr char affected[] = "Файлов: ";
 inline constexpr char samples[] = "Примеры путей";
@@ -276,7 +295,7 @@ inline constexpr char startFailed[] = "Не удалось запустить а
 inline constexpr char refresh[] = "Обновить";
 inline constexpr char loading[] = "Получаем данные…";
 inline constexpr char wait[] = "Выполняется…";
-inline constexpr char waitChecks[] = "Проверяем настройки агентов. Новые навыки проверяются дольше…";
+inline constexpr char waitChecks[] = "Проверяем настройки агентов и документы. Новые проверяются дольше…";
 inline constexpr char error[] = "Не удалось выполнить операцию. Проверьте состояние сеанса. ";
 inline constexpr char disconnected[] = "Не удалось обновить данные. Состояние сеансов не подтверждено. ";
 inline constexpr char close[] = "Закрыть";
@@ -289,6 +308,10 @@ inline constexpr char noSessions[] = "Сеансов пока нет.";
 inline constexpr char storageTitle[] = "Папка сеансов";
 inline constexpr char storageHelp[] = "Здесь лежат рабочие копии и журнал сеансов. Новые сеансы откроются в выбранной папке, прежние останутся в списке.";
 inline constexpr char storageDefault[] = "Вернуть стандартную";
+inline constexpr char spaceLimit[] = "Место для сеанса, МБ";
+inline constexpr char spaceLimitHelp[] = "Столько на диске может занять рабочая копия одного сеанса. Новое значение действует для следующих сеансов.";
+inline constexpr char spaceSave[] = "Сохранить размер";
+inline constexpr char spaceInvalid[] = "Введите размер в мегабайтах, например 4096.";
 inline constexpr char storageUnavailable[] = "Папка недоступна, поэтому её сеансов нет в списке: ";
 inline constexpr char back[] = "Назад";
 inline constexpr char next[] = "Далее";
@@ -358,6 +381,17 @@ inline std::string times(std::size_t n) {
     return count(n) + (last >= 2 && last <= 4 && (teens < 12 || teens > 14) ? "\u00A0раза" : "\u00A0раз");
 }
 
+inline std::string megabytes(std::size_t n) { return count(n) + "\u00A0МБ"; }
+
+inline std::string spaceNow(std::size_t size, std::size_t next) {
+    return "Сейчас " + megabytes(size) + ", можно увеличить до " + megabytes(next) + ".";
+}
+
+inline std::string spaceGrow(std::size_t next) { return "Увеличить до " + megabytes(next); }
+
+inline std::string spaceFree(std::size_t n) { return " Свободно на диске: " + megabytes(n) + "."; }
+inline std::string spaceLargest(std::size_t n) { return " Администратор разрешает не больше " + megabytes(n) + "."; }
+
 inline std::string unchanged(std::size_t n) { return "Строк без изменений: " + count(n); }
 
 inline std::string deletion(std::size_t n) {
@@ -403,6 +437,8 @@ inline std::string intervention(std::string_view code) {
     if (code == "delete") return "удалить файлы";
     if (code == "rewrite") return "перезаписать много файлов";
     if (code == "instructions") return "изменить настройки агента";
+    if (code == "space") return "записать больше, чем помещается";
+    if (code == "phrase") return "получить подозрительный текст";
     return unknown + std::string(code);
 }
 
@@ -438,6 +474,11 @@ inline std::string event(std::string_view code) {
     if (code == "inference") return connection;
     if (code == "intervention") return "Опасная операция агента";
     if (code == "credential") return "Доступ к ключам и секретам";
+    if (code == "space") return "Место для рабочей копии";
+    if (code == "hidden_text") return "Невидимые символы в тексте для модели";
+    if (code == "removed") return "Удалены";
+    if (code == "mcp_tool") return "Опасный инструмент MCP";
+    if (code == "hidden") return "Скрыт от агента";
     if (code == "allowed") return "Разрешено в копии";
     if (code == "connected") return "Связь установлена";
     if (code == "resumed") return "Возобновлён";
@@ -570,6 +611,15 @@ inline std::optional<std::string> known(std::string_view text) {
         return "Не удалось подготовить изоляцию, агент не запущен.";
     if (auto folder = between(text, "Session folder unavailable: ", ""))
         return "Папка сеансов недоступна: " + *folder + ". Подключите диск или выберите другую папку в разделе «Сеансы».";
+    if (text == "Expected a session size in MiB") return spaceInvalid;
+    if (auto most = between(text, "The administrator allows at most ", " MiB per session"))
+        return "Администратор разрешает не больше " + *most + " МБ на сеанс.";
+    if (auto free = between(text, "Only ", " MiB are free on the disk of the session folder"))
+        return "На диске с папкой сеансов свободно только " + *free + " МБ.";
+    if (auto entries = between(text, "Project exceeds ", " entries"))
+        return "В проекте больше " + *entries + " файлов и папок. Выберите папку поменьше или попросите администратора повысить предел.";
+    if (auto size = between(text, "Project exceeds ", " MiB"))
+        return "Проект больше " + *size + " МБ. Выберите папку поменьше или попросите администратора повысить предел.";
     if (text == "Choose a folder outside the existing session folders") return "Выберите папку вне хранилища сеансов.";
     if (text == "Other users can replace this folder. Choose one that only you can change")
         return "Другие пользователи могут подменить эту папку. Выберите папку, которую можете изменять только вы.";

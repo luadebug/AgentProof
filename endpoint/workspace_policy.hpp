@@ -34,6 +34,7 @@ struct Policy {
         std::string revision;
         std::optional<bool> decision;
         nlohmann::json findings = nlohmann::json::array();
+        nlohmann::json detail = nlohmann::json::object();
     };
     struct Burst {
         std::string kind;
@@ -87,6 +88,12 @@ struct Policy {
     // Reviews the resulting bytes of a control file, read from INPUT positioned at its start,
     // and waits for the employee when the scanner finds something dangerous.
     int instructions(const std::string& rel, platform::Handle input);
+
+    // Charges BYTES of growth in REL. A full quota waits for the employee to raise it when it can be raised.
+    // ACCOUNTING is the quota's lock; it is released during the wait.
+    bool reserve(std::unique_lock<std::mutex>& accounting, std::uint64_t bytes, const std::string& rel);
+    // The quota to propose when BYTES more do not fit, or 0 when it cannot grow that far. Quota lock held.
+    std::uint64_t larger(std::uint64_t bytes) const;
 
     // Copies the original bytes of REL back over the private copy and corrects the quota.
     // Called with `mutex` held; takes the quota mutex itself.

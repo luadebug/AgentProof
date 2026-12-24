@@ -83,6 +83,18 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('payroll', text)
         self.assertNotIn('shop', text)
 
+    def test_model_traffic_events_leave_without_local_names(self):
+        self.export([event('hidden_text', 'removed', count=3),
+                     event('mcp_tool', 'hidden', tool='mcp__payroll__read', rules=['TOOL_POISONING', 'CISCO:MCP-1.2']),
+                     event('intervention', 'denied', kind='phrase', count=1, automatic=False, reviewer=1000),
+                     event('intervention', 'allowed', kind='space', count=1, automatic=False, reviewer=1000),
+                     event('config_finding', 'unreviewed', session='config', policy='config', scope='project',
+                           family='document', sha256='d' * 64, rules=['DOC_WHITE'], path='/home/me/shop/a.docx')])
+        self.assertEqual(self.verify()['outcomes']['mcp_tool.hidden'], 1)
+        text = self.bundle.read_text(encoding='utf-8')
+        self.assertNotIn('payroll', text)
+        self.assertNotIn('a.docx', text)
+
     def test_wrong_key_tamper_and_policy_mismatch(self):
         events = [event('git_push', 'denied'), event('session', 'failed')]
         self.export(events, '--expected-policy', 'c' * 64, ok=False)

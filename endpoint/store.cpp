@@ -1,5 +1,6 @@
 #include "store.hpp"
 #include <algorithm>
+#include <charconv>
 
 namespace store {
 using namespace state;
@@ -10,8 +11,35 @@ json report(const fs::path& home) {
     json earlier = json::array();
     for (auto folder = known.begin() + 1; folder != known.end(); ++folder)
         earlier.push_back({{"folder", folder->string()}, {"available", platform::private_directory(*folder)}});
-    return {{"folder", known.front().string()}, {"available", platform::private_directory(known.front())},
-            {"default", home.string()}, {"earlier", std::move(earlier)}};
+    const bool available = platform::private_directory(known.front());
+    std::optional<std::uint64_t> largest;
+    const auto size = policy(home, &largest).at("workspace_mib");
+    return {{"folder", known.front().string()}, {"available", available},
+            {"default", home.string()}, {"earlier", std::move(earlier)},
+            {"space", {{"size_mib", size}, {"largest_mib", largest ? json(*largest) : json(nullptr)},
+                       {"free_mib", available ? json(fs::space(known.front()).available >> 20) : json(nullptr)}}}};
+}
+
+json choice(const fs::path& home) {
+    const auto file = home / "storage.json";
+    return fs::exists(file) ? load(file) : json::object();
+}
+
+void resize(const fs::path& home, const std::string& text) {
+    std::uint64_t mib = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    require(error == std::errc{} && end == text.data() + text.size() && mib && mib <= 0x7fffffff,
+            "Expected a session size in MiB");
+    std::optional<std::uint64_t> largest;
+    policy(home, &largest);
+    require(!largest || mib <= *largest,
+            "The administrator allows at most " + std::to_string(largest.value_or(0)) + " MiB per session");
+    const auto free = fs::space(current(home)).available >> 20;
+    require(mib <= free, "Only " + std::to_string(free) + " MiB are free on the disk of the session folder");
+    auto value = choice(home);
+    if (!value.contains("folders")) value["folders"] = json::array({home.string()});
+    value["size_mib"] = mib;
+    save(home / "storage.json", value);
 }
 
 // The private directory inside the one the employee selected.
@@ -41,12 +69,16 @@ bool valid_id(const std::string& id) {
 
 std::vector<fs::path> folders(const fs::path& home) {
     std::vector<fs::path> known;
-    if (const auto file = home / "storage.json"; fs::exists(file)) {
-        const auto choice = load(file);
-        for (const auto& folder : choice.at("folders")) known.emplace_back(folder.get<std::string>());
-    }
+    const auto saved = choice(home);
+    if (saved.contains("folders"))
+        for (const auto& folder : saved.at("folders")) known.emplace_back(folder.get<std::string>());
     if (std::find(known.begin(), known.end(), home) == known.end()) known.push_back(home);
     return known;
+}
+
+std::optional<std::uint64_t> size(const fs::path& home) {
+    const auto saved = choice(home);
+    return saved.contains("size_mib") ? std::optional(saved.at("size_mib").get<std::uint64_t>()) : std::nullopt;
 }
 
 fs::path current(const fs::path& home) {
@@ -74,9 +106,13 @@ fs::path session(const fs::path& home, const std::string& id) {
 }
 
 json command(const fs::path& home, const Args& args) {
-    require(args.size() <= 2, "Expected storage [ABSOLUTE_FOLDER|default]");
-    if (args.size() == 2) {
-        Lock lock(home / "storage.lock", true);
+    require(args.size() <= 2 || (args.size() == 3 && args[1] == "size"),
+            "Expected storage [ABSOLUTE_FOLDER|default|size MIB]");
+    if (args.size() == 1) return report(home);
+    Lock lock(home / "storage.lock", true);
+    if (args.size() == 3) {
+        resize(home, args[2]);
+    } else {
         auto known = folders(home);
         const auto folder = prepare(home, known, args[1]);
         // Earlier folders stay on the list, so changing the place never hides a session or its events.
@@ -84,7 +120,9 @@ json command(const fs::path& home, const Args& args) {
         known.insert(known.begin(), folder);
         json paths = json::array();
         for (const auto& path : known) paths.push_back(path.string());
-        save(home / "storage.json", {{"folders", std::move(paths)}});
+        auto value = choice(home);
+        value["folders"] = std::move(paths);
+        save(home / "storage.json", value);
     }
     return report(home);
 }

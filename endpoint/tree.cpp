@@ -1,9 +1,23 @@
 #include "tree.hpp"
 
+#include <stdexcept>
+
 namespace tree {
 namespace {
 bool is_dir(const json& entry) { return entry.at("type") == "directory"; }
 } // namespace
+
+Limits::Limits(const json& policy)
+    : files(policy.at("project_files").get<std::uint64_t>()), bytes(policy.at("project_mib").get<std::uint64_t>() << 20) {}
+
+void Limits::entry(std::uint64_t count) const {
+    if (count >= files) throw std::runtime_error("Project exceeds " + std::to_string(files) + " entries");
+}
+
+void Limits::file(std::uint64_t& total, std::uint64_t size) const {
+    if (size > bytes - total) throw std::runtime_error("Project exceeds " + std::to_string(bytes >> 20) + " MiB");
+    total += size;
+}
 
 json changes(const json& baseline, const json& proposed) {
     const auto& before = baseline.at("entries");

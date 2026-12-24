@@ -3,6 +3,7 @@
 #include "platform.hpp"
 #include <filesystem>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,8 @@ std::string digest(const std::string& bytes);
 std::string now();
 json load(const fs::path& file);
 void save(const fs::path& file, const json& value);
-json policy(const fs::path& home);
+// The effective rules. LARGEST receives the size limit that a policy file sets for a session, if any does.
+json policy(const fs::path& home, std::optional<std::uint64_t>* largest = nullptr);
 void event(json& doc, const std::string& action, const std::string& outcome, const std::string& path = "",
            bool reviewed = false);
 json visible(json doc);

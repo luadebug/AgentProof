@@ -8,8 +8,7 @@
 
 namespace tree {
 namespace {
-constexpr std::uint64_t max_bytes = 128ull << 20;
-constexpr std::size_t max_entries = 10000, preview_bytes = 65536;
+constexpr std::size_t preview_bytes = 65536;
 [[noreturn]] void fail(const char* message) { throw std::runtime_error(message); }
 void current(bool ok) { if (!ok) fail("Project or proposal changed. A fresh review is required"); }
 bool directory(const json& info) { return info.at("type") == "directory"; }
@@ -96,12 +95,12 @@ std::string transfer(HANDLE input, std::uint64_t remaining, HANDLE output = INVA
     return hex(digest.data(), digest.size());
 }
 struct Scanner {
-    const json* policy; path destination;
-    json entries = json::object(); std::uint64_t remaining = max_bytes;
+    const json* policy; path destination; Limits limits;
+    json entries = json::object(); std::uint64_t total = 0;
     void walk(HANDLE dir, const json& parent, const std::string& prefix, HANDLE copy, int depth) {
         if (depth > 128) fail("Project directory nesting exceeds 128 levels");
         win::children(dir, [&](const std::wstring& name) {
-            if (entries.size() >= max_entries) fail("Project exceeds 10000 entries");
+            limits.entry(entries.size());
             const auto rel = prefix + win::utf8(name); relative(rel);
             const bool include = copy != INVALID_HANDLE_VALUE && (!policy || !agent::protected_path(rel, *policy));
             auto source = open(dir, win::utf8(name)); auto info = metadata(source);
@@ -116,7 +115,7 @@ struct Scanner {
                 walk(source, info, rel + '/', destination.value, depth + 1);
             } else {
                 const auto bytes = info.at("size").get<std::uint64_t>();
-                if (bytes > remaining) fail("Project exceeds 128 MiB"); remaining -= bytes;
+                limits.file(total, bytes);
                 if (include) {
                     ULARGE_INTEGER available{};
                     win::check(GetDiskFreeSpaceExW(this->destination.c_str(), &available, nullptr, nullptr), "Cannot determine available storage");
@@ -124,8 +123,8 @@ struct Scanner {
                     destination = win::child(copy, name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, FILE_NON_DIRECTORY_FILE);
                     win::check(destination.valid(), "Create workspace file");
                 }
+                // Not flushed: a copy damaged by a power loss no longer matches its digest and is never applied.
                 const auto digest = transfer(source, bytes, destination.value);
-                if (destination) win::check(FlushFileBuffers(destination), "Persist workspace copy");
                 current(metadata(source) == info); info["sha256"] = digest; entries[rel] = std::move(info);
             }
         });
@@ -177,7 +176,7 @@ void check_old(HANDLE file, const json& expected, bool moved) {
     const auto after = metadata(file); current(after == now);
 }
 }
-json snapshot(const path& root, const path& destination, bool, const json* policy) {
+json snapshot(const path& root, const path& destination, const json* policy) {
     auto source = win::root(root, GENERIC_READ | READ_CONTROL); auto info = metadata(source); win::Handle copy;
     if (!destination.empty()) {
         copy = win::root(destination, GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
@@ -187,7 +186,7 @@ json snapshot(const path& root, const path& destination, bool, const json* polic
         const bool outside = rel.empty() || *rel.begin() == "..";
         if (!outside || metadata(copy).at("id") == info.at("id")) fail("Workspace must be outside the project");
     }
-    Scanner scanner{policy, destination}; scanner.walk(source, info, "", copy.value, 0);
+    Scanner scanner{policy, destination, policy ? Limits(*policy) : Limits{}}; scanner.walk(source, info, "", copy.value, 0);
     current(metadata(win::root(root, GENERIC_READ | READ_CONTROL)) == info);
     return {{"root", info}, {"entries", std::move(scanner.entries)}};
 }

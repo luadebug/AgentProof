@@ -14,6 +14,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import control_scan as scanner
+import document_scan
 import quarantine as storage
 import locations
 import skill_scan
@@ -140,8 +141,11 @@ def examine(state, scope, root, source=None):
         raise ValueError('Рабочая копия вне хранилища AgentProof.')
     rules, approvals = settings(state)
     watched = set()
-    found = list(scanner.scan(root, source, scope, rules, watched=watched))
+    documents = [] if scope == 'project' else None
+    found = list(scanner.scan(root, source, scope, rules, watched=watched, documents=documents))
     skill_scan.check(state, found, lambda relative: source)
+    if documents:
+        found += document_scan.check(state, source, root, sorted(documents))
     return scope, root, source, approvals, found, watched
 
 
@@ -235,9 +239,14 @@ class Decisions:
             file = original
         if not hit['sha256']:
             raise ValueError('Нельзя подтвердить содержимое файла. Требуется ручная проверка.')
-        data = scanner.read_file(file)
+        document = hit['family'] == 'document'
+        data = scanner.read_file(file, document_scan.LARGEST if document else scanner.MAX_BYTES)
         if storage.sha(data) != hit['sha256']:
             raise ValueError('Файл изменился. Повторите проверку.')
+        if document and action == 'quarantine':
+            raise ValueError('Документ можно исключить из сеанса. Оригинал останется на месте.')
+        if document and action == 'view':
+            return {'text': visible('\n\n'.join(issue['excerpt'] for issue in hit['hits']))}
         if action == 'view':
             return {'text': visible(data.decode('utf-8', errors='replace'))}
         if action == 'trust':

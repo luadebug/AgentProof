@@ -63,7 +63,7 @@ def check(state, found, base, changed=None):
                     _fail(files, changed)
                 else:
                     ready.append((key, folder, files))
-            for (key, folder, files), hits in zip(ready, _run(python, Path(work), len(ready))):
+            for (key, folder, files), hits in zip(ready, replies(python, Path(work), len(ready), WORKER)):
                 if hits is None:
                     _fail(files, changed)
                     continue
@@ -152,12 +152,12 @@ def _fail(files, changed):
     _add(files[_whole(files, changed)][0], 'SCANNER', 1, '', _FAILED)
 
 
-def _run(python, work, count):
-    """The hits of every staged skill in order, None for one the engine did not get through."""
+def replies(python, work, count, worker):
+    """The hits of every item staged in WORK/skills in order, None for one the engine did not get through."""
     results = []
     while len(results) < count:
         started = False
-        for reply in _engine(python, work, count, len(results)):
+        for reply in _engine(python, work, count, len(results), worker):
             if reply.get('ready'):
                 started = True
             else:
@@ -169,7 +169,7 @@ def _run(python, work, count):
     return results
 
 
-def _engine(python, work, count, first):
+def _engine(python, work, count, first, worker):
     # Nothing of the employee's environment: a key of an online service there must not switch that service on.
     folder = Path(python).parent
     env = {'HOME': str(work), 'USERPROFILE': str(work), 'TMPDIR': str(work), 'TEMP': str(work), 'TMP': str(work),
@@ -177,7 +177,7 @@ def _engine(python, work, count, first):
            **{name: os.environ[name] for name in ('SYSTEMROOT', 'WINDIR') if name in os.environ}}
     try:
         process = subprocess.Popen(
-            [python, '-I', str(WORKER), 'scan', str(work / 'skills'), str(count), str(first)], cwd=work, env=env,
+            [python, '-I', str(worker), 'scan', str(work / 'skills'), str(count), str(first)], cwd=work, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
     except OSError:

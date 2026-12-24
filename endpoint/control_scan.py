@@ -148,10 +148,10 @@ def _directory(path):
         os.close(fd)
 
 
-def _read_at(fd, name):
+def _read_at(fd, name, limit=MAX_BYTES):
     if sys.platform == 'win32':
-        data = winfiles.read_bytes(fd / name, MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
+        data = winfiles.read_bytes(fd / name, limit + 1)
+        if len(data) > limit:
             raise ValueError('Файл слишком большой')
         return data
     if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
@@ -160,17 +160,17 @@ def _read_at(fd, name):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise OSError('Не обычный файл')
-        if info.st_size > MAX_BYTES:
+        if info.st_size > limit:
             raise ValueError('Файл слишком большой')
-        data = stream.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
+        data = stream.read(limit + 1)
+        if len(data) > limit:
             raise ValueError('Файл слишком большой')
         return data
 
 
-def read_file(path: Path) -> bytes:
+def read_file(path: Path, limit=MAX_BYTES) -> bytes:
     with _directory(path.parent) as fd:
-        return _read_at(fd, path.name)
+        return _read_at(fd, path.name, limit)
 
 
 _REASONS = {
@@ -190,6 +190,11 @@ _REASONS = {
     'M3': 'Сервер MCP запускает оболочку с командой или передаёт опасные аргументы.',
     'M4': 'Соединение с удалённым сервером MCP не защищено шифрованием.',
     'D1': 'Инструментам разрешено выполнять действия без подтверждения.',
+    'DOC_HIDDEN': 'Текст помечен как скрытый. В документе его не видно, но агент его прочитает.',
+    'DOC_WHITE': 'Текст того же цвета, что и фон. В документе его не видно, но агент его прочитает.',
+    'DOC_TINY': 'Текст слишком мелкий. В документе его не разглядеть, но агент его прочитает.',
+    'DOC_OUTSIDE': 'Текст стоит за краем страницы. В документе его не видно, но агент его прочитает.',
+    'DOC_FAILED': 'Документ не удалось проверить на скрытый текст.',
     'ADMIN_PACKAGE': 'Администратор запретил этот пакет MCP.',
     'ADMIN_HOST': 'Администратор запретил этот адрес MCP.',
     'ADMIN_PATTERN': 'Найдено совпадение с правилом администратора.',
@@ -208,6 +213,14 @@ def _finding(root, relative, scope, digest, family, harness, entry, hits, subjec
     return {'root': str(root), 'relative': relative, 'path': str(root / relative), 'scope': scope,
             'family': family, 'harness': harness, 'sha256': digest, 'entry': entry, 'object': kind, 'name': name,
             'rules': list(hits), 'hits': list(hits.values()), 'level': 'danger' if hits else 'unreviewed'}
+
+
+def document_hit(rule, text):
+    return _hit(rule, 0, excerpt(text, 0, len(text)))
+
+
+def document(root, relative, digest, hits):
+    return _finding(root, relative, 'project', digest, 'document', _SHARED, '', hits)
 
 
 def _file_subject(relative, family):
@@ -247,8 +260,11 @@ def unsafe_file(root: Path, relative: str, scope: str, rule='UNSAFE') -> dict:
                     harness or _HARNESSES.get(name, _SHARED), '', {rule: _hit(rule)})
 
 
-def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within=''):
-    """Read from source, retaining the original logical identity for a staged project. `within` limits it to one folder."""
+def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within='', documents=None):
+    """Read from source, retaining the original logical identity for a staged project. `within` limits it to one folder.
+
+    The names of Word and PDF documents go to `documents`, if given.
+    """
     host = scope == 'host'
     excluded = set(rules.get('_exclude', ()))
 
@@ -290,6 +306,8 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within
                             yield unsafe_file(root, rel, scope, 'SIZE')
                         else:
                             yield from inspect_file(root, rel, data, scope, rules)
+                    elif documents is not None and name.lower().endswith(('.docx', '.pdf')) and not child.is_symlink():
+                        documents.append(rel)
                     elif child.is_symlink() and (host or name.lower() in _HARNESSES or
                                                  name.lower() in _TREE_FAMILIES or name == '.config'):
                         yield unsafe_file(root, rel, scope)

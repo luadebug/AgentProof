@@ -33,6 +33,8 @@ OUTCOMES = {
     'review': {'selected', 'rejected'},
     'apply': {'committed'},
     'intervention': {'allowed', 'denied'},
+    'hidden_text': {'removed'},
+    'mcp_tool': {'hidden'},
     'config_finding': {'danger', 'unreviewed'},
     **{action: {action} for action in ('trust', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')},
 }
@@ -40,6 +42,8 @@ EXTRA = {
     'workspace.proposed': {'count', 'files'},
     'review.selected': {'selected', 'rejected'},
     'review.rejected': {'rejected'},
+    'hidden_text.removed': {'count'},
+    'mcp_tool.hidden': {'rules'},
 }
 FILE_KINDS = {'add', 'delete', 'replace', 'edit', 'truncate'}
 
@@ -95,19 +99,22 @@ def check_event(event, exporting):
     config = action in ('config_finding', 'trust', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')
     if action == 'intervention':
         extra = {'kind', 'count', 'automatic'}
-        require(event.get('kind') in ('delete', 'rewrite', 'instructions') and type(event.get('automatic')) is bool,
-                'invalid intervention')
+        require(event.get('kind') in ('delete', 'rewrite', 'instructions', 'space', 'phrase') and
+                type(event.get('automatic')) is bool, 'invalid intervention')
     if config or (action == 'intervention' and event['kind'] == 'instructions'):
         extra = extra | {'family', 'sha256', 'rules'}
-        require(event.get('family') in ('instructions', 'memory', 'skill', 'extension', 'tool', 'hook', 'mcp', 'subagent'),
-                'invalid family')
+        require(event.get('family') in ('instructions', 'memory', 'skill', 'extension', 'tool', 'hook', 'mcp', 'subagent',
+                                        'document'), 'invalid family')
         require(isinstance(event.get('sha256'), str) and re.fullmatch('[0-9a-f]{64}|', event['sha256']), 'invalid hash')
-        require(isinstance(event.get('rules'), list) and all(isinstance(rule, str) and re.fullmatch('[A-Z0-9_]+', rule)
-                for rule in event['rules']), 'invalid rules')
         if exporting:
             for local in ('root', 'entry', 'object', 'name'):
                 event.pop(local, None)
         extra = extra | {'scope'}
+    if 'rules' in extra:
+        require(isinstance(event.get('rules'), list) and all(isinstance(rule, str) and re.fullmatch('[A-Za-z0-9_:.-]{1,128}', rule)
+                for rule in event['rules']), 'invalid rules')
+    if action == 'mcp_tool' and exporting:
+        event.pop('tool', None)
     if config:
         require(event.get('scope') in ('project', 'host') and event['session'] == 'config' and
                 event['policy'] == 'config', 'invalid configuration scope')

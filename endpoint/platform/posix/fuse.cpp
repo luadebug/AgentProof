@@ -519,10 +519,10 @@ struct Fuse final : Policy {
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
-        std::lock_guard accounting(s.quota->mutex);
+        std::unique_lock accounting(s.quota->mutex);
         struct stat before{};
         const bool existed = ::fstatat(dir.fd, name.c_str(), &before, AT_SYMLINK_NOFOLLOW) == 0;
-        if (!existed && !s.quota->charge(entry_cost)) return -EDQUOT;
+        if (!existed && !s.reserve(accounting, entry_cost, rel)) return -EDQUOT;
         const int flags = fi->flags & passed & (control ? ~O_TRUNC : ~0);
         const int fd = ::openat(dir.fd, name.c_str(), flags | O_CREAT | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC,
                                 mode & 0777);
@@ -582,9 +582,9 @@ struct Fuse final : Policy {
             }
         }
         // Growth is reserved first and settled against the size the kernel reports afterwards.
-        std::lock_guard accounting(s.quota->mutex);
+        std::unique_lock accounting(s.quota->mutex);
         const auto reserved = end > old ? end - old : 0;
-        if (!s.quota->charge(reserved)) return -EDQUOT;
+        if (!s.reserve(accounting, reserved, path ? relative(path) : "")) return -EDQUOT;
         if (truncate && ::ftruncate(fd, 0)) {
             s.quota->release(reserved);
             return -errno;
@@ -638,9 +638,9 @@ struct Fuse final : Policy {
         s.truncating.erase(fd);
         if (size > 0 && size != before.st_size && s.interactive && configs::candidate(rel))
             if (int e = s.inspect_write(rel, fd, before.st_size, size, nullptr, 0, 0)) return -e;
-        std::lock_guard accounting(s.quota->mutex);
+        std::unique_lock accounting(s.quota->mutex);
         const auto old = static_cast<std::uint64_t>(before.st_size), next = static_cast<std::uint64_t>(size);
-        if (next > old && !s.quota->charge(next - old)) return -EDQUOT;
+        if (next > old && !s.reserve(accounting, next - old, rel)) return -EDQUOT;
         if (::ftruncate(fd, size)) {
             const int error = errno;
             if (next > old) s.quota->release(next - old);
@@ -715,8 +715,8 @@ struct Fuse final : Policy {
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
-        std::lock_guard accounting(s.quota->mutex);
-        if (!s.quota->charge(entry_cost)) return -EDQUOT;
+        std::unique_lock accounting(s.quota->mutex);
+        if (!s.reserve(accounting, entry_cost, rel)) return -EDQUOT;
         if (::mkdirat(dir.fd, name.c_str(), mode & 0777)) {
             const int error = errno;
             s.quota->release(entry_cost);
@@ -736,8 +736,8 @@ struct Fuse final : Policy {
         std::string name;
         if (int e = s.parent(relative(path), dir, name)) return e;
         const auto bytes = entry_cost + std::char_traits<char>::length(target);
-        std::lock_guard accounting(s.quota->mutex);
-        if (!s.quota->charge(bytes)) return -EDQUOT;
+        std::unique_lock accounting(s.quota->mutex);
+        if (!s.reserve(accounting, bytes, rel)) return -EDQUOT;
         if (::symlinkat(target, dir.fd, name.c_str())) {
             const int error = errno;
             s.quota->release(bytes);
@@ -945,11 +945,8 @@ Filesystem::Filesystem(const fs::path& backing, const fs::path& mountpoint, cons
     auto& fuse = *backend;
     impl = std::move(backend);
     fuse.interactive = false;
-#ifdef __APPLE__
-    // macOS needs a quota mount even without exclusions, unlike Linux's bounded tmpfs.
-    // In that case retain the unfiltered offline-copy semantics; reviewed Git edits are never applied.
+    // Without exclusions the mount only bounds the size of the copy; reviewed Git edits are never applied.
     fuse.plain = rules.at("exclude").empty();
-#endif
     fuse.rules = rules;
     fuse.quota = std::move(quota);
     fuse.serve(backing, backing, mountpoint);

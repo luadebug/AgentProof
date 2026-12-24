@@ -98,15 +98,6 @@ void enter_namespace() {
     check(mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr) == 0, "Private mounts");
 }
 
-// Only the detached worker mounts this. Its memory-backed workspace
-// disappears on exit, including when the process is killed during a run.
-void worker_mounts(const nlohmann::json& rules) {
-    enter_namespace();
-    const auto mib = rules.at("workspace_mib").get<std::uint64_t>();
-    const auto options = "size=" + std::to_string(mib) + "m,nr_inodes=" + std::to_string(mib * 64) + ",mode=0700";
-    check(mount("tmpfs", "memory", "tmpfs", MS_NOSUID | MS_NODEV, options.c_str()) == 0, "Bounded workspace");
-}
-
 string terminal() {
     const char* term = getenv("TERM");
     return term && *term && string(term).find_first_not_of(
@@ -252,32 +243,22 @@ nlohmann::json run(const Job& job, const std::function<void()>& ready) {
     const auto kit = tools::resolve(job.rules, job.original);
     const auto guard = bin() / "agentproof-guard";
     fs::current_path(job.directory);
-    fs::create_directory("memory");
-    fs::create_directory("staged");
-    const auto lower = job.directory / "lower";
-    const auto work = job.directory / "memory/work";
+    // The program works on the private copy itself, on the disk of the session folder. The mount bounds its size.
+    const auto work = job.directory / "lower";
     const auto staged = job.directory / "staged";
-    worker_mounts(job.rules);
-    fs::create_directory("memory/upper");
-    fs::create_directory("memory/scratch");
-    fs::create_directory("memory/work");
-    // The only permitted overlay is our own local snapshot plus a capped tmpfs.
-    bool overlay = mount("overlay", "memory/work", "overlay", MS_NODEV | MS_NOSUID,
-                         "lowerdir=lower,upperdir=memory/upper,workdir=memory/scratch,userxattr") == 0;
-    if (!overlay) tree::snapshot(lower, work);
+    const auto mountpoint = job.directory / "mnt";
+    fs::create_directory(staged);
+    fs::create_directory(mountpoint);
+    enter_namespace();
     if (fs::exists("cancel")) throw std::runtime_error("Session stopped");
-    if (job.rules.at("exclude").empty()) {
-        execute(command(job, guard, work, kit), job.rules, ready);
-    } else {
-        const auto mountpoint = job.directory / "mnt";
-        fs::create_directory(mountpoint);
+    {
         auto quota = std::make_shared<workspace::Quota>(job.rules.at("workspace_mib").get<std::uint64_t>() << 20);
-        workspace::Filesystem filtered(work, mountpoint, job.rules, quota);
+        workspace::Filesystem bounded(work, mountpoint, job.rules, quota);
         execute(command(job, guard, mountpoint, kit), job.rules, ready);
     }
     // bwrap reaps the PID namespace before returning. No agent holds a writable
     // handle to the staged files reviewed by the host.
-    tree::snapshot(work, staged, overlay);
+    tree::snapshot(work, staged);
     return tree::snapshot(staged, {});
 }
 

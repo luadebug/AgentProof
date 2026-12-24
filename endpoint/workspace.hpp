@@ -17,19 +17,22 @@ namespace workspace {
 struct Policy;
 
 struct Prompt {
-    std::string kind; // "delete", "rewrite" or "instructions"
+    std::string kind; // "delete", "rewrite", "instructions" or "space"
     std::vector<std::string> paths;
     std::size_t count;
     std::string revision;
     nlohmann::json findings;
+    nlohmann::json detail; // For "space": the size now and the proposed one.
 };
 
 // Bytes the agent may keep across its private copy and private home. Each file
 // counts its apparent size and every entry 4 KiB, so neither large nor many files escape.
 struct Quota {
-    explicit Quota(std::uint64_t limit) : limit(limit) {}
-    const std::uint64_t limit;
+    explicit Quota(std::uint64_t limit, std::uint64_t cap = UINT64_MAX) : limit(limit), cap(cap) {}
+    std::uint64_t limit;     // The employee may raise it during the session,
+    const std::uint64_t cap; // up to the administrator's maximum.
     std::uint64_t used = 0;
+    bool refused = false;    // The employee declined to raise it: do not ask again until the session resumes.
     std::mutex mutex; // Held by the caller of `charge` and `release`.
     bool charge(std::uint64_t bytes);
     void release(std::uint64_t bytes);

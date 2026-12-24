@@ -143,8 +143,10 @@ target("agentproof-endpoint")
     add_includedirs("endpoint", "endpoint/platform/" .. endpoint_platform)
     set_values("binaries", "libcrypto", "nlohmann_json")
     -- Copied beside the endpoint, which runs them from its own directory.
-    set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/bridge.py", "endpoint/inventory.py",
+    set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/outgoing.py", "endpoint/mcp_scan.py",
+               "endpoint/mcp_worker.py", "endpoint/bridge.py", "endpoint/inventory.py",
                "endpoint/configs.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
+               "endpoint/document_scan.py", "endpoint/pdf_worker.py",
                "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
                "endpoint/winipc.py", "endpoint/winfiles.py", "endpoint/winprocess.py", "endpoint/winquarantine.py",
                "integrations/omp/launch.py", "integrations/omp/system.md")
@@ -320,6 +322,10 @@ target("agentproof")
     add_tests("control_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/control_scan.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("skill_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/skill_scan.py", "-v"},
+        run_timeout = 60000 * scale})
+    add_tests("document_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/document_scan.py", "-v"},
+        run_timeout = 60000 * scale})
+    add_tests("outgoing-text", {program = "helper_python", runargs = {"-I", "endpoint/tests/outgoing_text.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "{bin}", "-v"},
         run_timeout = 240000 * scale})

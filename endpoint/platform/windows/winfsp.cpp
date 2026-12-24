@@ -161,8 +161,8 @@ struct WinFsp final : Policy {
             auto& s = self(fs); s.touch(); const auto rel = relpath(name);
             if (int e = s.guarded(s.key(rel))) return policy(e);
             if (int e = s.modify(s.key(rel))) return policy(e);
-            std::lock_guard guard(s.mutation); std::lock_guard accounting(s.quota->mutex);
-            if (!s.quota->charge(entry_cost)) return STATUS_DISK_FULL;
+            std::lock_guard guard(s.mutation); std::unique_lock accounting(s.quota->mutex);
+            if (!s.reserve(accounting, entry_cost, s.key(rel))) return STATUS_DISK_FULL;
             auto c = std::make_unique<OpenFile>(); c->rel = rel; c->created = true;
             c->file = s.open(rel, GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL, FILE_CREATE, options & FILE_DIRECTORY_FILE);
             if (!c->file) { s.quota->release(entry_cost); return error(); }
@@ -235,8 +235,8 @@ struct WinFsp final : Policy {
                 if (c.created && !old) { win::remove(c.file); std::lock_guard accounting(s.quota->mutex); s.quota->release(entry_cost); c.file.reset(); }
                 return policy(e);
             }
-            std::lock_guard accounting(s.quota->mutex); const auto reserve = next > old ? next - old : 0;
-            if (!s.quota->charge(reserve)) return STATUS_DISK_FULL;
+            std::unique_lock accounting(s.quota->mutex); const auto reserve = next > old ? next - old : 0;
+            if (!s.reserve(accounting, reserve, s.key(c.rel))) return STATUS_DISK_FULL;
             if (truncate) win::resize(c.file, 0);
             win::position(c.file, offset);
             const auto success = WriteFile(c.file, buffer, length, count, nullptr); const auto failure = GetLastError();
@@ -269,8 +269,8 @@ struct WinFsp final : Policy {
             if (allocation && length >= old) return info(c.file, out);
             if (!length && s.interactive && configs::candidate(c.rel)) { c.truncate = true; return info(c.file, out); }
             if (length) if (const int e = s.inspect(c, old, length, nullptr, 0, 0)) return policy(e);
-            std::lock_guard accounting(s.quota->mutex); const auto reserve = length > old ? length - old : 0;
-            if (!s.quota->charge(reserve)) return STATUS_DISK_FULL;
+            std::unique_lock accounting(s.quota->mutex); const auto reserve = length > old ? length - old : 0;
+            if (!s.reserve(accounting, reserve, s.key(c.rel))) return STATUS_DISK_FULL;
             try { win::resize(c.file, length); } catch (...) { s.quota->release(reserve); throw; }
             if (length < old) s.quota->release(old - length); c.truncate = false; return info(c.file, out);
         });

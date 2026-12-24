@@ -17,6 +17,9 @@ constexpr auto quiet = 2s;
 constexpr auto window = 10s;
 constexpr std::size_t threshold = 20;
 constexpr std::size_t sample = 20;
+constexpr std::uint64_t mib = 1ull << 20;
+// The disk of the session folder never fills up completely because of one session.
+constexpr std::uint64_t spare = 256 * mib;
 } // namespace
 
 bool Quota::charge(std::uint64_t bytes) {
@@ -130,6 +133,49 @@ int Policy::instructions(const std::string& rel, platform::Handle input) {
     }
 }
 
+std::uint64_t Policy::larger(std::uint64_t bytes) const {
+    std::error_code error;
+    const auto disk = std::filesystem::space(storage, error);
+    if (error || disk.available <= spare) return 0;
+    const auto most = std::min(quota->cap, quota->used + (disk.available - spare)) / mib * mib;
+    const auto needed = (quota->used + bytes + mib - 1) / mib * mib;
+    return most < needed || most <= quota->limit ? 0 : std::min(most, std::max(quota->limit * 2, needed));
+}
+
+bool Policy::reserve(std::unique_lock<std::mutex>& accounting, std::uint64_t bytes, const std::string& rel) {
+    for (;;) {
+        if (quota->charge(bytes)) return true;
+        const auto size = interactive && !quota->refused ? larger(bytes) : 0;
+        json detail{{"size_mib", quota->limit / mib}, {"next_mib", size / mib}};
+        // Everyone else takes the policy lock first and the quota lock second.
+        accounting.unlock();
+        if (!size) {
+            deny("space", rel);
+            accounting.lock();
+            return false;
+        }
+        bool allowed = false;
+        {
+            std::unique_lock lock(mutex);
+            if (closed || pending) {
+                changed.wait(lock, [&] { return closed || !pending; });
+                allowed = !closed; // The answer to the other question may have made room.
+            } else {
+                auto mine = pending = std::make_shared<Pending>();
+                mine->kind = "space";
+                mine->revision = state::random_id();
+                mine->paths.push_back(plain ? "~/" + rel : rel);
+                mine->count = 1;
+                mine->detail = std::move(detail);
+                changed.wait(lock, [&] { return closed || mine->decision.has_value(); });
+                allowed = mine->decision.value_or(false);
+            }
+        }
+        accounting.lock();
+        if (!allowed) return false;
+    }
+}
+
 int Policy::destroy(const std::string& rel) {
     std::unique_lock lock(mutex);
     if (!originals.contains(rel)) return 0;
@@ -177,7 +223,7 @@ std::optional<Prompt> Filesystem::prompt() {
     std::lock_guard lock(impl->mutex);
     if (!impl->pending || impl->pending->decision) return std::nullopt;
     const auto& p = *impl->pending;
-    return Prompt{p.kind, p.paths, p.count, p.revision, p.findings};
+    return Prompt{p.kind, p.paths, p.count, p.revision, p.findings, p.detail};
 }
 
 bool Filesystem::decide(const std::string& revision, bool allow) {
@@ -194,6 +240,12 @@ bool Filesystem::decide(const std::string& revision, bool allow) {
                 event[key] = hit.at(key);
             impl->events.push_back(std::move(event));
         }
+    } else if (p->kind == "space") {
+        std::lock_guard accounting(impl->quota->mutex);
+        if (allow) impl->quota->limit = std::max(impl->quota->limit, p->detail.at("next_mib").get<std::uint64_t>() * mib);
+        else impl->quota->refused = true;
+        impl->events.push_back({{"action", "intervention"}, {"outcome", allow ? "allowed" : "denied"}, {"kind", p->kind},
+                                {"count", 1}, {"path", p->paths.front()}, {"automatic", false}});
     } else {
         impl->burst = Policy::Burst{p->kind, allow, p->count, p->paths.front(), Clock::now(), false};
     }

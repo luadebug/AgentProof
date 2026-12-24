@@ -26,11 +26,24 @@ bool active(const fs::path& dir) {
 void record(json& doc, const json& events) {
     for (const auto& e : events) {
         const bool decided = e.at("action") == "intervention" && !e.value("automatic", true);
-        event(doc, e.at("action"), e.at("outcome"), e.at("path"), decided);
+        event(doc, e.at("action"), e.at("outcome"), e.value("path", ""), decided);
         auto& last = doc["history"].back();
-        for (const char* key : {"count", "kind", "automatic", "scope", "root", "entry", "family", "sha256", "rules"})
+        for (const char* key : {"count", "kind", "automatic", "scope", "root", "entry", "family", "sha256", "rules", "tool"})
             if (e.contains(key)) last[key] = e.at(key);
+        // The desktop tells the employee why the agent does not have it.
+        if (e.at("action") == "mcp_tool")
+            doc["hidden_tools"].push_back({{"tool", e.at("tool")}, {"reasons", e.at("reasons")}});
     }
+}
+
+// What the broker logged. DOC keeps how far that was read, so a resumed session does not repeat it.
+bool record_broker(const fs::path& dir, json& doc) {
+    auto offset = doc.value("broker_events", std::uint64_t{0});
+    const auto events = agent::logged(dir, offset);
+    if (events.empty()) return false;
+    record(doc, events);
+    doc["broker_events"] = offset;
+    return true;
 }
 
 // Seal the private workspace as an ordinary review proposal.
@@ -119,7 +132,8 @@ json attach(const fs::path& home, const fs::path& dir) {
     require(doc.value("interactive", false) && (doc["state"] == "starting" || doc["state"] == "paused"),
             "Session cannot be resumed");
     const bool resumed = doc["state"] == "paused";
-    auto rules = policy(home);
+    std::optional<std::uint64_t> largest;
+    auto rules = policy(home, &largest);
     configs::resume(dir, doc, rules);
     doc["excluded"] = rules.at("exclude");
     doc["policy"] = rules["version"];
@@ -135,6 +149,10 @@ json attach(const fs::path& home, const fs::path& dir) {
         outcome = "review";
         message = "Session time limit reached";
     }
+    // A session that was given more space keeps it, within what the administrator allows now.
+    auto size = std::max(rules.at("workspace_mib").get<std::uint64_t>(), doc.value("workspace_mib", std::uint64_t{0}));
+    if (largest) size = std::min(size, *largest);
+    const auto quota = std::make_shared<workspace::Quota>(size << 20, largest ? *largest << 20 : UINT64_MAX);
     json pending_events = json::array();
     {
         std::optional<agent::Connection> connection;
@@ -146,7 +164,6 @@ json attach(const fs::path& home, const fs::path& dir) {
             if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
             isolation::private_mounts();
             const auto baseline = load(dir / "baseline.json");
-            auto quota = std::make_shared<workspace::Quota>(rules.at("workspace_mib").get<std::uint64_t>() << 20);
             filesystem.emplace(dir / "workspace", doc.at("project").get<string>(), baseline.at("entries"), dir / "mnt",
                                rules.at("delete") == "employee", rules, quota);
             fs::create_directory(dir / "home-mnt");
@@ -221,7 +238,8 @@ json attach(const fs::path& home, const fs::path& dir) {
                     const auto decision = load(dir / "decision");
                     const auto& revision = decision.at("revision").get_ref<const string&>();
                     const bool allow = decision.at("allow").get<bool>();
-                    if (!filesystem->decide(revision, allow)) private_home->decide(revision, allow);
+                    if (!filesystem->decide(revision, allow) && !private_home->decide(revision, allow) && connection)
+                        connection->answer(revision, allow, decision.at("always").get<bool>());
                 } catch (const std::exception&) {
                 }
                 fs::remove(dir / "decision");
@@ -230,7 +248,17 @@ json attach(const fs::path& home, const fs::path& dir) {
             auto prompt = filesystem->prompt();
             auto home_prompt = private_home->prompt();
             if (!prompt || (home_prompt && shown == home_prompt->revision)) prompt = std::move(home_prompt);
-            if (prompt) {
+            const auto question = connection && !prompt ? connection->question() : json();
+            if (!question.is_null()) {
+                if (shown != question.at("revision").get<string>()) {
+                    shown = question.at("revision").get<string>();
+                    doc["state"] = "intervention";
+                    doc["intervention"] = {{"kind", "phrase"}, {"paths", json::array()}, {"count", 1},
+                                           {"findings", json::array()}};
+                    doc["intervention"].update(question);
+                    dirty = true;
+                }
+            } else if (prompt) {
                 if (shown != prompt->revision || shown_count != prompt->count) {
                     shown = prompt->revision;
                     shown_count = prompt->count;
@@ -238,6 +266,7 @@ json attach(const fs::path& home, const fs::path& dir) {
                     doc["intervention"] = {{"kind", prompt->kind}, {"paths", prompt->paths},
                                            {"count", prompt->count}, {"revision", prompt->revision},
                                            {"findings", std::move(prompt->findings)}};
+                    doc["intervention"].update(prompt->detail);
                     dirty = true;
                 }
             } else if (doc["state"] == "intervention") {
@@ -252,6 +281,12 @@ json attach(const fs::path& home, const fs::path& dir) {
                     record(doc, events);
                     dirty = true;
                 }
+            }
+            if (connection && record_broker(dir, doc)) dirty = true;
+            if (std::lock_guard accounting(quota->mutex); quota->limit >> 20 != size) {
+                size = quota->limit >> 20;
+                doc["workspace_mib"] = size;
+                dirty = true;
             }
             if (dirty) save(file, doc);
         }
@@ -271,6 +306,7 @@ json attach(const fs::path& home, const fs::path& dir) {
         }
     }
     record(doc, pending_events);
+    record_broker(dir, doc);
     doc.erase("intervention");
     try {
         if (outcome == "review") {
@@ -339,13 +375,16 @@ json stop(const fs::path& dir) {
 }
 
 json intervene(const fs::path& dir, const Args& args) {
-    require(args.size() == 4 && (args[3] == "allow" || args[3] == "deny"), "Expected intervene ID REVISION allow|deny");
+    // `always` allows this text and everything like it until the session ends.
+    require(args.size() == 4 && (args[3] == "allow" || args[3] == "deny" || args[3] == "always"),
+            "Expected intervene ID REVISION allow|deny|always");
     const auto file = dir / "session.json";
     json doc = load(file);
     require(doc["state"] == "intervention" && doc.at("intervention").at("revision") == args[2],
             "Stale intervention revision");
+    require(args[3] != "always" || doc.at("intervention").at("kind") == "phrase", "This decision is made every time");
     require(active(dir), "Agent session is not running");
-    save(dir / "decision", {{"revision", args[2]}, {"allow", args[3] == "allow"}});
+    save(dir / "decision", {{"revision", args[2]}, {"allow", args[3] != "deny"}, {"always", args[3] == "always"}});
     for (int i = 0; i < 200; ++i) {
         std::this_thread::sleep_for(25ms);
         doc = load(file);

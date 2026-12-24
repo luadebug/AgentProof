@@ -72,12 +72,14 @@ json load(const fs::path& file) {
 
 void save(const fs::path& file, const json& value) { platform::save_file(file, value.dump()); }
 
-json policy(const fs::path& home) {
+json policy(const fs::path& home, std::optional<std::uint64_t>* largest) {
+    bool sized = false;
     json result{{"edit", "employee"}, {"delete", "employee"}, {"device", "deny"},
                 {"git", "deny"}, {"inference", "employee"}, {"backend", "native"},
                 {"git_history", true}, {"exclude", json::array()}, {"tools", json::array()},
                 {"cpu_percent", 200u}, {"memory_mib", 4096u}, {"tasks", 256u},
-                {"workspace_mib", 2048u}, {"idle_seconds", 600u}, {"runtime_seconds", 3600u},
+                {"project_files", 100000u}, {"project_mib", 2048u},
+                {"workspace_mib", 4096u}, {"idle_seconds", 600u}, {"runtime_seconds", 3600u},
                 {"retention_seconds", 7u * 24 * 3600}};
     const Args levels{"employee", "admin", "deny"};
     for (const auto& file : {platform::system_config() / "policy.json", home / "policy.json"}) {
@@ -91,6 +93,7 @@ json policy(const fs::path& home) {
                 require(rule.is_number_unsigned() && rule > 0 && rule <= 0x7fffffff,
                         "Invalid positive limit: " + operation);
                 if (file != home / "policy.json" || rule < effective) effective = rule;
+                sized |= operation == "workspace_mib";
             } else if (operation == "backend") {
                 require(rule == "vm" || rule == "native", "Expected vm or native backend");
                 if (rule == "vm") effective = rule;
@@ -129,6 +132,10 @@ json policy(const fs::path& home) {
         }
     }
     result["version"] = digest(result.dump());
+    auto& size = result.at("workspace_mib");
+    if (largest && sized) *largest = size.get<std::uint64_t>();
+    // The employee's own size is a setting, not a rule: changing it leaves pending reviews valid.
+    if (const auto chosen = store::size(home)) size = sized ? std::min(*chosen, size.get<std::uint64_t>()) : *chosen;
     return result;
 }
 
@@ -243,7 +250,8 @@ void discard_data(const fs::path& dir) {
                              "runtime"})
         fs::remove_all(dir / name);
     for (const char* name : {"seal.json", "baseline.json", "job.json", "launch.json", "profile.json", "passwd",
-                             "decision", "finish", "api", "api.offline", "cancel"}) {
+                             "decision", "finish", "api", "api.offline", "api.question", "api.answer", "api.events",
+                             "api.decisions", "cancel"}) {
         fs::remove(dir / name);
         fs::remove(dir / (std::string(name) + ".new"));
     }

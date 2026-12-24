@@ -47,6 +47,8 @@ def configure(agent, model, url='http://127.0.0.1:18471/v1', token='none'):
     (agent / 'config.yml').write_text(json.dumps({
         'models': {'offline': True}, 'personality': 'none', 'retry': {'enabled': False, 'modelFallback': False},
         'startup': {'quiet': True, 'setupWizard': False}, 'async': {'widgets': False}, 'tui': {'motion': 'reduced'},
+        # MCP tools go to the model as definitions, where the broker checks them, not as text of the system prompt.
+        'tools': {'commands': False}, 'dev': {'autoqa': False},
     }))
     (agent / 'models.yml').write_text(json.dumps({'providers': {'protected': {
         'api': 'openai-completions', 'type': 'llama.cpp', 'baseUrl': url, 'apiKey': token,
