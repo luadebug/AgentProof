@@ -1011,6 +1011,9 @@ private:
 };
 
 void Window::updateConfigs(Json result) {
+    // Most checks find nothing new. Drawing the page again could take a button from under the pointer.
+    if (findings == result.at("findings") && quarantine == result.at("quarantine") &&
+        baseline == result.at("baseline")) return;
     findings = std::move(result.at("findings"));
     quarantine = std::move(result.at("quarantine"));
     baseline = std::move(result.at("baseline"));
@@ -1033,7 +1036,7 @@ void Window::pollConfigs() {
                                                               hit.at("id")) != result.at("new").end())
                         newHost.push_back(hit);
                 }
-                hostChecked = true;
+                if (!std::exchange(hostChecked, true) || !scanFailure.empty()) dirty = true;
                 scanFailure.clear();
                 updateConfigs(std::move(result));
                 notice();

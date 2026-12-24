@@ -20,7 +20,8 @@ import skill_reasons
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / 'skill_worker.py'
-SETTINGS = HERE / 'skill-scanner.json'  # written by the build: the interpreter and the version of the rules
+# Written by the build: the interpreter, as a full path or from this folder, and the version of the rules.
+SETTINGS = HERE / 'skill-scanner.json'
 LIMIT = 180  # seconds for the engine to start, and for each skill
 
 _FAILED = 'Сканер навыков Cisco не смог проверить этот навык. Без проверки он считается опасным.'
@@ -36,7 +37,7 @@ def check(state, found, base, changed=None):
         return
     try:
         settings = json.loads(SETTINGS.read_bytes())
-        python, version = str(settings['python']), str(settings['version'])
+        python, version = str(HERE / settings['python']), str(settings['version'])
     except (OSError, ValueError, KeyError, TypeError):
         for files in skills.values():
             _fail(files, changed)

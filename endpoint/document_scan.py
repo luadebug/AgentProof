@@ -78,7 +78,7 @@ def _drawn(work, count):
     if not count:
         return []
     try:
-        python = str(json.loads(skill_scan.SETTINGS.read_bytes())['python'])
+        python = str(skill_scan.HERE / json.loads(skill_scan.SETTINGS.read_bytes())['python'])
     except (OSError, ValueError, KeyError, TypeError):
         return [None] * count
     # Drawing takes most of the time, about 20 ms for a page, so the files are dealt out to several engines.

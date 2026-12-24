@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import types
 
 REFUSED = ('subprocess.Popen', '_winapi.CreateProcess', 'socket.connect', 'socket.getaddrinfo', 'socket.sendto',
            'os.system', 'os.exec', 'os.posix_spawn', 'os.startfile')
@@ -29,6 +30,8 @@ async def rules(analyzer, tool):
 
 
 async def scan(tools):
+    # The scanner loads its client of online models even for the local rules. Without it a check takes half the time.
+    sys.modules['litellm'] = types.SimpleNamespace(acompletion=None)
     from mcpscanner.core.analyzers.yara_analyzer import YaraAnalyzer
     analyzer = YaraAnalyzer()
     found = []

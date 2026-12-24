@@ -54,7 +54,7 @@ def check(tools, waiting):
 def _run(tools, waiting):
     failed = [None] * len(tools)
     try:
-        python = str(json.loads(SETTINGS.read_bytes())['python'])
+        python = str(HERE / json.loads(SETTINGS.read_bytes())['python'])
     except (OSError, ValueError, KeyError, TypeError):
         return failed
     with tempfile.TemporaryDirectory(prefix='agentproof-mcp-', ignore_cleanup_errors=True) as work:
