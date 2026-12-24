@@ -285,6 +285,8 @@ class Recorder:
         codes = [self.x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ([modifier] if modifier else []) + [name]]
         for code in codes:
             xtest.fake_input(self.x, X.KeyPress, code)
+        self.x.sync()
+        time.sleep(0.08 if modifier else 0)         # AUI asks which modifiers are down when it handles the key
         for code in reversed(codes):
             xtest.fake_input(self.x, X.KeyRelease, code)
         self.x.sync()

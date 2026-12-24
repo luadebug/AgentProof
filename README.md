@@ -715,6 +715,21 @@ pixi run --locked env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u DISPLAY \
   --start-server 'systemctl --user start agentproof-qwen.service'
 ```
 
+### Record the walkthrough video
+
+`docs/media/walkthrough.py` records a video that presses every button of the Linux desktop and explains
+it in Russian captions. The chapters are in `docs/media/walkthrough_chapters.py`. Name one or more
+chapters to record them, then join all of them into `walkthrough.mp4`:
+
+```sh
+pixi run --locked python docs/media/walkthrough.py work/walkthrough 01-start
+pixi run --locked python docs/media/walkthrough.py work/walkthrough --join
+```
+
+The recorder finds buttons by reading the screen, so it needs `rus.traineddata` for Tesseract in
+`TESSDATA_PREFIX`. Each chapter also gives a GIF. Chapters 09 to 12 show omp with a real model: they
+enlarge and caption the GIFs in `docs/media`, so they need no model server.
+
 ### Record a Windows or macOS guest
 
 The recorder can also drive a QEMU guest. It clicks, types and takes the picture through the QEMU
