@@ -293,6 +293,8 @@ if has_config("desktop") then
         if is_plat("linux") then
             add_values("binaries", "fontconfig", "dbus")
             add_syslinks("pthread")
+            -- The tests above draw into a stub window; this one uses the renderer of a native window.
+            add_files("third_party/aui/aui.views/tests/linux/SoftwareRenderingContextTest.cpp")
         elseif is_plat("macosx") then
             add_frameworks("CoreServices")
             -- The tests above draw into a stub window; this one draws into a native window.
