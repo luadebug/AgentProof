@@ -89,6 +89,14 @@ void spawn_process(pid_t& pid, Args args, const Args& env, const std::function<v
 }
 }
 
+fs::path omp() {
+    const auto file = bin() / "vm/omp";
+    if (!platform::executable_file(file))
+        throw Unavailable("Disposable VM unavailable: omp for the guest is missing",
+                          "Rebuild AgentProof: xmake build agentproof-vm-image");
+    return file;
+}
+
 void preflight(const json& rules) {
     (void)rules;
     // Every protected session on macOS is the Virtualization.framework guest; there is no fallback

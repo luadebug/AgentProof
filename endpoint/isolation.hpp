@@ -28,6 +28,10 @@ std::chrono::seconds setup_timeout();
 // virtiofsd and a readable kernel image. Elsewhere the VM tier is unavailable.
 void preflight(const nlohmann::json& rules);
 
+// The omp that sessions run. Linux and Windows: the employee's own, from PATH. macOS: the Linux build that
+// comes with the guest, because the employee's cannot run there.
+std::filesystem::path omp();
+
 // Paths every sandbox builds for itself; an administrator cannot lend them as tool directories.
 bool reserved(const std::filesystem::path& path);
 // The search path every sandbox ends with, after the lent tool directories.

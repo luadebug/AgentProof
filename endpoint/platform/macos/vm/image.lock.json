@@ -5,6 +5,12 @@
   "sha256": "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53",
   "size": 3722961
  },
+ "omp": {
+  "version": "19.8.12",
+  "url": "https://github.com/can1357/oh-my-pi/releases/download/v19.8.12/omp-linux-musl-x64",
+  "sha256": "384eac2f0ad614ed4f90b36657d135e9edd183a62feedc970fb2831a178b5f22",
+  "size": 373935696
+ },
  "runtime": [
   {
    "name": "bash",
@@ -79,6 +85,14 @@
    "size": 22828
   },
   {
+   "name": "libgcc",
+   "version": "15.2.0-r9",
+   "repo": "main",
+   "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libgcc-15.2.0-r9.apk",
+   "sha256": "fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16",
+   "size": 80348
+  },
+  {
    "name": "libidn2",
    "version": "2.3.8-r0",
    "repo": "main",
@@ -117,6 +131,14 @@
    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libssl3-3.5.10-r0.apk",
    "sha256": "6a470f7a398d115425f2e0393408f5e13e6eba2eebb11091f488e51c91e5d5da",
    "size": 383412
+  },
+  {
+   "name": "libstdc++",
+   "version": "15.2.0-r9",
+   "repo": "main",
+   "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libstdc++-15.2.0-r9.apk",
+   "sha256": "f4929ec367086be137ccf13149faae1675e3a6d5affaa9ed3bb21d8202c3f37f",
+   "size": 961412
   },
   {
    "name": "libunistring",

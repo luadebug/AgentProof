@@ -68,7 +68,7 @@ json create(const fs::path& home, const Args& args) {
         require(fs::path(args[3]).is_absolute() && platform::executable_file(args[3]), "Executable unavailable");
         executable = fs::canonical(args[3]);
     } else {
-        executable = platform::find_executable("omp");
+        executable = isolation::omp();
     }
     // Refuse before anything is copied: the host must run the tier, and the tools must be safe to lend.
     isolation::preflight(rules);

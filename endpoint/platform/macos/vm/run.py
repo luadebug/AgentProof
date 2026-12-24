@@ -14,6 +14,7 @@ the handshake, exactly like the guard's job mode expects. When the host cannot r
 session does not start: there is no fallback to a weaker tier. `--check` prints why as JSON, with
 the command that fixes the host when one exists.
 """
+import ctypes
 import fcntl
 import json
 import math
@@ -97,7 +98,9 @@ def guest_executable(host, boot):
         target.unlink()
     data = Path(host).read_bytes()[:4] if os.path.isfile(host) else b''
     if data == b'\x7fELF':
-        shutil.copyfile(host, target)
+        # APFS clones the file, which takes no time and no space. Another volume gets a real copy.
+        if ctypes.CDLL(None).clonefile(os.fsencode(host), os.fsencode(target), 0):
+            shutil.copyfile(host, target)
     else:
         target.write_text('#!/bin/sh\nexec ' + shlex.quote(host) + ' "$@"\n')
     os.chmod(target, 0o755)

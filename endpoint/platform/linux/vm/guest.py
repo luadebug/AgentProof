@@ -345,6 +345,8 @@ def agent(config, console, ctl):
         os.chdir('/work')
         env = {'PATH': config['path'], 'HOME': '/home/agent', 'USER': 'agent', 'LANG': 'C.UTF-8',
                'TERM': config['term'], 'COLORTERM': 'truecolor',
+               # omp unpacks 170 MB on its first start. In the home every block would go to the host.
+               'PI_NATIVES_DIR': '/tmp/omp-natives',
                # No Git transport, not even file://; the guest has no network device.
                'GIT_ALLOW_PROTOCOL': '', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
                'GIT_CONFIG_NOSYSTEM': '1'}

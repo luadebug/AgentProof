@@ -96,8 +96,10 @@ authorization type. A changed address never receives the old key.
 
 ## Step 3. Install AgentProof on the laptop
 
-Use an ordinary account on an x86-64 machine. Install [omp](https://github.com/can1357/oh-my-pi) for
-that account, [Pixi](https://pixi.sh) 0.85 or newer, and what the system needs:
+Use an ordinary account on an x86-64 machine. Install [Pixi](https://pixi.sh) 0.85 or newer and what the
+system needs. On Linux and Windows, also install [omp](https://github.com/can1357/oh-my-pi) for that
+account. On macOS, sessions run in a Linux machine, so the build downloads its own pinned Linux omp
+(374 MB) and the Mac needs none:
 
 | System | Install first |
 | --- | --- |
@@ -132,6 +134,7 @@ registers a task that grants it again after each start of the computer.
 | Project copy | FUSE | WinFsp, on a drive letter of its own while the program runs | FUSE-T, shared into the machine |
 | CPU, memory and process limits | systemd scope (cgroup v2) | job object | size of the machine, cgroup v2 and `RLIMIT_NPROC` inside it |
 | Policy `"backend": "vm"` | QEMU/KVM | refused | every session already runs this way |
+| omp | the employee's own, from `PATH` | the employee's own, from `PATH` | the Linux build pinned in `endpoint/platform/macos/vm/image.lock.json` |
 | Agent's shell and tools | the laptop's `/usr` | the laptop's Windows and `C:\Program Files` | Alpine Linux in the machine, not the Mac's own tools |
 
 The review, the policy, the interventions and the event log are the same everywhere.
@@ -487,7 +490,7 @@ creates a project of 1 000 files and shows a deletion and an edit being stopped 
 | Command | What it covers |
 | --- | --- |
 | `pixi run test` | controller, policy and review; the broker; a real shell as the agent against every control in [docs/security.md](docs/security.md); the headless desktop UI tests (screenshots in `build/xmake/reports/`) |
-| `pixi run test-e2e` | real omp with a scripted model in the Terraform sandbox: the deletion is stopped and every original file is compared by hash |
+| `pixi run test-e2e` | real omp with a scripted model in the Terraform sandbox: the deletion is stopped and every original file is compared by hash. On macOS `pixi run test` includes this check with a small temporary project |
 | `pixi run --manifest-path qwen-server/pixi.toml --locked test` | the model server guard and limits, and the LAN gateway through a real Caddy, on the CPU with fakes |
 
 Destructive tests run only in `build/sandbox`, which `pixi run sandbox` creates with Terraform and
@@ -570,6 +573,7 @@ piece. When AgentProof knows the fix, the answer carries it as `fix`, and the wi
 | WinFsp (Windows) | `Sandbox unavailable: WinFsp is not installed` | `winget install -e --id WinFsp.WinFsp` |
 | A free drive letter (Windows) | `Sandbox unavailable: no drive letter is free for the project copy` | none; finish a session or disconnect a network drive |
 | FUSE-T (macOS) | `Sandbox unavailable: FUSE-T is not installed` | none; install it from its site |
+| omp for the guest (macOS) | `Disposable VM unavailable: omp for the guest is missing` | `xmake build agentproof-vm-image` |
 
 Run `/usr/bin/python3 -I build/xmake/bin/vm/run.py --check` to see the VM tier's check on its own.
 
@@ -673,9 +677,9 @@ you record:
 
 - Start QEMU with `-qmp unix:/path/to/qmp.sock,server=on,wait=off` and a USB tablet. Set the guest
   display to 1920x1080.
-- Build this checkout in the guest at `--guest-root`. Install omp and Python 3 there, and pass
-  `--guest-python` if Python is not in its default place. The connection (`office` here) must be
-  saved in the guest.
+- Build this checkout in the guest at `--guest-root`. Install Python 3 there, and on Windows
+  omp. Pass `--guest-python` if Python is not in its default place. The connection (`office` here) must
+  be saved in the guest.
 - Run `pixi run sandbox` on the host and copy `build/sandbox` to the same place in the guest checkout.
   Copy it again before each recording, because approved changes reach the project. On Windows, also
   run `git -C build/sandbox/app config core.filemode false`.

@@ -65,7 +65,7 @@ int main(void) {
     if (mkdir("/original", 0755) == 0 &&
         mount("original", "/original", "virtiofs", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0)
         rmdir("/original");
-    need(mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777") == 0, "/tmp");
+    need(mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=512m,mode=1777") == 0, "/tmp");
     need(mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=1m,mode=0755") == 0, "/run");
     char* argv[] = {"python3", "-I", "/boot/guest.py", NULL};
     char* envp[] = {"PATH=/usr/bin", NULL};

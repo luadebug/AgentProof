@@ -222,6 +222,8 @@ void execute(const std::vector<std::string>& args, const nlohmann::json& rules, 
 }
 }
 
+std::filesystem::path omp() { return platform::find_executable("omp"); }
+
 void preflight(const nlohmann::json& rules) {
     if (syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 5)
         throw Unavailable("Landlock ABI 5 or later required", "");

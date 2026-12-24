@@ -3,13 +3,13 @@
 Usage: image.py --output DIR [--cache DIR] [--clang PATH] [--lld PATH]
 
 Everything that goes into the guest is a pinned upstream binary: the Alpine minirootfs, its
-packages (kernel with virtiofs and fuse modules, Python, bash, git) and the conda-forge clang
+packages (kernel with virtiofs and fuse modules, Python, bash, git), omp and the conda-forge clang
 toolchain. Only AgentProof's own guest programs (the Linux guard and the init) are compiled here,
 cross-compiled against the Alpine sysroot with ld.lld.
 
 Outputs beside the binaries: vmlinuz (guest kernel), initrd (self-contained gzip initramfs with
-the rootfs, the modules, init and guest.py references) and guard (the Linux guard for the guest
-boot share).
+the rootfs, the modules, init and guest.py references), guard (the Linux guard for the guest
+boot share) and omp (the agent; the macOS build of omp cannot run in the guest).
 """
 import gzip
 import hashlib
@@ -134,7 +134,7 @@ def build(output, cache, clang, clangxx, lld):
     work = cache / 'work'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    artifacts = fetch([LOCK['minirootfs'], *LOCK['runtime'], *LOCK['build'], *LOCK['kernel']], cache)
+    artifacts = fetch([LOCK['minirootfs'], LOCK['omp'], *LOCK['runtime'], *LOCK['build'], *LOCK['kernel']], cache)
     rootfs, sysroot, kv = work / 'rootfs', work / 'sysroot', work / 'kernel'
     unpack(artifacts[Path(LOCK['minirootfs']['url']).name], rootfs)
     for item in LOCK['runtime']:
@@ -179,6 +179,8 @@ def build(output, cache, clang, clangxx, lld):
         link.symlink_to(link_target)
     pack(rootfs, output / 'initrd')
     shutil.copy(ROOT / 'endpoint/platform/linux/vm/guest.py', output / 'guest.py')
+    shutil.copyfile(artifacts[Path(LOCK['omp']['url']).name], output / 'omp')
+    os.chmod(output / 'omp', 0o755)
     shutil.rmtree(work, ignore_errors=True)
 
 
@@ -199,7 +201,7 @@ def main():
     mark = stamp()
     stamp_file = output / '.stamp'
     if stamp_file.is_file() and stamp_file.read_text().strip() == mark and \
-            all((output / name).is_file() for name in ('vmlinuz', 'initrd', 'guard', 'guest.py')):
+            all((output / name).is_file() for name in ('vmlinuz', 'initrd', 'guard', 'guest.py', 'omp')):
         return
     clang = options.get('clang') or find('clang', 'clang', 'clang-19')
     clangxx = options.get('clangxx') or find('clangxx', 'clang++', 'clang++-19')

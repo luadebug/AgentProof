@@ -335,6 +335,10 @@ target("agentproof")
             "endpoint/platform/linux/vm/test_vm.py", "{bin}/vm/run.py", get_config("bwrap") or "bwrap",
             get_config("zstd") or "zstd", "-v"}, run_timeout = 180000})
     end
+    if is_plat("macosx") then
+        add_tests("omp", {program = "python", runargs = {"endpoint/tests/omp_e2e.py", "{endpoint}", "-v"},
+            run_timeout = 600000})
+    end
     if has_config("desktop") then
         add_tests("desktop-ui", {program = "Tests", in_builddir = true, run_timeout = 120000 * scale})
     end
