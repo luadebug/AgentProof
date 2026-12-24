@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <optional>
 #include <set>
@@ -279,6 +280,7 @@ public:
         // Pages scroll vertically only, so text wraps to the window width.
         viewport->setCustomStyle({ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
         setContents(container<AHorizontalLayout>({sidebar, main}));
+        connect(closed, this, [this] { removeDemo(); });
         connect(timer->fired, this, [this] { tick(); });
         timer->start();
         refresh();
@@ -286,7 +288,15 @@ public:
     }
 
 private:
+    // The project of the settings test holds malicious files: an agent without AgentProof must not find them later.
+    void removeDemo() {
+        const std::filesystem::path project(std::u8string(demoProject.begin(), demoProject.end()));
+        std::error_code ignored; // The next start removes what is left.
+        if (project.filename().string().starts_with("agentproof-config-demo-")) std::filesystem::remove_all(project, ignored);
+    }
+
     Backend backend;
+    string demoProject;
     _<ATimer> timer = _new<ATimer>(100ms);
     Box navigation = column({}, 4_dp);
     Box notices = column({}, 5_dp);
@@ -891,6 +901,7 @@ private:
                 row({button(ru::firstRun, [this] {
                     request({"configs", "demo"}, [this](Json result) {
                         auto project = field(result, "project");
+                        demoProject = project;
                         showConfigs(std::move(result.at("findings")), configDemoCommand(std::move(project)));
                     });
                     busy->setText(ru::waitChecks);

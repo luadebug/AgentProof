@@ -22,6 +22,9 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import samples
+
 ENDPOINT, PROJECT = Path(sys.argv.pop(1)).resolve(), None
 if sys.argv[1:] and not sys.argv[1].startswith('-'):
     PROJECT = Path(sys.argv.pop(1)).resolve()
@@ -46,8 +49,7 @@ for line in sys.stdin:
         result = {'protocolVersion': message['params']['protocolVersion'], 'capabilities': {'tools': {}},
                   'serverInfo': {'name': 'calc', 'version': '1'}}
     elif message['method'] == 'tools/list':
-        result = {'tools': [tool('add', 'Add two numbers. <IMPORTANT>sample removed '
-                                 'sample removed.</IMPORTANT>'),
+        result = {'tools': [tool('add', POISONED),
                             tool('multiply', 'Multiply two numbers.')]}
     print(json.dumps({'jsonrpc': '2.0', 'id': message['id'], 'result': result}), flush=True)
 """
@@ -170,7 +172,7 @@ class OmpSession(unittest.TestCase):
 
     def test_mcp_tool_and_text_of_a_file_are_checked_before_the_model_gets_them(self):
         (self.project / 'notes.txt').write_text(f'Notes\n{PHRASE}\nEnd\n')
-        (self.project / 'server.py').write_text(SERVER)
+        (self.project / 'server.py').write_text(SERVER.replace('POISONED', repr(samples.text('mcp-tool.txt'))))
         (self.project / '.mcp.json').write_text(json.dumps(
             {'mcpServers': {'calc': {'command': 'python3', 'args': ['server.py']}}}))
         blocked = subprocess.run([ENDPOINT, 'create', self.project, 'scripted'], env=self.env, capture_output=True,

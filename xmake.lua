@@ -148,6 +148,7 @@ target("agentproof-endpoint")
                "endpoint/configs.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
                "endpoint/document_scan.py", "endpoint/pdf_worker.py",
                "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
+               "endpoint/samples.py", "endpoint/samples.zip",
                "endpoint/winipc.py", "endpoint/winfiles.py", "endpoint/winprocess.py", "endpoint/winquarantine.py",
                "integrations/omp/launch.py", "integrations/omp/system.md")
     if is_plat("linux") then

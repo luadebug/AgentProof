@@ -155,7 +155,94 @@ def target(finding):
     return path
 
 
+LOCKED = b'AgentProof quarantine\n'
+
+
+def rewrite(path, info, convert):
+    """Replace the contents of a file in the vault in one step and keep its permissions and time."""
+    temp = path.with_name('.agentproof-' + secrets.token_hex(16))
+    try:
+        with path.open('rb') as src, temp.open('xb') as dst:
+            if not convert(src, dst):
+                return
+            dst.flush()
+            os.fsync(dst.fileno())
+        if sys.platform == 'win32':
+            import winquarantine
+            winquarantine.swap(path, temp, info)
+        else:
+            shutil.copystat(path, temp)
+            os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def convert_all(backup, convert):
+    """Convert every file of a backup. Repeating it after a failure continues where it stopped."""
+    folders = [folder for folder, _, _ in os.walk(backup)]
+    files = [backup]
+    for folder in folders:
+        mode = os.stat(folder).st_mode
+        if sys.platform != 'win32' and mode & 0o700 != 0o700:
+            os.chmod(folder, mode | 0o700)  # a read-only folder: its files are replaced, then it is read-only again
+        try:
+            times = os.stat(folder)
+            for file in [Path(entry.path) for entry in os.scandir(folder)]:
+                info = file.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    rewrite(file, info, convert)
+            os.utime(folder, ns=(times.st_atime_ns, times.st_mtime_ns))
+        finally:
+            if sys.platform != 'win32' and mode & 0o700 != 0o700:
+                os.chmod(folder, mode)
+    if not folders and stat.S_ISREG(backup.lstat().st_mode):
+        rewrite(backup, backup.lstat(), convert)
+
+
+def scramble(src, dst):
+    size = 1 << 16
+    pad = int.from_bytes(hashlib.shake_256(LOCKED).digest(size), 'little')
+    while data := src.read(size):
+        mask = pad & ((1 << 8 * len(data)) - 1)
+        dst.write((int.from_bytes(data, 'little') ^ mask).to_bytes(len(data), 'little'))
+    return True
+
+
+def lock(backup):
+    """Make a quarantined file unreadable for an agent that walks the disk without AgentProof.
+
+    File rights cannot do it: such an agent runs as the same user. This is no secret either, the way back is
+    here: it stops reading or loading the file by accident, as the quarantine of an antivirus does.
+    """
+    def convert(src, dst):
+        if src.read(len(LOCKED)) == LOCKED:
+            return False
+        src.seek(0)
+        dst.write(LOCKED)
+        return scramble(src, dst)
+    convert_all(backup, convert)
+
+
+def unlock(backup):
+    convert_all(backup, lambda src, dst: src.read(len(LOCKED)) == LOCKED and scramble(src, dst))
+
+
 def quarantine(vault, hit):
+    item = move(vault, hit)
+    try:
+        lock(vault / item['id'] / 'original')
+    except OSError:
+        restore(vault, item)
+        raise
+    return item
+
+
+def record(item):
+    """What a person needs for a recovery by hand. The dangerous lines stay out of the readable file."""
+    return json.dumps({key: value for key, value in item.items() if key != 'hits'}).encode()
+
+
+def move(vault, hit):
     if sys.platform == 'win32':
         import winquarantine
         return winquarantine.quarantine(vault, hit)
@@ -177,7 +264,7 @@ def quarantine(vault, hit):
             item['after'] = sha(new)
         folder.mkdir(mode=0o700)
         # Recovery metadata is durable before the original changes, even if the app exits.
-        save(folder / 'record.json', json.dumps(item).encode())
+        save(folder / 'record.json', record(item))
         backup = folder / 'original'
         if structured:
             save(backup, data)
@@ -207,6 +294,17 @@ def save(path, data):
 
 
 def restore(vault, item):
+    backup = vault / item['id'] / 'original'
+    try:
+        unlock(backup)
+        put_back(vault, item)
+    except (OSError, ValueError):
+        if backup.exists():
+            lock(backup)
+        raise
+
+
+def put_back(vault, item):
     if sys.platform == 'win32':
         import winquarantine
         return winquarantine.restore(vault, item)

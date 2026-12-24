@@ -92,11 +92,10 @@ void lock_process(bool agent) {
     }
     require(seccomp_load(filter) == 0);
     seccomp_release(filter);
-    // omp unpacks its 160 MiB native add-on into the session's private home on first start.
-    const rlim_t descriptors = agent ? 4096 : 256, bytes = (agent ? 512 : 128) * 1024 * 1024;
-    const rlimit files{descriptors, descriptors}, size{bytes, bytes}, core{0, 0};
-    require(setrlimit(RLIMIT_NOFILE, &files) == 0 && setrlimit(RLIMIT_FSIZE, &size) == 0 &&
-            setrlimit(RLIMIT_CORE, &core) == 0);
+    // The size of files needs no limit here: every writable mount is bounded, the project copy by its quota.
+    const rlim_t descriptors = agent ? 4096 : 256;
+    const rlimit files{descriptors, descriptors}, core{0, 0};
+    require(setrlimit(RLIMIT_NOFILE, &files) == 0 && setrlimit(RLIMIT_CORE, &core) == 0);
 }
 
 // Only a disposable, launcher-created fixture is used for this probe. Check the

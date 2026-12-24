@@ -12,6 +12,8 @@
 #include <AUI/View/ATextField.h>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 
@@ -79,7 +81,7 @@ public:
             }
             if (name == "inventory") return inventory;
             if (name == "configs") {
-                if (command.at(1) == "demo") return Json{{"project", "/tmp/demo"}, {"findings", demo}};
+                if (command.at(1) == "demo") return Json{{"project", demoProject}, {"findings", demo}};
                 auto& found = threats.get_ref<Json::array_t&>();
                 const auto hit = std::find_if(found.begin(), found.end(), [&](const Json& f) {
                     return command.size() > 2 && f.at("id") == command.at(2);
@@ -150,6 +152,7 @@ public:
                     {"space", {{"size_mib", 4096}, {"largest_mib", nullptr}, {"free_mib", 51200}}}};
     Json inventory = Json::array();
     Json demo = Json::array();
+    std::string demoProject = "/tmp/demo";
     Json threats = Json::array();
     Json vault = Json::array();
     std::pair<std::string, std::string> refusal; // the reason and the fix `launch` answers with, if set
@@ -165,13 +168,16 @@ private:
 class DesktopTest : public testing::UITest {
 protected:
     std::unique_ptr<FakeEndpoint> endpoint;
+    _weak<AWindow> window;
 
     void open(Json sessions) {
         endpoint = std::make_unique<FakeEndpoint>(std::move(sessions));
     }
 
     void show() {
-        mainWindow(endpoint->backend())->show();
+        const auto shown = mainWindow(endpoint->backend());
+        window = shown;
+        shown->show();
     }
 
     // The window polls its backend from a timer; let it run until the condition holds.
@@ -334,6 +340,24 @@ TEST_F(DesktopTest, ThreatQuarantineRequiresExplicitConfirmation) {
     await("Восстановить");
     By::text("Удалить навсегда").check(visible());
     saveScreenshot("quarantine");
+}
+
+TEST_F(DesktopTest, ConfigDemoProjectIsRemovedWithTheWindow) {
+    const auto project = std::filesystem::temp_directory_path() / "agentproof-config-demo-desktop";
+    std::filesystem::create_directories(project / ".claude");
+    std::ofstream(project / ".claude/settings.json") << "{}";
+    open(Json::array());
+    endpoint->demo.push_back(dangerousInstruction());
+    endpoint->demoProject = project.string();
+    showOverview();
+    press("Запустить тест");
+    await("Тест опасных настроек агента");
+    press("Запустить тест");
+    awaitCommand({"configs", "demo"});
+    idle();
+    EXPECT_TRUE(std::filesystem::exists(project));
+    window.lock()->close();
+    EXPECT_FALSE(std::filesystem::exists(project));
 }
 
 TEST_F(DesktopTest, ConfigDemoBlocksLaunchUntilDecision) {

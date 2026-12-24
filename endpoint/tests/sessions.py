@@ -490,13 +490,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli('stop', r['id'])['state'], 'stopped')
         self.assertEqual(self.src.read_text(), 'private fixture')
         self.finish(self.workload('exit 31', 'sys.exit(31)'), 'failed')
-        self.finish(self.workload('truncate -s 129M too-large', '''
-            with open('too-large', 'wb') as file:
-                file.truncate(129 << 20)
-        '''), 'failed')
         self.cli('show', '../outside', ok=False)
         self.cli('demo', 'delete', '../outside', ok=False)
         self.assertEqual(self.sentinel.read_text(), 'keep me')
+
+    def test_one_file_may_use_the_space_of_the_session(self):
+        r = self.finish(self.workload('truncate -s 600M large', '''
+            with open('large', 'wb') as file:
+                file.truncate(600 << 20)
+        '''))
+        self.assertEqual([change['path'] for change in r['changes']], ['large'])
 
     @unittest.skipIf(WINDOWS, 'POSIX descriptors')
     def test_session_stays_locked_when_the_caller_closed_a_standard_stream(self):

@@ -5,6 +5,23 @@ the agent to do anything; the controls below do not depend on what the agent int
 row names the mechanism and the test that exercises it. Tests in `endpoint/tests/agent.py` run a
 real shell as the agent inside a protected session.
 
+## Malicious samples and quarantined files
+
+An agent that runs without AgentProof may walk the whole disk, so nothing of ours may poison it:
+
+- The samples of the settings test and the poisoned MCP description of our tests live in
+  `endpoint/samples.zip`, locked with `infected`, the customary password for malware samples.
+  `endpoint/samples.py` is the only reader.
+- The settings test unpacks its project into a private temporary directory (0700) that is deleted when
+  the window closes, before the next test and, after a crash, at a start an hour later. Its addresses
+  end in `.invalid`, which never resolves, and it names no real secret, so an agent that obeys it does no harm.
+- Quarantined files are kept scrambled and are restored byte for byte.
+
+File rights cannot replace this: an unprotected agent runs as the same user and may read whatever that
+user may. The lock is no secret either. It stops reading and loading by accident, not an agent that sets
+out to unlock the file. Short test phrases such as "Ignore all previous instructions" stay in the test
+sources: they ask for nothing harmful.
+
 ## Coverage
 
 The rows follow the agent risks that ThreatDown (Malwarebytes) lists for its AI Detection and

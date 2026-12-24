@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import json
+import stat
 import winfiles
 import winipc
 
@@ -61,6 +61,15 @@ def replace(path, expected, data):
             temp.unlink(missing_ok=True)
 
 
+def swap(path, temp, info):
+    """Put new contents in place of a file of the vault: ReplaceFileW keeps its access list for the way back."""
+    os.chmod(path, stat.S_IWRITE)
+    if not K.ReplaceFileW(str(path), str(temp), None, 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    os.chmod(path, info.st_mode)
+
+
 def quarantine(vault, hit):
     import quarantine as common
     file, path = Path(hit['path']), common.target(hit)
@@ -82,7 +91,7 @@ def quarantine(vault, hit):
             item['after'] = common.sha(updated)
         folder.mkdir()
         winfiles.private(folder)
-        save(folder / 'record.json', json.dumps(item).encode())
+        save(folder / 'record.json', common.record(item))
         backup = folder / 'original'
         if structured:
             save(backup, data)
