@@ -6,6 +6,7 @@
 #include <AUI/View/AButton.h>
 #include <AUI/View/ACheckBox.h>
 #include <AUI/View/AScrollArea.h>
+#include <AUI/View/ATextArea.h>
 #include <AUI/View/ATextField.h>
 
 #include <chrono>
@@ -779,6 +780,7 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
         {"Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof",
          "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof."},
         {"omp is not installed on PATH", "Программа omp не найдена в PATH."},
+        {"Run as an ordinary user", "Запустите AgentProof от имени обычного пользователя, без прав администратора."},
         {"Protected process exited with status 3", "Процесс агента завершился с кодом 3."},
         {"Tool directory /opt/my tools overlaps the project",
          "Каталог инструментов /opt/my tools из политики отклонён: пересекается с проектом."},
@@ -786,6 +788,13 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
          "Каталог инструментов /opt/kit из политики отклонён: содержит учётные данные или метаданные Git (.git/config)."},
     };
     for (const auto& [english, russian] : cases) EXPECT_EQ(ru::message(english), russian) << english;
+}
+
+TEST(EndpointMessages, PreviewPlaceholdersReadInRussian) {
+    EXPECT_EQ(ru::preview("[directory]"), "Папка");
+    EXPECT_EQ(ru::preview("[large file: 700000 bytes]"), "Большой файл, размер в байтах: 700000");
+    EXPECT_EQ(ru::preview("[binary file: 12 bytes]"), "Двоичный файл, размер в байтах: 12");
+    EXPECT_EQ(ru::preview("[directory] of names"), "[directory] of names");
 }
 
 TEST_F(DesktopTest, EventLogShowsAgentEvents) {
@@ -853,6 +862,17 @@ TEST_F(DesktopTest, SelectingAChangeEnablesTheBlueApplyButton) {
     }
     ASSERT_TRUE(apply);
     By::value(apply).check(pixelColorAt({0.03f, 0.5f}, 0x2563eb_rgb, 0.01f));
+}
+
+TEST_F(DesktopTest, ProgramArgumentsAreReadable) {
+    open(Json::array());
+    openAgentTab();
+    press("Своя программа");
+    uitest::frame();
+    // The recorder found the typed arguments black on the dark form.
+    const auto fields = By::type<ATextField>().toSet();
+    ASSERT_FALSE(fields.empty());
+    EXPECT_EQ(By::type<ATextArea>().one()->textColor(), (*fields.begin())->textColor());
 }
 
 TEST_F(DesktopTest, NewGitPushDenialOpensPolicyDialog) {

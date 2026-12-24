@@ -56,11 +56,11 @@ inline constexpr auto amberTint = 0x3a2a14_rgb;
 inline void theme() {
     static const bool applied = [] {
         AStylesheet::global().addRules({
-            // Labels inside buttons and text areas take their parent's colour, as in AUI's own stylesheet.
+            // Labels inside buttons take their parent's colour, as in AUI's own stylesheet.
             {t<AView>(), TextColor{ink}},
             {t<AAbstractLabel>(), TextColor{ass::inherit}},
             {t<AAbstractLabel>::disabled(), TextColor{ass::inherit}},
-            {t<ATextArea>(), TextColor{ass::inherit}},
+            {t<ATextArea>(), TextColor{ink}},
             {t<AWindow>(), BackgroundSolid{canvas}},
             {t<ACheckBox::Box>(), BackgroundSolid{canvas}, Border{1_dp, edge}},
             {t<ACheckBox::Box>::disabled(), BackgroundSolid{surface}, Border{1_dp, line}},

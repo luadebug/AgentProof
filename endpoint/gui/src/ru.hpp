@@ -320,6 +320,7 @@ inline constexpr char before[] = "Оригинал";
 inline constexpr char after[] = "Копия";
 inline constexpr char blank[] = "Пусто";
 inline constexpr char absent[] = "Нет файла";
+inline constexpr char absentFolder[] = "Нет папки";
 inline constexpr char directory[] = "Папка";
 inline constexpr char bytes[] = " Б";
 inline constexpr char reject[] = "Отклонить всё";
@@ -534,9 +535,19 @@ inline std::string toolDirectory(std::string_view text) {
     return "Каталог инструментов из политики отклонён: " + std::string(text) + ".";
 }
 
+// What the endpoint shows instead of contents it does not preview (endpoint/platform/<os>/tree.cpp).
+inline std::string preview(std::string_view text) {
+    if (text == "[directory]") return "Папка";
+    if (auto size = between(text, "[large file: ", " bytes]")) return "Большой файл, размер в байтах: " + *size;
+    if (auto size = between(text, "[binary file: ", " bytes]")) return "Двоичный файл, размер в байтах: " + *size;
+    return std::string(text);
+}
+
 // The endpoint writes English session messages; known ones have a complete Russian sentence.
 inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
+    if (text == "Run as an ordinary user")
+        return "Запустите AgentProof от имени обычного пользователя, без прав администратора.";
     if (text == "Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof")
         return "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof.";
     if (text == "Sandbox, resource limit or Landlock setup failed before execution")

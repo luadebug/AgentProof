@@ -421,7 +421,7 @@ private:
                     }
                 } catch (const std::exception& e) {
                     connected = false;
-                    offline = string(ru::disconnected) + e.what();
+                    offline = ru::disconnected + ru::message(e.what());
                     notice();
                     updateSessions();
                 }
@@ -954,7 +954,7 @@ void Window::pollConfigs() {
                 notice();
             }
         } catch (const std::exception& error) {
-            scanFailure = string(ru::configFailure) + error.what();
+            scanFailure = ru::configFailure + ru::message(error.what());
             nextScan = now + 30s;
             notice();
         }
@@ -1753,9 +1753,10 @@ void Window::previewPage(const Box& body, const Json& s) {
     const auto& change = s.at("changes").at(review.previewIndex);
     auto back = button(ru::back, [this] { page = Page::session; dirty = true; });
     body->addView(row({back, detail(ru::kind(field(change, "kind")) + "   /   " + field(change, "path"))}));
-    const auto& before = field(review.preview, "before");
-    const auto& after = field(review.preview, "after");
-    if (before != after) {
+    const auto before = ru::preview(field(review.preview, "before"));
+    const auto after = ru::preview(field(review.preview, "after"));
+    const bool folder = change.at("type") == "directory";
+    if (before != after && !folder) {
         const auto mismatch = std::mismatch(before.begin(), before.end(), after.begin(), after.end());
         auto line = 1 + std::count(before.begin(), mismatch.first, '\n');
         body->addView(label(ru::difference + ru::count(line), 15_dp, amber));
@@ -1777,7 +1778,7 @@ void Window::previewPage(const Box& body, const Json& s) {
         };
         auto begin = boundary(review.previewOffset);
         auto value = contents.substr(begin, boundary(review.previewOffset + chunk) - begin);
-        if (contents.empty()) value = change.at(key).is_null() ? ru::absent : ru::blank;
+        if (contents.empty()) value = !change.at(key).is_null() ? ru::blank : folder ? ru::absentFolder : ru::absent;
         return card({heading(title, 16_dp), detail(value)}, color);
     };
     body->addView(row({pane(ru::before, "before", before, surface), pane(ru::after, "after", after, greenTint)}));
