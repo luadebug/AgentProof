@@ -306,7 +306,19 @@ inline constexpr char committed[] = "Перенесено в оригинал: "
 inline constexpr char pending[] = "Не перенесено: ";
 inline constexpr char unknownPath[] = "Результат неизвестен: ";
 inline constexpr char related[] = "Для новой папки отметьте саму папку и нужные файлы. При удалении папки отметьте всё её содержимое.";
-inline constexpr char difference[] = "Первое различие в строке ";
+inline constexpr char fileGoes[] = "Файл будет удалён";
+inline constexpr char fileComes[] = "Файл будет создан";
+inline constexpr char folderGoes[] = "Папка будет удалена";
+inline constexpr char folderComes[] = "Папка будет создана";
+inline constexpr char linesRemoved[] = "Удаляется строк: ";
+inline constexpr char linesAdded[] = "Добавляется строк: ";
+inline constexpr char was[] = "Было: ";
+inline constexpr char becomes[] = "Станет: ";
+inline constexpr char noLines[] = "Файл пустой.";
+inline constexpr char sameLines[] = "Текст файла не изменился.";
+inline constexpr char noLineBreak[] = "нет перевода строки в конце файла";
+inline constexpr char diffHelp[] = "Красные строки со знаком «-» исчезнут из проекта, зелёные со знаком «+» появятся. "
+                                   "Слева номера строк в оригинале и в копии.";
 inline constexpr char previewLimit[] = "Показаны данные предварительного просмотра. Для крупных и двоичных файлов доступно только описание.";
 inline constexpr char reviewer[] = "Решение: UID ";
 inline constexpr char employee[] = "Сотрудник: UID ";
@@ -316,11 +328,7 @@ inline constexpr char hostFix[] = "Как исправить (нужны пра�
 inline constexpr char dirs[] = "Папки: ";
 inline constexpr char files[] = "Файлы: ";
 inline constexpr char compare[] = "Сравнить";
-inline constexpr char before[] = "Оригинал";
-inline constexpr char after[] = "Копия";
-inline constexpr char blank[] = "Пусто";
 inline constexpr char absent[] = "Нет файла";
-inline constexpr char absentFolder[] = "Нет папки";
 inline constexpr char directory[] = "Папка";
 inline constexpr char bytes[] = " Б";
 inline constexpr char reject[] = "Отклонить всё";
@@ -343,6 +351,14 @@ inline std::string count(std::size_t n) {
     for (auto i = value.size(); i > 3; i -= 3) value.insert(i - 3, "\u00A0"); // a number never breaks across lines
     return value;
 }
+
+// «1 раз», «4 раза», «11 раз».
+inline std::string times(std::size_t n) {
+    const auto last = n % 10, teens = n % 100;
+    return count(n) + (last >= 2 && last <= 4 && (teens < 12 || teens > 14) ? "\u00A0раза" : "\u00A0раз");
+}
+
+inline std::string unchanged(std::size_t n) { return "Строк без изменений: " + count(n); }
 
 inline std::string deletion(std::size_t n) {
     const bool teens = n % 100 >= 11 && n % 100 <= 14;

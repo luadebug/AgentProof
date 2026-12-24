@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include "ConfigWatch.hpp"
 #include <AUI/Platform/AClipboard.h>
+#include "diff.hpp"
+#include "journal.hpp"
 #include "ru.hpp"
 
 #include <algorithm>
@@ -42,6 +44,14 @@ string projectLabel(const Json& doc) {
 string timestamp(const string& utc) {
     return utc.substr(8, 2) + "." + utc.substr(5, 2) + "." + utc.substr(0, 4) + "   " +
            utc.substr(11, 8) + " UTC";
+}
+
+// The time of an event, or the span of a merged one: «21:23:08 - 21:25:15 UTC».
+string span(const Json& e) {
+    const auto& last = field(e, "time");
+    const auto& first = e.contains("first") ? field(e, "first") : last;
+    const auto from = first.substr(11, 8), to = last.substr(11, 8);
+    return (from == to ? to : from + " - " + to) + " UTC";
 }
 
 // Review groups, in display order.
@@ -186,10 +196,11 @@ struct Review {
     std::size_t offset = 0;
     bool rejecting = false;
     std::size_t previewIndex = 0;
-    std::size_t previewOffset = 0;
+    std::size_t previewPage = 0;
     std::size_t committedOffset = 0;
     std::size_t pendingOffset = 0;
     Json preview;
+    diff::Diff difference;
 };
 
 // Fields of the connection editor live across renders, so typed values survive a re-render of the page.
@@ -355,7 +366,7 @@ private:
         nextPoll = {};
         if (page == Page::overview || page == Page::threats) nextScan = {};
         if (page == Page::events || page == Page::session) {
-            request({"events"}, [this](Json value) { events = std::move(value); dirty = true; });
+            request({"events"}, [this](Json value) { events = journal::merged(value); dirty = true; });
         } else if (page == Page::sessions) {
             showStorage({"storage"});
         } else if (page == Page::overview) {
@@ -884,14 +895,19 @@ private:
             const auto path = e.value("path", string{});
             if (!path.empty()) what->addView(detail(path == "." ? string(ru::wholeProject) : path));
             if (e.contains("count")) what->addView(label(ru::affected + ru::count(e.at("count").get<std::size_t>()), 13_dp));
+            if (e.value("times", std::size_t{1}) > 1) what->addView(label(ru::times(e.at("times").get<std::size_t>()), 13_dp, red));
+            if (e.contains("objects")) for (const auto& found : e.at("objects"))
+                what->addView(detail(ru::subject(field(found, "object"), field(found, "name"))));
             what->addView(text(who, muted, 12_dp));
             if (e.contains("sha256")) {
                 string ids;
                 for (const auto& id : e.at("rules")) ids += id.get<string>() + " ";
                 what->addView(detail(ids + field(e, "sha256"), muted));
             }
-            auto state = label(result, 13_dp, denied ? red : partial ? amber : neutral ? muted : ink);
-            auto entry = row({cell(label(timestamp(field(e, "time")), 13_dp, muted), 175_dp), what,
+            auto state = label(result, 13_dp, denied || outcome == "danger" ? red : partial ? amber : neutral ? muted : ink);
+            const auto stamp = timestamp(field(e, "time"));
+            auto when = column({label(stamp.substr(0, 10), 13_dp, muted), label(span(e), 13_dp, muted)}, 4_dp);
+            auto entry = row({cell(when, 175_dp), what,
                              cell(row({state, space()}), 190_dp)}, 16_dp);
             entry->setCustomStyle({Expanding{1, 0}, LayoutSpacing{16_dp}, Padding{12_dp, 18_dp},
                                   BorderBottom{i + 1 < last ? 1_dp : 0_dp, line}});
@@ -1644,7 +1660,8 @@ void Window::sessionPage(const Box& body, const Json& s) {
             auto what = ru::event(field(e, "action"));
             if (e.contains("path") && e.at("path") != ".") what += "  " + field(e, "path");
             if (e.contains("count")) what += "  " + ru::count(e.at("count").get<std::size_t>());
-            log->addView(tableRow({label(field(e, "time").substr(11, 8) + " UTC", 12_dp, muted),
+            if (e.value("times", std::size_t{1}) > 1) what += ",  " + ru::times(e.at("times").get<std::size_t>());
+            log->addView(tableRow({label(span(e), 12_dp, muted),
                                    detail(what), label(ru::event(outcome), 13_dp, outcome == "denied" ? red : ink)}));
             if (++shown == 8) break;
         }
@@ -1722,8 +1739,14 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
                         doc.at("changes").at(index)["previewed"] = true;
                 }
                 review.previewIndex = index;
-                review.previewOffset = 0;
+                review.previewPage = 0;
                 review.preview = std::move(result);
+                auto contents = [this](const char* side) {
+                    const auto& value = field(review.preview, side);
+                    return ru::preview(value) == value ? std::string_view(value) : std::string_view();
+                };
+                review.difference = diff::compare(contents("before"), contents("after"));
+                diff::wrap(review.difference.lines);
                 page = Page::preview;
                 dirty = true;
             });
@@ -1749,40 +1772,76 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
     }
 }
 
+// One line of the comparison: its numbers in the original and in the copy, the sign and the text.
+Box diffRow(const diff::Line& entry) {
+    using enum diff::Mark;
+    if (entry.mark == skipped) {
+        auto gap = row({label(ru::unchanged(entry.count), 12_dp, muted), space()});
+        gap->setCustomStyle({Expanding{1, 0}, Padding{4_dp, 12_dp}, Margin{3_dp, 0}, BackgroundSolid{surface}});
+        return gap;
+    }
+    const auto color = entry.mark == removed ? red : entry.mark == added ? green : ink;
+    auto gutter = [](const string& value, AColor ink, AMetric width) {
+        auto view = _new<ALabel>(AString(value));
+        view->setCustomStyle({mono(), TextColor{ink}, FontSize{13_dp}, FixedSize{width, {}}, ATextAlign::RIGHT, Margin{0}, Padding{0}});
+        return view;
+    };
+    auto number = [&](std::size_t n) { return gutter(n ? std::to_string(n) : string{}, muted, 44_dp); };
+    const auto* sign = entry.mark == removed ? "-" : entry.mark == added ? "+" : " ";
+    auto content = column({code(entry.text, color)}, 0);
+    if (entry.endless) content->addView(label(ru::noLineBreak, 12_dp, amber));
+    auto box = row({number(entry.before), number(entry.after), gutter(sign, color, 12_dp), content}, 8_dp);
+    box->setCustomStyle({Expanding{1, 0}, LayoutSpacing{8_dp}, Padding{1_dp, 10_dp},
+                         BackgroundSolid{entry.mark == removed ? redTint : entry.mark == added ? greenTint : canvas}});
+    return box;
+}
+
 void Window::previewPage(const Box& body, const Json& s) {
     const auto& change = s.at("changes").at(review.previewIndex);
     auto back = button(ru::back, [this] { page = Page::session; dirty = true; });
     body->addView(row({back, detail(ru::kind(field(change, "kind")) + "   /   " + field(change, "path"))}));
-    const auto before = ru::preview(field(review.preview, "before"));
-    const auto after = ru::preview(field(review.preview, "after"));
     const bool folder = change.at("type") == "directory";
-    if (before != after && !folder) {
-        const auto mismatch = std::mismatch(before.begin(), before.end(), after.begin(), after.end());
-        auto line = 1 + std::count(before.begin(), mismatch.first, '\n');
-        body->addView(label(ru::difference + ru::count(line), 15_dp, amber));
+    const bool created = change.at("before").is_null(), deleted = change.at("after").is_null();
+    const auto& [lines, removed, added] = review.difference;
+    if (created || deleted) {
+        const auto* fate = deleted ? folder ? ru::folderGoes : ru::fileGoes : folder ? ru::folderComes : ru::fileComes;
+        body->addView(heading(fate, 16_dp, deleted ? red : green));
     }
-    // Render bounded slices of plain text. Never interpret agent-controlled markup.
-    constexpr std::size_t chunk = 2048;
-    const auto length = std::max(before.size(), after.size());
-    if (length > chunk) {
-        auto prev = button(ru::previous, [this] { review.previewOffset -= chunk; dirty = true; });
-        auto next = button(ru::next, [this] { review.previewOffset += chunk; dirty = true; });
-        prev->setEnabled(review.previewOffset != 0);
-        next->setEnabled(review.previewOffset + chunk < length);
-        body->addView(row({prev, label(ru::count(review.previewOffset / chunk + 1) + " / " + ru::count((length + chunk - 1) / chunk)), next, space()}));
+    if (removed || added) {
+        body->addView(row({label(ru::linesRemoved + ru::count(removed), 14_dp, removed ? red : muted),
+                           label(ru::linesAdded + ru::count(added), 14_dp, added ? green : muted), space()}, 20_dp));
     }
-    auto pane = [&](const char* title, const char* key, const string& contents, AColor color) {
-        auto boundary = [&](std::size_t pos) {
-            while (pos < contents.size() && (contents[pos] & 0xc0) == 0x80) ++pos;
-            return std::min(contents.size(), pos);
-        };
-        auto begin = boundary(review.previewOffset);
-        auto value = contents.substr(begin, boundary(review.previewOffset + chunk) - begin);
-        if (contents.empty()) value = !change.at(key).is_null() ? ru::blank : folder ? ru::absentFolder : ru::absent;
-        return card({heading(title, 16_dp), detail(value)}, color);
+    // A folder, a large or a binary file has a description instead of lines.
+    bool described = false;
+    for (const char* side : {"before", "after"}) {
+        const auto& value = field(review.preview, side);
+        if (folder || change.at(side).is_null() || ru::preview(value) == value) continue;
+        const bool old = side == std::string_view("before");
+        body->addView(detail((old ? ru::was : ru::becomes) + ru::preview(value), old ? red : green));
+        described = true;
+    }
+    if (described) body->addView(text(ru::previewLimit, muted, 13_dp));
+    if (lines.empty()) {
+        if (!described && !folder) body->addView(text(created || deleted ? ru::noLines : ru::sameLines, muted));
+        return;
+    }
+    body->addView(text(ru::diffHelp, muted, 13_dp));
+    const auto pages = diff::pages(lines);
+    const auto at = std::min(review.previewPage, pages.size() - 1);
+    auto turn = [&] {
+        auto prev = button(ru::previous, [this] { --review.previewPage; dirty = true; });
+        auto next = button(ru::next, [this] { ++review.previewPage; dirty = true; });
+        prev->setEnabled(at != 0);
+        next->setEnabled(at + 1 < pages.size());
+        return row({prev, label(ru::count(at + 1) + " / " + ru::count(pages.size()), 13_dp, muted), next, space()});
     };
-    body->addView(row({pane(ru::before, "before", before, surface), pane(ru::after, "after", after, greenTint)}));
-    body->addView(text(ru::previewLimit, muted, 13_dp));
+    if (pages.size() > 1) body->addView(turn());
+    auto table = column({}, 0);
+    table->setCustomStyle({Expanding{1, 0}, LayoutSpacing{0}, BackgroundSolid{canvas}, Border{1_dp, line}, Padding{6_dp, 0}});
+    const auto end = at + 1 < pages.size() ? pages[at + 1] : lines.size();
+    for (auto i = pages[at]; i < end; ++i) table->addView(diffRow(lines[i]));
+    body->addView(table);
+    if (pages.size() > 1) body->addView(turn());
 }
 
 void Window::confirmPage(const Box& body, const Json& s) {

@@ -61,6 +61,8 @@ class ConfigDecisions(unittest.TestCase):
         events = self.cli('events')['events']
         self.assertTrue(any(e['action'] == 'trust' and e['employee'] == support.account() and
                             e['sha256'] == first['sha256'] for e in events))
+        found = next(e for e in events if e['action'] == 'config_finding' and e['sha256'] == first['sha256'])
+        self.assertEqual((found['object'], found['name']), (first['object'], first['name']))
 
     def test_host_baseline_skips_extensions_and_hooks(self):
         path = self.home / '.claude/CLAUDE.md'

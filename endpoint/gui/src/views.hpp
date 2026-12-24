@@ -102,52 +102,69 @@ inline Box card(Views views, AColor color = surface) {
     return box;
 }
 
+#if defined(_WIN32)
+inline Font systemFont(const wchar_t* name, const char* missing) {
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &folder))) {
+        CoTaskMemFree(folder);
+        throw std::runtime_error("Cannot locate the Windows fonts folder");
+    }
+    const std::wstring file = std::wstring(folder) + L"\\" + name;
+    CoTaskMemFree(folder);
+    const AString path(reinterpret_cast<const char16_t*>(file.c_str()));
+    if (!APath(path).isRegularFileExists()) throw std::runtime_error(missing);
+    return Font{AUrl::file(path)};
+}
+#elif defined(__APPLE__)
+inline Font systemFont(const char* path, const char* missing) {
+    if (!APath(path).isRegularFileExists()) throw std::runtime_error(missing);
+    return Font{AUrl::file(path)};
+}
+#else
+inline Font systemFont(const char* query) {
+    auto pattern = FcNameParse(reinterpret_cast<const FcChar8*>(query));
+    FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
+    FcDefaultSubstitute(pattern);
+    FcResult result;
+    auto match = FcFontMatch(nullptr, pattern, &result);
+    FcPatternDestroy(pattern);
+    FcChar8* file = nullptr;
+    if (!match || FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch) {
+        if (match) FcPatternDestroy(match);
+        throw std::runtime_error("Install a Cyrillic font such as Noto Sans");
+    }
+    auto url = AUrl::file(AString(reinterpret_cast<const char*>(file)));
+    FcPatternDestroy(match);
+    return Font{url};
+}
+#endif
+
 // The interface font, with Cyrillic: Segoe UI on Windows, Arial on macOS (Font loads the first face of a file, and
 // the system faces with static bold weights ship as collections), the fontconfig match for sans elsewhere.
 inline const Font& font(bool bold = false) {
 #if defined(_WIN32)
-    auto load = [](const wchar_t* name) {
-        PWSTR folder = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &folder))) {
-            CoTaskMemFree(folder);
-            throw std::runtime_error("Cannot locate the Windows fonts folder");
-        }
-        const std::wstring file = std::wstring(folder) + L"\\" + name;
-        CoTaskMemFree(folder);
-        const AString path(reinterpret_cast<const char16_t*>(file.c_str()));
-        if (!APath(path).isRegularFileExists()) throw std::runtime_error("Install the Segoe UI font");
-        return Font{AUrl::file(path)};
-    };
-    static const Font regular = load(L"segoeui.ttf");
-    static const Font heavy = load(L"segoeuib.ttf");
+    static const Font regular = systemFont(L"segoeui.ttf", "Install the Segoe UI font");
+    static const Font heavy = systemFont(L"segoeuib.ttf", "Install the Segoe UI font");
 #elif defined(__APPLE__)
-    auto load = [](const char* path) {
-        if (!APath(path).isRegularFileExists()) throw std::runtime_error("Install the Arial font");
-        return Font{AUrl::file(path)};
-    };
-    static const Font regular = load("/System/Library/Fonts/Supplemental/Arial.ttf");
-    static const Font heavy = load("/System/Library/Fonts/Supplemental/Arial Bold.ttf");
+    static const Font regular = systemFont("/System/Library/Fonts/Supplemental/Arial.ttf", "Install the Arial font");
+    static const Font heavy = systemFont("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "Install the Arial font");
 #else
-    auto load = [](const char* query) {
-        auto pattern = FcNameParse(reinterpret_cast<const FcChar8*>(query));
-        FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
-        FcDefaultSubstitute(pattern);
-        FcResult result;
-        auto match = FcFontMatch(nullptr, pattern, &result);
-        FcPatternDestroy(pattern);
-        FcChar8* file = nullptr;
-        if (!match || FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch) {
-            if (match) FcPatternDestroy(match);
-            throw std::runtime_error("Install a Cyrillic font such as Noto Sans");
-        }
-        auto url = AUrl::file(AString(reinterpret_cast<const char*>(file)));
-        FcPatternDestroy(match);
-        return Font{url};
-    };
-    static const Font regular = load("sans:lang=ru:weight=regular");
-    static const Font heavy = load("sans:lang=ru:weight=bold");
+    static const Font regular = systemFont("sans:lang=ru:weight=regular");
+    static const Font heavy = systemFont("sans:lang=ru:weight=bold");
 #endif
     return bold ? heavy : regular;
+}
+
+// A fixed-width font for lines of files: Consolas, Menlo or the fontconfig match for monospace.
+inline const Font& mono() {
+#if defined(_WIN32)
+    static const Font face = systemFont(L"consola.ttf", "Install the Consolas font");
+#elif defined(__APPLE__)
+    static const Font face = systemFont("/System/Library/Fonts/Menlo.ttc", "Install the Menlo font");
+#else
+    static const Font face = systemFont("monospace:lang=ru:weight=regular");
+#endif
+    return face;
 }
 
 // Files of assets/, compiled into the executable by aui_compile_assets.
@@ -184,6 +201,7 @@ inline _<ALabel> heading(const std::string& value, AMetric size = 15_dp, AColor 
 class Prose : public AText, public IStringable {
 public:
     explicit Prose(AString value, WordBreak wrap) : mValue(std::move(value)) { setString(mValue, {wrap}); }
+    Prose(AString value, const AString& drawn, WordBreak wrap) : mValue(std::move(value)) { setString(drawn, {wrap}); }
     AString toString() const override { return mValue; }
 
 private:
@@ -207,6 +225,16 @@ inline Box section(const std::string& title) {
 inline _<AText> detail(const std::string& value, AColor color = ink, bool bold = false, AMetric size = 13_dp) {
     _<AText> view = _new<Prose>(AString(value), WordBreak::BREAK_WORD);
     view->setCustomStyle({Expanding{1, 0}, font(bold), TextColor{color}, FontSize{size}, ATextAlign::LEFT, Padding{0}, Margin{0}});
+    return view;
+}
+
+// A line of a file. Every space counts, so the view gets no-break spaces and wraps only at its width.
+inline _<AText> code(const std::string& value, AColor color = ink) {
+    std::string drawn;
+    drawn.reserve(value.size());
+    for (const char c : value) c == ' ' ? drawn += "\u00A0" : drawn += c;
+    _<AText> view = _new<Prose>(AString(value), AString(drawn), WordBreak::BREAK_WORD);
+    view->setCustomStyle({Expanding{1, 0}, mono(), TextColor{color}, FontSize{13_dp}, ATextAlign::LEFT, Padding{0}, Margin{0}});
     return view;
 }
 

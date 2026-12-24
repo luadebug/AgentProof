@@ -105,8 +105,8 @@ def check_event(event, exporting):
         require(isinstance(event.get('rules'), list) and all(isinstance(rule, str) and re.fullmatch('[A-Z0-9_]+', rule)
                 for rule in event['rules']), 'invalid rules')
         if exporting:
-            event.pop('root', None)
-            event.pop('entry', None)
+            for local in ('root', 'entry', 'object', 'name'):
+                event.pop(local, None)
         extra = extra | {'scope'}
     if config:
         require(event.get('scope') in ('project', 'host') and event['session'] == 'config' and

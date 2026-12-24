@@ -164,7 +164,7 @@ class Decisions:
         event = dict(binding(hit), time=now(), endpoint=socket.gethostname(), employee=locations.account(),
                      session='config', agent=hit['harness'], reviewer=None if action == 'config_finding' else locations.account(),
                      action=action, outcome=hit['level'] if action == 'config_finding' else action,
-                     scope=hit['scope'], policy='config')
+                     scope=hit['scope'], policy='config', **{k: hit[k] for k in ('object', 'name') if k in hit})
         self.db.execute('INSERT INTO events VALUES (?)', (json.dumps(event),))
 
     def decide(self, action, hit):

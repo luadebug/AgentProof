@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "diff.hpp"
+#include "journal.hpp"
 #include "ru.hpp"
 
 #include <AUI/Thread/AThread.h>
@@ -69,6 +71,7 @@ public:
             if (name == "list") return sessions;
             if (name == "policy") return policy;
             if (name == "events") return events;
+            if (name == "preview") return preview;
             if (name == "storage") {
                 if (command.size() > 1 && command[1] == "default") storage["folder"] = storage["default"];
                 return storage;
@@ -140,6 +143,7 @@ public:
     }
 
     Json events = Json::array();
+    Json preview;
     Json storage = {{"folder", "/home/user/.local/state/agentproof"}, {"available", true},
                     {"default", "/home/user/.local/state/agentproof"}, {"earlier", Json::array()}};
     Json inventory = Json::array();
@@ -824,6 +828,206 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     By::text("Возобновлён").check(visible());
     By::text("Восстановлено в копии").check(visible());
     saveScreenshot("events");
+}
+
+// «-1 text» for a removed line, «+2 text» for an added one, « 1:1 text» for an unchanged one, «...3» for a gap.
+std::vector<std::string> rows(const diff::Diff& difference) {
+    std::vector<std::string> out;
+    for (const auto& line : difference.lines) {
+        const auto before = std::to_string(line.before), after = std::to_string(line.after);
+        out.push_back(line.mark == diff::Mark::skipped ? "..." + std::to_string(line.count) :
+                      line.mark == diff::Mark::removed ? "-" + before + " " + line.text :
+                      line.mark == diff::Mark::added ? "+" + after + " " + line.text :
+                      " " + before + ":" + after + " " + line.text);
+    }
+    return out;
+}
+
+using Rows = std::vector<std::string>;
+
+TEST(Diff, ChangedLineShowsOldThenNewWithContext) {
+    const auto d = diff::compare("a\nb\nc\nd\nold\ne\nf\ng\nh\ni\n", "a\nb\nc\nd\nnew\ne\nf\ng\nh\ni\n");
+    EXPECT_EQ(rows(d), (Rows{"...1", " 2:2 b", " 3:3 c", " 4:4 d", "-5 old", "+5 new", " 6:6 e", " 7:7 f", " 8:8 g", "...2"}));
+    EXPECT_EQ(d.removed, 1u);
+    EXPECT_EQ(d.added, 1u);
+}
+
+TEST(Diff, KeepsSharedLinesBetweenChanges) {
+    const auto d = diff::compare("one\ntwo\nthree\nfour\n", "zero\none\nthree\nfour\nfive\n");
+    EXPECT_EQ(rows(d), (Rows{"+1 zero", " 1:2 one", "-2 two", " 3:3 three", " 4:4 four", "+5 five"}));
+}
+
+TEST(Diff, DeletedFileIsAllRemovedAndCreatedFileAllAdded) {
+    EXPECT_EQ(rows(diff::compare("a\nb\n", "")), (Rows{"-1 a", "-2 b"}));
+    EXPECT_EQ(rows(diff::compare("", "a\n\nb\n")), (Rows{"+1 a", "+2 ", "+3 b"}));
+    EXPECT_TRUE(diff::compare("", "").lines.empty());
+    EXPECT_TRUE(diff::compare("a\n", "a\n").lines.empty());
+}
+
+TEST(Diff, ChangesThatLookTheSameAreVisible) {
+    auto d = diff::compare("a\nb", "a\nb\n");
+    EXPECT_EQ(rows(d), (Rows{" 1:1 a", "-2 b", "+2 b"}));
+    EXPECT_TRUE(d.lines[1].endless);
+    EXPECT_FALSE(d.lines[2].endless);
+    EXPECT_EQ(rows(diff::compare("a\r\n", "a\n")), (Rows{"-1 a<U+000D>", "+1 a"}));
+    EXPECT_EQ(rows(diff::compare("a\r\nb\r\n", "a\r\nc\r\n")), (Rows{" 1:1 a", "-2 b", "+2 c"}));
+    EXPECT_EQ(rows(diff::compare("пароль\n", "пар\u200Bоль\u202E\n")), (Rows{"-1 пароль", "+1 пар<U+200B>оль<U+202E>"}));
+    EXPECT_EQ(rows(diff::compare("\tx\n", "a\tx\U000E0041\n")), (Rows{"-1     x", "+1 a   x<U+E0041>"}));
+}
+
+// Applies the difference to BEFORE; the result must be AFTER whatever path the algorithm took.
+TEST(Diff, AlwaysTurnsTheOriginalIntoTheCopy) {
+    unsigned seed = 7;
+    auto next = [&](unsigned n) { return (seed = seed * 1103515245u + 12345u) / 65536u % n; };
+    for (int round = 0; round < 300; ++round) {
+        std::string before, after;
+        for (auto n = next(40); n; --n) before += std::string(1, 'a' + next(4)) + "\n";
+        for (auto n = next(40); n; --n) after += std::string(1, 'a' + next(4)) + "\n";
+        const auto a = diff::split(before), b = diff::split(after);
+        std::size_t i = 0, j = 0;
+        for (const auto& line : diff::compare(before, after).lines) {
+            using enum diff::Mark;
+            if (line.mark == skipped) {
+                for (std::size_t k = 0; k < line.count; ++k) ASSERT_EQ(a.at(i++), b.at(j++));
+                continue;
+            }
+            if (line.mark != added) ASSERT_EQ(line.before, ++i);
+            if (line.mark != removed) ASSERT_EQ(line.after, ++j);
+            if (line.mark == same) ASSERT_EQ(a.at(i - 1), b.at(j - 1));
+            else ASSERT_EQ(line.text + "\n", line.mark == removed ? a.at(i - 1) : b.at(j - 1));
+        }
+        if (before != after) {
+            ASSERT_EQ(i, a.size());
+            ASSERT_EQ(j, b.size());
+        }
+    }
+}
+
+TEST(Diff, TotallyDifferentLargeTextsStayFast) {
+    std::string before, after;
+    for (int i = 0; i < 20000; ++i) before += "a" + std::to_string(i) + "\n", after += "b" + std::to_string(i) + "\n";
+    const auto start = std::chrono::steady_clock::now();
+    const auto d = diff::compare(before, after);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_EQ(d.removed, 20000u);
+    EXPECT_EQ(d.added, 20000u);
+}
+
+TEST(Diff, LongLinesContinueAndPagesHoldEveryRow) {
+    std::string longLine;
+    for (int i = 0; i < 1000; ++i) longLine += "я";
+    auto d = diff::compare("", longLine + "\nend\n");
+    diff::wrap(d.lines);
+    ASSERT_EQ(d.lines.size(), 5u);
+    EXPECT_EQ(d.lines[0].after, 1u);
+    EXPECT_EQ(d.lines[1].after, 0u);
+    EXPECT_EQ(d.lines[0].text + d.lines[1].text + d.lines[2].text + d.lines[3].text, longLine);
+    EXPECT_EQ(d.lines[4].after, 2u);
+    EXPECT_EQ(diff::pages(d.lines, 2), (std::vector<std::size_t>{0, 2, 4}));
+    EXPECT_EQ(diff::pages(d.lines, 100, 1024), (std::vector<std::size_t>{0, 2})); // 512 + 512, then 512 + 464 + 3
+}
+
+Json record(const char* time, const char* action, const char* outcome, const char* path) {
+    return {{"time", std::string("2026-12-24T") + time + ".000000Z"}, {"action", action}, {"outcome", outcome},
+            {"path", path}, {"agent", "omp"}, {"session", sessionId}, {"reviewer", nullptr}};
+}
+
+TEST(Journal, RepeatedRefusalsOfOneFileBecomeOne) {
+    auto twice = record("21:24:00", "credential", "denied", ".env");
+    twice["count"] = 2;
+    const auto log = journal::merged(Json::array({record("21:25:15", "credential", "denied", ".env"), twice,
+                                                  record("21:23:30", "credential", "denied", "key.pem"),
+                                                  record("21:23:08", "credential", "denied", ".env"),
+                                                  record("21:10:00", "credential", "denied", ".env")}));
+    ASSERT_EQ(log.size(), 3u);
+    EXPECT_EQ(log[0]["times"], 4);
+    EXPECT_EQ(log[0]["time"], "2026-12-24T21:25:15.000000Z");
+    EXPECT_EQ(log[0]["first"], "2026-12-24T21:23:08.000000Z");
+    EXPECT_EQ(log[1]["path"], "key.pem");
+    EXPECT_EQ(log[2]["times"], 1); // more than ten minutes earlier
+}
+
+TEST(Journal, DecisionsAreNeverMerged) {
+    const auto denied = record("21:23:08", "intervention", "denied", "a.txt");
+    EXPECT_EQ(journal::merged(Json::array({denied, denied})).size(), 2u);
+    const auto approved = record("21:23:08", "review", "approved", ".");
+    EXPECT_EQ(journal::merged(Json::array({approved, approved})).size(), 2u);
+}
+
+TEST(Journal, FindingsOfOneFileNameEveryObject) {
+    auto found = [](const char* outcome, const char* name, const char* rule) {
+        auto e = record("21:23:08", "config_finding", outcome, "/p/.mcp.json");
+        e["object"] = "mcp", e["name"] = name, e["rules"] = Json::array({rule}), e["sha256"] = "ab", e["entry"] = name;
+        return e;
+    };
+    const auto a = found("unreviewed", "helper", "M3"), b = found("danger", "unpinned", "M2");
+    auto log = journal::merged(Json::array({a, b, a}));
+    ASSERT_EQ(log.size(), 1u);
+    EXPECT_EQ(log[0]["outcome"], "danger");
+    EXPECT_EQ(log[0]["rules"], Json::array({"M3", "M2"}));
+    ASSERT_EQ(log[0]["objects"].size(), 2u);
+    EXPECT_EQ(log[0]["objects"][1]["name"], "unpinned");
+    // The entry went to quarantine and came back: two different stories.
+    log = journal::merged(Json::array({a, record("21:23:08", "quarantine", "quarantine", "/p/.mcp.json"), b}));
+    EXPECT_EQ(log.size(), 3u);
+}
+
+TEST_F(DesktopTest, EventLogJoinsRepeatsAndNamesFindings) {
+    open(Json::array());
+    auto found = [](const char* name, const char* rule) {
+        auto e = record("21:22:00", "config_finding", "danger", "/home/user/shop/.mcp.json");
+        e["object"] = "mcp", e["name"] = name, e["rules"] = Json::array({rule}), e["family"] = "mcp";
+        e["sha256"] = std::string(64, 'a'), e["entry"] = name, e["session"] = "config";
+        return e;
+    };
+    endpoint->events = Json::array();
+    for (const char* time : {"21:25:15", "21:24:30", "21:24:01", "21:23:08"})
+        endpoint->events.push_back(record(time, "original_delete", "denied", ".env"));
+    endpoint->events.push_back(found("helper", "M3"));
+    endpoint->events.push_back(found("unpinned", "M2"));
+    showOverview();
+    press("Журнал событий");
+    await("4\u00A0раза");
+    By::text("21:23:08 - 21:25:15 UTC").check(visible());
+    By::text(ru::subject("mcp", "helper")).check(visible());
+    By::text(ru::subject("mcp", "unpinned")).check(visible());
+    saveScreenshot("events-merged");
+}
+
+TEST_F(DesktopTest, ComparisonMarksLinesLikeGit) {
+    open(Json::array({session("review", Json::array({change("edit", "src/calc.py")}))}));
+    endpoint->preview = {{"before", "def add(a, b):\n    return a - b\n"}, {"after", "def add(a, b):\n    return a + b\n"}};
+    show();
+    await("Разрешить изменения в проекте?");
+    By::text("Разрешить…").perform(click());
+    await(ru::apply + std::string("  0"));
+    if (!absent(ru::expand)) press(ru::expand);
+    press("Сравнить");
+    await("Удаляется строк: 1");
+    By::text("Добавляется строк: 1").check(visible());
+    By::text("-").check(visible());
+    By::text("+").check(visible());
+    By::text("def add(a, b):").check(visible());
+    By::text("    return a - b").check(visible());
+    By::text("    return a + b").check(visible());
+    saveScreenshot("compare-edit");
+}
+
+TEST_F(DesktopTest, ComparisonOfADeletedFileIsAllRed) {
+    auto gone = change("delete", "rollback.txt");
+    gone["after"] = nullptr;
+    open(Json::array({session("review", Json::array({gone}))}));
+    endpoint->preview = {{"before", "one\ntwo\n"}, {"after", ""}};
+    show();
+    await("Разрешить изменения в проекте?");
+    By::text("Разрешить…").perform(click());
+    await(ru::apply + std::string("  0"));
+    if (!absent(ru::expand)) press(ru::expand);
+    press("Сравнить");
+    await("Файл будет удалён");
+    By::text("Удаляется строк: 2").check(visible());
+    EXPECT_TRUE(absent("+"));
+    saveScreenshot("compare-delete");
 }
 
 TEST_F(DesktopTest, ProposalDialogDisallowsEverything) {

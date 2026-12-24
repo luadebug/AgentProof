@@ -73,6 +73,16 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse((self.home / 'new.pem').exists())
         self.assertFalse((self.home / 'new.pub').exists())
 
+    def test_finding_leaves_without_its_local_names(self):
+        found = event('config_finding', 'danger', session='config', policy='config', scope='project', family='mcp',
+                      sha256='d' * 64, rules=['M3'], root='/home/me/shop', entry='mcpServers.payroll', object='mcp',
+                      name='payroll', path='/home/me/shop/.mcp.json')
+        self.export([found])
+        self.verify()
+        text = self.bundle.read_text(encoding='utf-8')
+        self.assertNotIn('payroll', text)
+        self.assertNotIn('shop', text)
+
     def test_wrong_key_tamper_and_policy_mismatch(self):
         events = [event('git_push', 'denied'), event('session', 'failed')]
         self.export(events, '--expected-policy', 'c' * 64, ok=False)

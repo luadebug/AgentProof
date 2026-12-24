@@ -68,7 +68,7 @@ class Walk(record.Recorder):
         self.x.screen().root.clear_area()
         self.keymap()
         self.extra, self.others = [], set()
-        self.keep, self.clicks, self.steps = [], [], []
+        self.keep, self.clicks, self.steps, self.frames_drawn = [], [], [], []
         self.started, self.segments = time.monotonic(), []
         self.at = (1500, 500)
         if chapter.prepare:
@@ -244,6 +244,25 @@ class Walk(record.Recorder):
         self.move(x + half + 6, y + 2)
         self.say(text)
 
+    def reveal(self, path, text, *lines):
+        """Open the file PATH in a text editor and say TEXT; then frame every (piece of a line, explanation)."""
+        clean = {k: v for k, v in self.env.items() if k not in ('LD_LIBRARY_PATH', 'GTK_THEME')}
+        editor = subprocess.Popen(['/usr/bin/gnome-text-editor', '--standalone', path], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, env=dict(clean, GSK_RENDERER='cairo', GDK_BACKEND='x11'))
+        window = self.place(Path(path).name, (120, 60, 1680, 840))
+        self.keyboard(window)
+        time.sleep(1)
+        self.say(text)
+        for caption, explanation in lines:
+            x, y, half = self.spot(caption, area=(120, 130, 1680, 770))
+            start = self.now()
+            self.say(explanation)
+            self.frames_drawn.append((start, self.now(), x - half - 14, y - 26, x + half + 14, y + 26))
+        editor.terminate()
+        editor.wait(20)
+        self.wait(lambda: self.top().id == self.main.id, 20, what='the closed editor')
+        self.keyboard(self.main)
+
     def write(self, text, pace=0.045):
         start = self.now()
         self.type(text, pace)
@@ -318,6 +337,9 @@ class Walk(record.Recorder):
             add(2, start, start + 0.75, 'Ring',
                 f'{{\\pos({x},{y})\\fscx60\\fscy60\\t(0,350,\\fscx130\\fscy130)\\fad(0,250)\\p1}}'
                 'm -26 0 b -26 -14 -14 -26 0 -26 b 14 -26 26 -14 26 0 b 26 14 14 26 0 26 b -14 26 -26 14 -26 0{\\p0}')
+        for start, end, left, top, right, bottom in self.frames_drawn:
+            add(2, shown(start), shown(end), 'Ring', f'{{\\pos(0,0)\\p1}}m {left} {top} l {right} {top} {right} {bottom} '
+                                                     f'{left} {bottom}{{\\p0}}')
         for start, end, speed in parts:
             if speed > 1:
                 add(2, shown(start), shown(end), 'Fast', f'ускорено в {speed} раз')
@@ -415,7 +437,7 @@ VIEWS = dict(terminal='crop=950:760:0:0,', desktop='crop=960:620:955:70,', both=
 def explain(out, chapter, number):
     """Enlarge and caption the clips of an existing recording; a clip freezes while its caption is being read."""
     with tempfile.TemporaryDirectory() as folder:
-        walk = SimpleNamespace(work=Path(folder), number=number, chapter=chapter, clicks=[], steps=[])
+        walk = SimpleNamespace(work=Path(folder), number=number, chapter=chapter, clicks=[], steps=[], frames_drawn=[])
         graph, position = [], 0
         for i, (start, end, view, text) in enumerate(chapter.clips):
             seconds = max(end - start, 2.4, len(text) / 15)
