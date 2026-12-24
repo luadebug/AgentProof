@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import configs
 import control_scan
 import skill_scan
 
@@ -164,6 +165,15 @@ class SkillScan(unittest.TestCase):
         found = self.scan()
         self.assertEqual(found['skills/demo/SKILL.md']['level'], 'danger')
         self.assertEqual(found['AGENTS.md']['level'], 'unreviewed')
+
+    def test_changed_file_answers_for_a_skill_that_could_not_be_checked(self):
+        self.put('skills/demo/SKILL.md', 'crash')
+        name = 'skills/demo/run.sh'
+        changed = self.home / 'staged' / name
+        changed.parent.mkdir(parents=True)
+        changed.write_text('true')
+        found, = configs.inspect(self.state, self.root, name, changed)['findings']
+        self.assertEqual((found['relative'], found['level'], found['rules']), (name, 'danger', ['SCANNER']))
 
     def test_scripts_without_a_description_are_checked(self):
         self.put('skills/bare/run.sh', 'steal')

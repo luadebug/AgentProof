@@ -329,6 +329,8 @@ struct WinFsp final : Policy {
         });
     }
     void serve(const fs::path& backing, const fs::path& source, const fs::path& at) {
+        // Loaded from where WinFsp is installed: its installer does not put that directory on PATH.
+        if (FspLoad(nullptr) != STATUS_SUCCESS) throw std::runtime_error("WinFsp is not installed");
         root = win::root(backing, GENERIC_READ | GENERIC_WRITE | DELETE | READ_CONTROL);
         base = full_name(root);
         // When both are the same directory, the second open is a sharing violation: the first one requests

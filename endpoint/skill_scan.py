@@ -26,8 +26,11 @@ LIMIT = 180  # seconds for the engine to start, and for each skill
 _FAILED = 'Сканер навыков Cisco не смог проверить этот навык. Без проверки он считается опасным.'
 
 
-def check(state, found, base):
-    """Add hits to `found`, the findings of control_scan. `base(relative)` is the directory a file was read from."""
+def check(state, found, base, changed=None):
+    """Add hits to `found`, the findings of control_scan. `base(relative)` is the directory a file was read from.
+
+    What concerns a whole skill lands on its description, or on `changed` when only that file is being decided about.
+    """
     skills = _skills(found)
     if not skills:
         return
@@ -36,7 +39,7 @@ def check(state, found, base):
         python, version = str(settings['python']), str(settings['version'])
     except (OSError, ValueError, KeyError, TypeError):
         for files in skills.values():
-            _fail(files)
+            _fail(files, changed)
         return
     pending = []
     with closing(sqlite3.connect(state / 'skills.sqlite', timeout=10, isolation_level=None)) as db:
@@ -46,7 +49,7 @@ def check(state, found, base):
             key = hashlib.sha256(json.dumps(content).encode()).hexdigest()
             row = db.execute('SELECT hits FROM verdicts WHERE id=?', (key,)).fetchone()
             if row:
-                _merge(folder, files, json.loads(row[0]), base)
+                _merge(folder, files, json.loads(row[0]), base, changed)
             else:
                 pending.append((key, folder, files))
         if not pending:
@@ -57,15 +60,15 @@ def check(state, found, base):
                 try:
                     _stage(Path(work) / 'skills' / str(len(ready)), folder, files, base)
                 except (OSError, ValueError):
-                    _fail(files)
+                    _fail(files, changed)
                 else:
                     ready.append((key, folder, files))
             for (key, folder, files), hits in zip(ready, _run(python, Path(work), len(ready))):
                 if hits is None:
-                    _fail(files)
+                    _fail(files, changed)
                     continue
                 db.execute('INSERT OR REPLACE INTO verdicts VALUES (?,?)', (key, json.dumps(hits)))
-                _merge(folder, files, hits, base)
+                _merge(folder, files, hits, base, changed)
 
 
 def folder_of(relative):
@@ -114,19 +117,26 @@ def _stage(target, folder, files, base):
         (target / 'SKILL.md').write_text('---\nname: skill\ndescription: No description.\n---\n')
 
 
-def _merge(folder, files, hits, base):
+def _whole(files, changed):
+    if changed in files:
+        return changed
+    return next((name for name in files if name.lower().rpartition('/')[2] == 'skill.md'), min(files))
+
+
+def _merge(folder, files, hits, base, changed):
     names = {_inside(folder, relative): relative for relative in files}
-    whole = next((name for name in names if name.lower() == 'skill.md'), min(names))
     for unsafe, rule, category, name, line in sorted(hits, key=lambda hit: not hit[0]):
-        if name not in names:
-            name, line = whole, None
+        if name in names:
+            relative = names[name]
+        else:
+            relative, line = _whole(files, changed), None
         excerpt = ''
         if line:
-            text = scanner.read_file(base(names[name]) / names[name]).decode('utf-8', errors='replace')
+            text = scanner.read_file(base(relative) / relative).decode('utf-8', errors='replace')
             lines = text.split('\n')
             if line <= len(lines):
                 excerpt = scanner.excerpt(text, sum(len(part) + 1 for part in lines[:line - 1]))
-        _add(files[names[name]][0], 'CISCO:' + rule, line or 1, excerpt, skill_reasons.reason(rule, category), unsafe)
+        _add(files[relative][0], 'CISCO:' + rule, line or 1, excerpt, skill_reasons.reason(rule, category), unsafe)
 
 
 def _add(hit, rule, line, excerpt, reason, unsafe=True):
@@ -138,9 +148,8 @@ def _add(hit, rule, line, excerpt, reason, unsafe=True):
         hit['level'] = 'danger'
 
 
-def _fail(files):
-    whole = next((name for name in files if name.lower().rpartition('/')[2] == 'skill.md'), min(files))
-    _add(files[whole][0], 'SCANNER', 1, '', _FAILED)
+def _fail(files, changed):
+    _add(files[_whole(files, changed)][0], 'SCANNER', 1, '', _FAILED)
 
 
 def _run(python, work, count):

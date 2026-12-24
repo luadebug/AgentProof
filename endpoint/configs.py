@@ -96,7 +96,7 @@ def check_changed_skill(state, root, relative, file, scope, rules, found):
     if relative not in skill:
         return
     skill[relative] = found
-    skill_scan.check(state, [hit for hits in skill.values() for hit in hits], base.get)
+    skill_scan.check(state, [hit for hits in skill.values() for hit in hits], base.get, relative)
 
 
 def demo():

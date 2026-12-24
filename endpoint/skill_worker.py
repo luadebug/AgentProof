@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 POLICY = 'balanced'
 
@@ -19,13 +20,21 @@ def describe(output):
 
 
 OWN = Path(sys.prefix).resolve()
+allowed = threading.local()
 
 
 def local_only(event, args):
     """Skills are read, never run, and nothing about them leaves the computer: hold the scanner to that."""
-    if event in ('subprocess.Popen', '_winapi.CreateProcess'):
+    if event == 'subprocess.Popen':
         # It evaluates its rules in a program of its own package.
         if Path(str(args[0] or args[1]).strip('"')).resolve().is_relative_to(OWN):
+            allowed.start = True
+            return
+        raise PermissionError(event)
+    if event == '_winapi.CreateProcess':
+        # Python 3.13 reports a garbled command line here. Popen raises this event right after its own.
+        if getattr(allowed, 'start', False):
+            allowed.start = False
             return
         raise PermissionError(event)
     if event in ('socket.connect', 'socket.getaddrinfo', 'socket.sendto', 'os.system', 'os.exec',
