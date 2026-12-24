@@ -337,6 +337,8 @@ def boot_machine(session, vm, kernel, listeners, tags, tasks, memory, cpu, bwrap
                 if os.read(3, 1) != b'G':
                     machine.kill()
                     return
+                # A resize during the boot may have reached nobody: tell the guest the current size.
+                os.kill(os.getpid(), signal.SIGWINCH)
                 ctl.sendall(b'G')
             elif byte == b'X':
                 status = ctl.recv(1)

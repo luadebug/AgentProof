@@ -540,6 +540,8 @@ print('finished')
         self.assertIn('finished', output)
         if not WINDOWS:
             self.assertIn('Read-only file system', output)
+        # The push must fail because access is blocked, not because the guest's git is broken.
+        self.assertNotIn('shared library', output)
         self.assertEqual(observe(self.project / '.git'), git_before)
         self.assertEqual(list((remote / 'refs/heads').iterdir()), [])
         self.assertTrue(self.history(doc, 'git_metadata'))
@@ -780,6 +782,41 @@ print('typed ' + input() + '.', flush=True)
         self.assertEqual(doc['backend'], 'vm')
         self.assertEqual({c['path'] for c in doc['changes']}, {'main.py'})
         self.assertEqual((self.project / 'main.py').read_text(), 'print("hello")\n')
+
+    @unittest.skipUnless(DARWIN or os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not available')
+    def test_terminal_resized_while_the_machine_boots(self):
+        import fcntl
+        import pty
+        import struct
+        import termios
+        self.policy({'backend': 'vm'})
+        session = self.create('for i in $(seq 50); do [ "$(stty size)" = "30 100" ] && break; sleep 0.1; done; '
+                              'echo "size: $(stty size)."')
+        pid, terminal = pty.fork()
+        if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+            os.execve(BIN, [str(BIN), 'attach', session['id']], self.env)
+        self.addCleanup(os.close, terminal)
+        output = []
+
+        def read():
+            try:
+                while data := os.read(terminal, 4096):
+                    output.append(data)
+            except OSError:  # Linux ends a terminal without a writer with EIO.
+                pass
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        machine = self.state / session['id'] / 'vm'
+        deadline = time.monotonic() + WAIT
+        while not machine.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        time.sleep(3 if DARWIN else 0.3)
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, b''.join(output))
+        reader.join(timeout=10)
+        self.assertIn(b'size: 30 100.', b''.join(output))
 
     # --- host tools ---
 

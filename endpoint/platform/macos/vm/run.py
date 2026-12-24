@@ -191,6 +191,9 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
                 if os.read(handshake, 1) != b'G':
                     machine.kill()
                     return
+                # A resize during the boot may have reached nobody: tell the guest the current size.
+                if agent:
+                    os.kill(os.getpid(), signal.SIGWINCH)
                 ctl.sendall(b'G')
             elif byte == b'X':
                 status = ctl.recv(1)

@@ -90,6 +90,16 @@ def unpack(archive, dest):
                     '--exclude=.post-install'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def complete(archives, rootfs):
+    """Every library a package asks for must be in the image: a missing one breaks its programs only when they run."""
+    for archive in archives:
+        info = subprocess.run(['tar', 'xzOf', str(archive), '.PKGINFO'], check=True, capture_output=True, text=True)
+        for line in info.stdout.splitlines():
+            name = line.removeprefix('depend = so:')
+            if name != line and not any((rootfs / folder / name).exists() for folder in ('lib', 'usr/lib')):
+                raise SystemExit(f'agentproof-vm-image: {archive.name} needs {name}; add its package to image.lock.json')
+
+
 def run(command, env=None):
     subprocess.run(command, check=True, env=env)
 
@@ -137,8 +147,10 @@ def build(output, cache, clang, clangxx, lld):
     artifacts = fetch([LOCK['minirootfs'], LOCK['omp'], *LOCK['runtime'], *LOCK['build'], *LOCK['kernel']], cache)
     rootfs, sysroot, kv = work / 'rootfs', work / 'sysroot', work / 'kernel'
     unpack(artifacts[Path(LOCK['minirootfs']['url']).name], rootfs)
-    for item in LOCK['runtime']:
-        unpack(artifacts[f"{item['name']}-{item['version']}.apk"], rootfs)
+    runtime = [artifacts[f"{item['name']}-{item['version']}.apk"] for item in LOCK['runtime']]
+    for archive in runtime:
+        unpack(archive, rootfs)
+    complete(runtime, rootfs)
     shutil.copytree(rootfs, sysroot, symlinks=True)
     for item in LOCK['build']:
         unpack(artifacts[f"{item['name']}-{item['version']}.apk"], sysroot)
