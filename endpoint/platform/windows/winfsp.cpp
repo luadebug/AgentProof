@@ -148,8 +148,13 @@ struct WinFsp final : Policy {
     static NTSTATUS security_by_name(FSP_FILE_SYSTEM* fs, PWSTR name, PUINT32 attrs, PSECURITY_DESCRIPTOR sd, SIZE_T* size) {
         return safely([&]() -> NTSTATUS {
             auto& s = self(fs); s.touch(); const auto rel = relpath(name);
-            if (s.secret(rel) && s.live(s.key(rel))) return policy(s.guarded(s.key(rel)));
-            auto file = s.open(rel, GENERIC_READ); if (!file) return error();
+            if (s.secret(rel) && s.refused(s.key(rel))) return policy(s.guarded(s.key(rel)));
+            auto file = s.open(rel, GENERIC_READ);
+            if (!file) {
+                const auto status = error();
+                if (status == STATUS_OBJECT_NAME_NOT_FOUND) s.missing(s.key(rel));
+                return status;
+            }
             FSP_FSCTL_FILE_INFO st{}; const auto status = info(file, &st); if (status < 0) return status;
             if (attrs) *attrs = st.FileAttributes;
             return size ? s.descriptor(sd, size) : STATUS_SUCCESS;
@@ -297,6 +302,7 @@ struct WinFsp final : Policy {
     static NTSTATUS read_directory(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR, PWSTR marker, PVOID buffer, ULONG length, PULONG transferred) {
         return safely([&]() -> NTSTATUS {
             auto& s = self(fs); s.touch(); auto& c = *static_cast<OpenFile*>(context); NTSTATUS status = STATUS_SUCCESS;
+            if (!marker) s.missing(s.key(c.rel));
             if (FspFileSystemAcquireDirectoryBuffer(&c.directory, marker == nullptr, &status)) {
                 try {
                     win::children(c.file, [&](const std::wstring& name) {

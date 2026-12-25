@@ -100,6 +100,8 @@ json create(const fs::path& home, const Args& args) {
         auto baseline = configs::snapshot(home, root, dir / "workspace", rules);
         save(dir / "baseline.json", baseline);
         for (const char* name : {"home", "home-mnt", "mnt"}) fs::create_directory(dir / name);
+        // Empty, so that a look for a key arrives as the name of that key and not only of the folder.
+        for (const char* name : agent::key_folders) fs::create_directory(dir / "home" / name);
         save(dir / "launch.json", {{"model", model}, {"inference", !profile.empty()},
                                    {"command", custom ? json(Args(args.begin() + 4, args.end())) : json(nullptr)}});
         json doc{{"id", id}, {"agent", custom ? executable.filename().string() : "omp"},

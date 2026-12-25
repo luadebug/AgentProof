@@ -13,6 +13,15 @@ using json = nlohmann::json;
 using namespace std::chrono_literals;
 namespace {
 fs::path bin() { return platform::program().parent_path(); }
+
+template<typename Names>
+bool within(const fs::path& path, const Names& names) {
+    return std::any_of(path.begin(), path.end(), [&](const fs::path& part) {
+        auto name = part.string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+        return std::find(names.begin(), names.end(), name) != names.end();
+    });
+}
 } // namespace
 
 json helper(const std::string& script, const Args& args, platform::Handle input) {
@@ -43,6 +52,9 @@ void validate_profile(const std::string& id, const fs::path& output) {
     }
     throw std::runtime_error("Unknown or unauthorized inference profile");
 }
+
+bool harness_path(const fs::path& path) { return within(path, std::array{".omp", ".pi"}); }
+bool key_folder(const fs::path& path) { return within(path, key_folders); }
 
 bool protected_path(const fs::path& path, const json& rules) {
     const auto relative = path.generic_string();

@@ -1,7 +1,9 @@
 #include "resources.hpp"
+#include "platform.hpp"
 
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
@@ -29,6 +31,16 @@ std::string read_line(const std::string& file) {
     return line;
 }
 
+// Since version 254 systemd-run replaces ${...} in the command it starts, unless told not to.
+bool expands() {
+    static const bool result = [] {
+        const auto [status, text] = platform::run({manager, "--version"});
+        int version = 0;
+        return status == 0 && std::sscanf(text.c_str(), "systemd %d", &version) == 1 && version >= 254;
+    }();
+    return result;
+}
+
 std::uint64_t limit(const json& rules, const char* key) { return rules.at(key).get<std::uint64_t>(); }
 } // namespace
 
@@ -53,7 +65,9 @@ pid_t spawn(const std::vector<std::string>& args, int handshake, int target, con
         "-p", "CPUQuota=" + std::to_string(limit(rules, "cpu_percent")) + "%",
         "-p", "MemoryMax=" + std::to_string(limit(rules, "memory_mib")) + "M",
         "-p", "MemorySwapMax=0",
-        "-p", "TasksMax=" + std::to_string(limit(rules, "tasks")), "--"};
+        "-p", "TasksMax=" + std::to_string(limit(rules, "tasks"))};
+    if (expands()) command.emplace_back("--expand-environment=no");
+    command.emplace_back("--");
     command.insert(command.end(), args.begin(), args.end());
     std::vector<char*> argv;
     for (auto& arg : command) argv.push_back(arg.data());

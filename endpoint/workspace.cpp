@@ -38,9 +38,14 @@ int Policy::guarded(const std::string& rel) {
     if (secret(rel)) {
         // Credentials are withheld for everyone; the rest is the administrator's policy.
         static const json defaults{{"exclude", json::array()}, {"git_history", true}};
-        return deny(agent::protected_path(rel, defaults) ? "credential" : "withheld", rel), EACCES;
+        const bool credential = agent::protected_path(rel, defaults) && !agent::harness_path(rel);
+        return deny(credential ? "credential" : "withheld", rel), EACCES;
     }
-    if (git(rel)) return deny("git_metadata", rel), EROFS;
+    if (git(rel)) {
+        // `git diff` locks the index to refresh its file times and goes on without it. Nothing to report.
+        if (!rel.ends_with(".git/index.lock")) deny("git_metadata", rel);
+        return EROFS;
+    }
     return 0;
 }
 
@@ -49,9 +54,19 @@ bool Policy::live(const std::string& rel) {
     return originals.contains(rel);
 }
 
-void Policy::deny(const char* action, const std::string& rel) {
+bool Policy::refused(const std::string& rel) { return secret(rel) && !agent::harness_path(rel) && live(rel); }
+
+void Policy::missing(const std::string& rel, const std::string& program) {
+    if (!plain || !agent::key_folder(rel)) return;
+    // The sandbox runs omp as /agent. A virtual machine hides who asked, so its server stands for omp too.
+    const bool harness = program.empty() || program == "agent" || program.starts_with("qemu") || program == "virtiofsd";
+    static const std::set<std::string> startup{".aws/config", ".aws/credentials", ".ssh/config"};
+    if (!harness || !startup.contains(rel)) deny("credential", "~/" + rel, "absent");
+}
+
+void Policy::deny(const char* action, const std::string& rel, const char* outcome) {
     std::lock_guard lock(mutex);
-    ++denials[{action, rel}];
+    ++denials[{action, outcome, rel}];
 }
 
 void Policy::forget(const std::string& rel) {
@@ -267,7 +282,7 @@ json Filesystem::drain() {
     json out = std::move(impl->events);
     impl->events = json::array();
     for (const auto& [key, count] : impl->denials)
-        out.push_back({{"action", key.first}, {"outcome", "denied"}, {"path", key.second}, {"count", count}});
+        out.push_back({{"action", key[0]}, {"outcome", key[1]}, {"path", key[2]}, {"count", count}});
     impl->denials.clear();
     return out;
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "platform.hpp"
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -13,6 +14,11 @@ nlohmann::json helper(const std::string& script, const Args& args, platform::Han
 nlohmann::json broker(const Args& args);
 nlohmann::json inventory(const std::filesystem::path& storage);
 void validate_profile(const std::string& id, const std::filesystem::path& output = {});
+// A folder of omp's own settings. It is withheld like a credential, but omp looks into it at every start.
+bool harness_path(const std::filesystem::path& path);
+// Folders of the home directory in which people keep keys.
+inline constexpr std::array key_folders{".ssh", ".aws", ".gnupg", ".kube"};
+bool key_folder(const std::filesystem::path& path);
 bool protected_path(const std::filesystem::path& path, const nlohmann::json& rules);
 
 // The inference broker for one session. DIRECTORY/api is where the sandbox reaches it.

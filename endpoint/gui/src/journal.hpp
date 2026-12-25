@@ -26,7 +26,7 @@ inline std::chrono::sys_seconds moment(std::string_view utc) {
 
 // A refusal of the system, not a decision of a person.
 inline bool refusal(const Json& e) {
-    return e.at("outcome") == "denied" && e.at("action") != "intervention" &&
+    return (e.at("outcome") == "denied" || e.at("outcome") == "absent") && e.at("action") != "intervention" &&
            (!e.contains("reviewer") || e.at("reviewer").is_null());
 }
 

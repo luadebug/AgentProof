@@ -251,6 +251,17 @@ struct Fuse final : Policy {
 
     static Fuse& self() { return *static_cast<Fuse*>(fuse_get_context()->private_data); }
 
+    // The file name of the calling program, or nothing where the system does not tell it.
+    static std::string caller() {
+#ifdef __linux__
+        std::error_code failed;
+        return std::filesystem::read_symlink("/proc/" + std::to_string(fuse_get_context()->pid) + "/exe", failed)
+            .filename().string();
+#else
+        return {};
+#endif
+    }
+
     // Parent directory descriptor plus final component.
     int parent(const std::string& rel, Fd& dir, std::string& name) const {
         const auto slash = rel.rfind('/');
@@ -388,11 +399,14 @@ struct Fuse final : Policy {
         if (rel.empty()) return ::fstat(s.root, st) ? -errno : 0;
         // A withheld original is absent from the copy; the agent is told it is denied, and the attempt is
         // recorded. A protected name that never existed stays ENOENT, as programs probing optional files expect.
-        if (s.secret(rel) && s.live(rel)) return -s.guarded(rel);
+        if (s.refused(rel)) return -s.guarded(rel);
         Fd dir;
         std::string name;
         if (int e = s.parent(rel, dir, name)) return e;
-        return ::fstatat(dir.fd, name.c_str(), st, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
+        if (!::fstatat(dir.fd, name.c_str(), st, AT_SYMLINK_NOFOLLOW)) return 0;
+        const int error = errno;
+        if (error == ENOENT && s.plain) s.missing(rel, caller());
+        return -error;
     }
 
     static int readlink(const char* path, char* buf, size_t size) {
@@ -434,6 +448,7 @@ struct Fuse final : Policy {
         int error = 0;
         auto names = list(path, error);
         if (error) return -error;
+        if (s.plain && offset == 0) s.missing(relative(path), caller());
         std::lock_guard lock(s.mutation);
         auto& cursors = s.cursors[relative(path)];
         for (auto& name : names)

@@ -267,6 +267,18 @@ json review(const fs::path& dir, const Args& args) {
         return result;
     }
     require(doc.at("revision") == args[2], "Stale approval revision");
+    if (args[0] == "accept") {
+        require(args.size() == 4, "Expected one change path");
+        const auto& change = find_item(args[3]);
+        require(change.at("rule") == "risk" && policy(platform::state_root()).at("danger") == "employee",
+                "Operation requires a stronger policy decision");
+        require(doc.contains("previews") && doc.at("previews").value(args[3], "") == args[2],
+                "Preview this configuration revision before applying it");
+        doc["accepted"][args[3]] = args[2];
+        event(doc, "accept", "accept", args[3], true);
+        save(file, doc);
+        return visible(std::move(doc));
+    }
     const Args selected(args.begin() + 3, args.end());
     if (selected.empty()) {
         doc["state"] = "rejected";
@@ -284,14 +296,16 @@ json review(const fs::path& dir, const Args& args) {
         for (const auto& path : selected) {
             require(!git_metadata(path) && !git_metadata(root), "Git metadata is protected");
             const auto& item = find_item(path);
-            require(!agent::protected_path(path, rules) && item.at("rule") == "employee",
+            const bool accepted = item.at("rule") == "risk" && doc.contains("accepted") &&
+                                  doc.at("accepted").value(path, "") == args[2];
+            require(!agent::protected_path(path, rules) && (item.at("rule") == "employee" || accepted),
                     "Operation requires a stronger policy decision");
             auto inspected = configs::inspect_change(dir, root, item);
             require(item.value("control", false) == !inspected.is_null(), "Changed configuration classification");
             if (!inspected.is_null()) {
                 require(doc.contains("previews") && doc.at("previews").value(path, "") == args[2],
                         "Preview this configuration revision before applying it");
-                require(!configs::dangerous(inspected.at("findings")), "Administrator approval required");
+                require(accepted || !configs::dangerous(inspected.at("findings")), "Administrator approval required");
                 require(inspected.at("findings") == item.at("findings"), "Configuration review is stale");
             }
         }
@@ -401,7 +415,7 @@ json dispatch(const Args& args) {
     }
     require(args.size() >= 2, "Invalid session identifier");
     const auto dir = store::session(home, args[1]);
-    if (cmd == "preview" || cmd == "decide") return review(dir, args);
+    if (cmd == "preview" || cmd == "accept" || cmd == "decide") return review(dir, args);
     if (cmd == "show") return visible(observed(dir));
     if (cmd == "attach") return visible(supervisor::attach(home, dir));
     if (cmd == "resume") {

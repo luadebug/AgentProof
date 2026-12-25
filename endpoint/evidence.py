@@ -36,7 +36,7 @@ OUTCOMES = {
     'hidden_text': {'removed'},
     'mcp_tool': {'hidden'},
     'config_finding': {'danger', 'unreviewed'},
-    **{action: {action} for action in ('trust', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')},
+    **{action: {action} for action in ('trust', 'accept', 'baseline', 'exclude', 'quarantine', 'restore', 'delete')},
 }
 EXTRA = {
     'workspace.proposed': {'count', 'files'},

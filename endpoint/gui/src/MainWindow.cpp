@@ -226,7 +226,11 @@ bool aboutPhrase(const Json& event) { return event.value("kind", string{}) == "p
 bool aboutSpace(const Json& event) { return event.value("kind", string{}) == "space"; }
 bool countsFiles(const Json& event) { return event.contains("count") && !aboutPhrase(event) && !aboutSpace(event); }
 
+// A secret that never entered the container: programs look for optional files like .env at every start.
+bool notGiven(const Json& event) { return event.at("action") == "credential" && event.at("outcome") == "denied"; }
+
 string eventName(const Json& event) {
+    if (event.at("outcome") == "absent") return ru::keysTitle;
     return aboutPhrase(event) ? ru::phraseTitle : ru::event(aboutSpace(event) ? "space" : field(event, "action"));
 }
 
@@ -235,6 +239,7 @@ string eventResult(const Json& event) {
     const bool allowed = outcome == "allowed";
     if (aboutPhrase(event)) return allowed ? ru::phraseAllowed : ru::phraseDenied;
     if (aboutSpace(event)) return allowed ? ru::spaceAdded : ru::spaceKept;
+    if (notGiven(event)) return ru::notGiven;
     return ru::event(outcome);
 }
 
@@ -521,6 +526,12 @@ private:
         }
     }
 
+    // Lists of a session that are announced again only when they grow.
+    static constexpr const char* warnings[] = {"hidden_tools", "key_probes"};
+    static string warningKey(const Json& s, const char* found) {
+        return field(s, "id") + "/" + found + "/" + std::to_string(s.at(found).size());
+    }
+
     static string interventionKey(const Json& s) {
         return field(s, "id") + "/intervention/" + field(s.at("intervention"), "revision");
     }
@@ -534,11 +545,10 @@ private:
             return;
         }
         if (alert || page == Page::preview || page == Page::confirm) return;
-        for (const auto& s : sessions) {
-            const auto tools = s.find("hidden_tools");
-            if (tools == s.end() || !announced.insert(field(s, "id") + "/tools/" + std::to_string(tools->size())).second)
-                continue;
-            showHiddenTools(s);
+        for (const auto& s : sessions) for (const auto* found : warnings) {
+            if (!s.contains(found) || !announced.insert(warningKey(s, found)).second) continue;
+            if (found == string("key_probes")) showKeyProbes(s);
+            else showHiddenTools(s);
             return;
         }
         checkAlerts = false;
@@ -565,8 +575,8 @@ private:
                 if (s.at("state") == "failed" || s.at("state") == "interrupted")
                     announced.insert(field(s, "id") + field(s, "state"));
             for (const auto& s : sessions)
-                if (!active(s) && s.contains("hidden_tools"))
-                    announced.insert(field(s, "id") + "/tools/" + std::to_string(s.at("hidden_tools").size()));
+                if (!active(s)) for (const auto* found : warnings)
+                    if (s.contains(found)) announced.insert(warningKey(s, found));
             initialList = false;
         }
         if (alert && !configOpen && !alert->isClosed()) {
@@ -783,6 +793,7 @@ private:
         add(ru::deviceRule, ru::rule(field(policy, "device")));
         add(ru::gitRule, ru::rule(field(policy, "git")));
         add(ru::inferenceRule, ru::rule(field(policy, "inference")));
+        add(ru::dangerRule, ru::rule(policy.value("danger", "employee")));
         body->addView(rules);
         body->addView(column({text(ru::policyHelp, muted), detail(ru::version + field(policy, "version"), muted)}, 5_dp));
     }
@@ -974,12 +985,12 @@ private:
         for (auto i = pageOffset; i < last; ++i) {
             const auto& e = events.at(i);
             const auto& outcome = field(e, "outcome");
-            const bool denied = outcome == "denied" || outcome == "refused";
-            const bool partial = outcome == "failed" || outcome == "conflict" || outcome == "interrupted" ||
+            const bool denied = (outcome == "denied" || outcome == "refused") && !notGiven(e);
+            const bool partial = outcome == "failed" || outcome == "conflict" || outcome == "interrupted" || outcome == "absent" ||
                                  outcome == "paused" || outcome == "disconnected";
             // A session that changed nothing still records its (empty) proposal.
             const bool unchanged = outcome == "proposed" && e.value("count", std::size_t{1}) == 0;
-            const bool neutral = outcome == "rejected" || outcome == "stopped" || unchanged;
+            const bool neutral = outcome == "rejected" || outcome == "stopped" || unchanged || notGiven(e);
             const string result = unchanged ? string(ru::noChanges) : eventResult(e);
             auto who = field(e, "agent") + "   /   " + field(e, "session").substr(0, 8);
             if (e.contains("family")) who += "   /   " + ru::family(field(e, "family"));
@@ -995,7 +1006,8 @@ private:
             else if (countsFiles(e))
                 what->addView(label(ru::affected + ru::count(e.at("count").get<std::size_t>()), 13_dp));
             if (e.contains("tool")) what->addView(detail(field(e, "tool")));
-            if (e.value("times", std::size_t{1}) > 1) what->addView(label(ru::times(e.at("times").get<std::size_t>()), 13_dp, red));
+            if (e.value("times", std::size_t{1}) > 1)
+                what->addView(label(ru::times(e.at("times").get<std::size_t>()), 13_dp, denied ? red : muted));
             if (e.contains("objects")) for (const auto& found : e.at("objects"))
                 what->addView(detail(ru::subject(field(found, "object"), field(found, "name"))));
             what->addView(text(who, muted, 12_dp));
@@ -1035,6 +1047,8 @@ private:
     void showAlert(const Json& s, bool proposal);
     void showIntervention(const Json& s);
     void showHiddenTools(const Json& s);
+    void showKeyProbes(const Json& s);
+    void showRisk(const string& path, std::size_t index);
     void sessionPage(const Box& body, const Json& session);
     void previewPage(const Box& body, const Json& session);
     void confirmPage(const Box& body, const Json& session);
@@ -1243,6 +1257,23 @@ void Window::renderConfigs() {
     if (!configMessage.empty()) configFooter->addView(detail(configMessage, configMessage == ru::approvalCopied ? green : red));
     auto close = button(retryLaunch.empty() ? ru::close : ru::cancelLaunch, [this] { alert->close(); });
     if (!confirmAction.empty()) {
+        auto cancel = button(ru::back, [this] {
+            if (pendingConfigs.empty()) return alert->close();
+            confirmAction.clear();
+            configMessage.clear();
+            renderConfigs();
+        });
+        if (confirmAction == "accept") {
+            configBody->addView(heading(ru::riskTitle, 17_dp, red));
+            configBody->addView(detail(field(confirmHit, "path"), muted));
+            configBody->addView(evidence(confirmHit));
+            configBody->addView(text(ru::riskHelp, ink));
+            configBody->addView(text(ru::riskAdvice, muted));
+            cancel->setText(ru::riskDeny);
+            configFooter->addView(row({space(), button(ru::riskAllow, [this] { configAction(confirmAction, confirmHit); },
+                                                       Tone::danger), cancel}));
+            return;
+        }
         const bool remove = confirmAction == "delete";
         const bool restore = confirmAction == "restore";
         const char* warning = remove ? ru::confirmErase : restore ? ru::confirmRestore :
@@ -1252,12 +1283,6 @@ void Window::renderConfigs() {
         configBody->addView(detail(field(confirmHit, "path")));
         configBody->addView(detail(field(confirmHit, "entry"), muted));
         configBody->addView(detail("SHA-256  " + field(confirmHit, "sha256"), muted));
-        auto cancel = button(ru::back, [this] {
-            if (pendingConfigs.empty()) return alert->close();
-            confirmAction.clear();
-            configMessage.clear();
-            renderConfigs();
-        });
         configFooter->addView(row({space(), cancel, button(remove ? ru::erase : restore ? ru::restore : ru::quarantine,
             [this] { configAction(confirmAction, confirmHit); }, remove ? Tone::danger : Tone::primary)}));
         return;
@@ -1343,7 +1368,9 @@ void Window::renderConfigs() {
             actions->addView(button(ru::exclude, [this, hit] { configAction("exclude", hit); }));
         // A document is work, not a setting: it stays where it is.
         if (!document) actions->addView(button(ru::quarantine, [this, hit] { confirmConfig("quarantine", hit); }));
-        if (hit.at("level") == "danger")
+        if (hit.at("level") == "danger" && policy.value("danger", "employee") == "employee")
+            actions->addView(button(ru::acceptRisk, [this, hit] { confirmConfig("accept", hit); }, Tone::link));
+        else if (hit.at("level") == "danger")
             actions->addView(button(ru::approval, [this, hit] {
                 AClipboard::copyToClipboard(AString(hit.at("approval").dump()));
                 configMessage = ru::approvalCopied;
@@ -1642,6 +1669,42 @@ void Window::showHiddenTools(const Json& s) {
     present(ru::toolsTitle, amber, info, row({space(), button(ru::understood, [this] { alert->close(); }, Tone::primary)}));
 }
 
+void Window::showKeyProbes(const Json& s) {
+    alertId = field(s, "id");
+    alertRevision.clear();
+    alertIntervention = false;
+    auto info = column({detail(projectLabel(s), muted)}, 9_dp);
+    for (const auto& path : s.at("key_probes")) info->addView(detail(path.get_ref<const string&>(), ink, true, 15_dp));
+    info->addView(text(ru::keysHelp, muted));
+    present(ru::keysTitle, amber, info, row({space(), button(ru::understood, [this] { alert->close(); }, Tone::primary)}));
+}
+
+// The employee decides alone about a dangerous file, so the window first says what was found and what it can do.
+void Window::showRisk(const string& path, std::size_t index) {
+    const auto* s = current();
+    if (!s || operation.valid()) return;
+    alertId = review.id;
+    alertRevision = review.revision;
+    alertIntervention = false;
+    auto info = column({detail(path, ink, true, 15_dp)}, 9_dp);
+    std::size_t shown = 0;
+    for (const auto& hit : s->at("changes").at(index).at("findings")) {
+        if (hit.at("level") != "danger") continue;
+        info->addView(evidence(hit));
+        if (++shown == 2) break;
+    }
+    info->addView(text(ru::riskHelp, ink));
+    info->addView(text(ru::riskAdvice, muted));
+    auto allow = button(ru::riskAllow, [this, path] {
+        alert->close();
+        request({"accept", review.id, review.revision, path}, [this](Json result) {
+            for (auto& doc : sessions) if (doc.at("id") == result.at("id")) doc = std::move(result);
+            dirty = true;
+        });
+    }, Tone::danger);
+    present(ru::riskTitle, red, info, row({space(), allow, button(ru::riskDeny, [this] { alert->close(); }, Tone::primary)}));
+}
+
 void Window::showAlert(const Json& s, bool proposal) {
     alertId = field(s, "id");
     alertRevision = field(s, "revision");
@@ -1649,7 +1712,7 @@ void Window::showAlert(const Json& s, bool proposal) {
     const bool push = s.value("gitPushDenied", false);
     const auto& changes = s.at("changes");
     const auto restricted = static_cast<size_t>(std::count_if(changes.begin(), changes.end(),
-        [](const auto& c) { return c.at("rule") != "employee"; }));
+        [](const auto& c) { return c.at("rule") != "employee" && c.at("rule") != "risk"; }));
     const bool canSelect = proposal && restricted < changes.size();
     const auto title = canSelect ? ru::alertQuestion : proposal ? ru::alertBlocked : push ? ru::gitPush :
                        s.value("inferenceDenied", false) ? ru::policyBlock : ru::launchFailed;
@@ -1742,6 +1805,11 @@ void Window::sessionPage(const Box& body, const Json& s) {
         if (const auto fix = s.value("fix", string()); !fix.empty()) summary->addView(detail(ru::hostFix + fix, muted));
     }
     if (s.value("gitMetadataDenied", false)) summary->addView(text(ru::gitLocked, red));
+    if (s.contains("key_probes")) {
+        string paths;
+        for (const auto& path : s.at("key_probes")) paths += (paths.empty() ? "" : ", ") + path.get<string>();
+        body->addView(card({heading(ru::keysTitle, 15_dp, amber), detail(paths, ink, true), text(ru::keysHelp)}, amberTint));
+    }
     if (active(s)) {
         summary->addView(text(omp ? ru::terminalActive : ru::persist, muted));
         auto actions = row({});
@@ -1794,7 +1862,8 @@ void Window::sessionPage(const Box& body, const Json& s) {
             if (countsFiles(e)) what += "  " + ru::count(e.at("count").get<std::size_t>());
             if (e.value("times", std::size_t{1}) > 1) what += ",  " + ru::times(e.at("times").get<std::size_t>());
             log->addView(tableRow({label(span(e), 12_dp, muted),
-                                   detail(what), label(eventResult(e), 13_dp, outcome == "denied" ? red : ink)}));
+                                   detail(what), label(eventResult(e), 13_dp, notGiven(e) ? muted : outcome == "denied" ? red :
+                                                                              outcome == "absent" ? amber : ink)}));
             if (++shown == 8) break;
         }
         if (shown) body->addView(log);
@@ -1857,7 +1926,9 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
         auto check = _new<ACheckBox>();
         check->checked() = review.selected.contains(path);
         const bool unread = c.value("control", false) && !c.value("previewed", false);
-        check->setEnabled(rule == "employee" && !unread);
+        const bool accepted = rule == "risk" && c.value("accepted", false);
+        const bool allowed = rule == "employee" || accepted;
+        check->setEnabled(allowed && !unread);
         connect(check->checked().changed, this, [this, path, apply](bool value) {
             if (value) review.selected.insert(path);
             else review.selected.erase(path);
@@ -1886,9 +1957,12 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
         auto info = column({detail(path)}, 3_dp);
         if (c.value("control", false)) {
             info->addView(label(ru::configChange, 13_dp, amber, true));
-            if (unread && rule == "employee") info->addView(label(ru::configDiff, 12_dp, muted));
+            if (unread && (allowed || rule == "risk")) info->addView(label(ru::configDiff, 12_dp, muted));
             if (c.contains("findings")) for (const auto& hit : c.at("findings"))
                 if (hit.at("level") == "danger") info->addView(evidence(hit));
+            if (accepted) info->addView(label(ru::riskAccepted, 13_dp, amber));
+            else if (rule == "risk" && !unread)
+                info->addView(row({button(ru::acceptRisk, [this, path, index] { showRisk(path, index); }, Tone::danger), space()}));
         }
         string metadata;
         if (c.at("type") == "directory") metadata = ru::directory;
@@ -1898,9 +1972,11 @@ void Window::changeGroup(const Box& body, const Json& changes, const string& kin
             };
             metadata = size("before") + "  /  " + size("after");
         }
-        if (rule != "employee") metadata += "   /   " + ru::rule(rule);
-        info->addView(label(metadata, 12_dp, rule == "employee" ? muted : red));
-        group->addView(row({check, info, compare}));
+        if (!allowed) metadata += "   /   " + ru::rule(rule);
+        info->addView(label(metadata, 12_dp, allowed ? muted : red));
+        auto side = container<AVerticalLayout>({compare, space()});
+        side->setExpanding({0, 1});
+        group->addView(row({check, info, side}));
     }
 }
 

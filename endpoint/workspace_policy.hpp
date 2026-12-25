@@ -6,6 +6,7 @@
 #include "platform.hpp"
 #include "workspace.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -63,7 +64,7 @@ struct Policy {
     std::shared_ptr<Pending> pending;
     std::optional<Burst> burst;
     std::deque<std::pair<Clock::time_point, std::string>> recent;
-    std::map<std::pair<std::string, std::string>, std::size_t> denials;
+    std::map<std::array<std::string, 3>, std::size_t> denials; // Action, outcome and path.
     nlohmann::json events = nlohmann::json::array();
     std::atomic<Clock::rep> touched{Clock::now().time_since_epoch().count()};
 
@@ -79,7 +80,13 @@ struct Policy {
     // Project rules for one path: an error number, or 0 when the operation may proceed.
     int guarded(const std::string& rel);
     bool live(const std::string& rel);
-    void deny(const char* action, const std::string& rel);
+    void deny(const char* action, const std::string& rel, const char* outcome = "denied");
+    // Whether REL is an original that must be refused by name. omp's own folders just look absent:
+    // omp retries and then exits when they are refused.
+    bool refused(const std::string& rel);
+    // Records a look for keys in the private home, which never has any. PROGRAM is the caller's executable
+    // where the system tells it. omp itself reads a few of these files at every start, and that is no news.
+    void missing(const std::string& rel, const std::string& program = {});
     void forget(const std::string& rel);
     // A destructive operation on an original: deletion or replacement.
     int destroy(const std::string& rel);

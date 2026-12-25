@@ -50,6 +50,7 @@ inline constexpr char deleteRule[] = "Удаление, замена и очис
 inline constexpr char deviceRule[] = "Прямой доступ к дискам";
 inline constexpr char gitRule[] = "Отправка в Git и данные .git";
 inline constexpr char inferenceRule[] = "Запросы к модели";
+inline constexpr char dangerRule[] = "Опасные файлы и настройки";
 inline constexpr char policyHelp[] = "Правила задаёт администратор. Запрещённые операции и изменения, требующие его решения, нельзя разрешить в этом окне.";
 inline constexpr char version[] = "Версия политики: ";
 inline constexpr char scope[] = "Защита действует только в сеансах AgentProof и их дочерних процессах. Она не распространяется на другие программы и удалённые серверы.";
@@ -68,6 +69,15 @@ inline constexpr char trust[] = "Доверять этой версии";
 inline constexpr char quarantine[] = "В карантин";
 inline constexpr char restore[] = "Восстановить";
 inline constexpr char erase[] = "Удалить навсегда";
+inline constexpr char acceptRisk[] = "Разрешить под мою ответственность…";
+inline constexpr char riskTitle[] = "Этот файл похож на атаку";
+inline constexpr char riskHelp[] = "Агент выполняет текст таких файлов как ваши указания. Он может удалить файлы, отправить данные "
+                                   "наружу или запустить чужую программу от вашего имени.";
+inline constexpr char riskAdvice[] = "Прочитайте, что найдено выше. Если вы не писали этот текст сами или не понимаете, зачем он нужен, "
+                                     "не разрешайте. Решение запишется в журнал с вашим именем.";
+inline constexpr char riskAllow[] = "Понимаю риск, разрешить";
+inline constexpr char riskDeny[] = "Не разрешать";
+inline constexpr char riskAccepted[] = "Вы приняли риск. Отметьте файл, чтобы перенести его.";
 inline constexpr char approval[] = "Запросить разрешение";
 #if defined(_WIN32)
 inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для %ProgramFiles%\\AgentProof\\approved-configs.json.";
@@ -90,7 +100,7 @@ inline constexpr char configRecurrence[] = "Снова появился посл
 inline constexpr char configUnreviewed[] = "Проверьте содержимое. Если оно изменится, AgentProof снова запросит ваше решение.";
 inline constexpr char configContent[] = "Открыть файл";
 inline constexpr char configPersistent[] = "Исключения сохранятся до изменения файлов.";
-inline constexpr char configDangerCopy[] = "Разрешение действует только на рабочую копию. Для переноса в оригинал требуется разрешение администратора.";
+inline constexpr char configDangerCopy[] = "Разрешение действует только на рабочую копию. Перед переносом в оригинал AgentProof спросит ещё раз.";
 inline constexpr char confirmQuarantine[] = "Переместить оригинал в карантин?";
 inline constexpr char confirmEntry[] = "Удалить запись из настроек? Исходный файл сохранится в карантине.";
 inline constexpr char confirmSkill[] = "Переместить каталог навыка вместе со скриптами в карантин?";
@@ -260,6 +270,9 @@ inline constexpr char spaceHelp[] = "Агент ждёт и ничего не п
 inline constexpr char toolsTitle[] = "Опасный инструмент MCP скрыт от агента";
 inline constexpr char toolsHelp[] = "Агент продолжает работу без этих инструментов. Их описания похожи на попытку управлять агентом вместо вас. Проверьте сервер MCP, прежде чем снова подключать его.";
 inline constexpr char understood[] = "Понятно";
+inline constexpr char keysTitle[] = "Агент пытался найти ваши ключи";
+inline constexpr char keysHelp[] = "Ваши ключи в безопасности: в контейнер они не попадают, и агент ничего не нашёл. Обычной работе эти папки "
+                                   "не нужны. Проверьте, какая инструкция, навык или программа попросила об этом.";
 inline constexpr char attempted[] = "Агент пытается: ";
 inline constexpr char affected[] = "Файлов: ";
 inline constexpr char samples[] = "Примеры путей";
@@ -433,6 +446,7 @@ inline std::string kind(std::string_view code) {
 
 inline std::string rule(std::string_view code) {
     if (code == "employee") return "Решение сотрудника";
+    if (code == "risk") return "Опасно: сначала примите риск";
     if (code == "admin") return "Нужен администратор";
     if (code == "deny") return "Запрещено";
     return unknown + std::string(code);
@@ -462,6 +476,7 @@ inline std::string series(std::string_view kind) {
 }
 
 inline constexpr char noChanges[] = "Изменений нет";
+inline constexpr char notGiven[] = "Файл не передан агенту";
 
 inline std::string event(std::string_view code) {
     if (code == "config_finding") return configWarning;
@@ -470,6 +485,7 @@ inline std::string event(std::string_view code) {
     if (code == "baseline") return baseline;
     if (code == "exclude") return "Исключено из сеанса";
     if (code == "trust") return "Версия одобрена";
+    if (code == "accept") return "Риск принят сотрудником";
     if (code == "quarantine") return configQuarantined;
     if (code == "restore") return "Восстановлено";
     if (code == "delete") return "Удалено из карантина";
@@ -478,7 +494,8 @@ inline std::string event(std::string_view code) {
     if (code == "git_metadata") return gitMetadata;
     if (code == "inference") return connection;
     if (code == "intervention") return "Опасная операция агента";
-    if (code == "credential") return "Доступ к ключам и секретам";
+    if (code == "credential") return "Агент искал секретный файл";
+    if (code == "absent") return "Ключей в контейнере нет";
     if (code == "space") return "Место для рабочей копии";
     if (code == "hidden_text") return "Невидимые символы в тексте для модели";
     if (code == "removed") return "Удалены";

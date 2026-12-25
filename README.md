@@ -314,7 +314,9 @@ the same controls even if the model repeats itself.
 </details>
 
 omp itself reads `.env` when it starts (it is a Bun program, and Bun loads `.env`), so the event log
-shows one denied credential read at the start of every session, separate from the agent's own.
+shows **Файл не передан агенту** at the start of every session. This is not an attack. A look for
+`~/.ssh`, `~/.aws`, `~/.gnupg` or `~/.kube` is different: a window opens and says that the container
+holds no keys.
 
 ### Network exfiltration
 
@@ -384,10 +386,13 @@ A finding in the project blocks every launch until it is decided. **Исключ
 the file from the copy and leaves the original in place. **В карантин** removes only the offending
 entry from JSON and TOML, or moves a Markdown file or a whole skill folder, and keeps a backup.
 Restore refuses if the file was recreated, and permanent deletion is only available under
-**Угрозы** > **Карантин**. The employee may trust a **Не проверено** finding. An **Опасно** finding
-needs an administrator: **Запросить разрешение** copies one JSON line for
-`/etc/agentproof/approved-configs.json`, bound to the project, the path, the entry and the SHA-256 of
-the file. Any edit invalidates a decision.
+**Угрозы** > **Карантин**. The employee may trust a **Не проверено** finding. For an **Опасно** finding
+the employee chooses **Разрешить под мою ответственность…**, reads what the file can do and confirms.
+The decision is written to the event log with the employee's name.
+
+A company can forbid that with `"danger": "admin"` in `/etc/agentproof/policy.json`. Then **Запросить
+разрешение** copies one JSON line for `/etc/agentproof/approved-configs.json`, bound to the project, the
+path, the entry and the SHA-256 of the file. Any edit invalidates a decision.
 
 Findings in the home directory (`~/.claude`, `~/.codex`, `~/.omp`, `~/.agents`, `~/.cursor`,
 `~/.config/opencode`, `~/.gemini`) never block a launch, because the session never mounts them.
@@ -396,7 +401,8 @@ hooks and extensions, which are trusted per version only.
 
 During a session, a write to an agent settings file that matches a rule stops the agent and asks.
 **Разрешить** lets the write reach the copy only. Every other settings change is marked in the review
-and must be opened before it can be selected, and the employee cannot apply an **Опасно** change.
+and must be opened before it can be selected. An **Опасно** change also needs the risk to be accepted in a
+separate window, or is refused if the company policy says so.
 
 The administrator can add rules in `/etc/agentproof/config-rules.json`, but cannot disable the
 built-in ones:
@@ -459,8 +465,8 @@ then appears under **Угрозы** > **Карантин**, where **Восста
 </details>
 
 The same check runs before a real agent starts. Here a fresh project has a `.mcp.json` that pipes a
-download into a shell. **Открыть терминал** stops before omp starts. **Запросить разрешение** copies
-the approval line for the administrator, and **Отменить запуск** leaves no session behind:
+download into a shell. **Открыть терминал** stops before omp starts, and **Отменить запуск** leaves no
+session behind. The recording uses `"danger": "admin"`, so the approval goes to the administrator:
 
 ![a real omp launch is blocked by a malicious .mcp.json](docs/media/12-agent-launch-blocked.gif)
 
@@ -718,7 +724,8 @@ copy omits:
   secrets removed from the working tree but still in history stay out of the model's context.
 
 Withheld paths keep their fingerprint in the snapshot, so review still detects a conflict. An attempt
-to open one fails with `Permission denied`. The event log records each attempt as `credential` or
+to open one fails with `Permission denied`. The settings folders of omp (`.omp`, `.pi`) look absent instead,
+because omp does not start when it cannot read them. The event log records each attempt as `credential` or
 `withheld`, and one `workspace/withheld` event per session counts the omitted paths. The log never
 includes file contents.
 
@@ -843,7 +850,7 @@ The reviewer needs no endpoint. Run `python3 endpoint/tests/evidence.py -v` for 
  
 - Local, user-owned regular files and directories only. Limit: 100,000 entries and 2 GiB of file data unless the administrator sets another, 128 directory levels. Symlinks, hard links, nested mounts and unsupported filesystems fail closed. Time, memory, CPU and disk limits are in [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). The launcher attempts copy-on-write and falls back to an independent copy when necessary. No partition changes are made.
 - State resides under `$XDG_STATE_HOME/agentproof` or `~/.local/state/agentproof`. `storage` moves new sessions to another folder. Keep both outside the selected project. Run records and disposable demo originals persist locally. A pending proposal retains staged contents. A normal decision removes the staged copy. Treat the state directory as sensitive.
-- `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit` and `delete` (`employee`, `admin` or `deny`), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
+- `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit`, `delete` and `danger` (`employee`, `admin` or `deny`; `danger` is about files that look like an attack), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
 - `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. A `config_finding` also names its `object` and `name`, such as an MCP server. The desktop app joins repeated refusals of one file, and findings of one file, into one row. The array always keeps every record. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
 - The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares are not supported.

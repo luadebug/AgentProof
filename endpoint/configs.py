@@ -50,6 +50,11 @@ def settings(state):
     return rules, approvals
 
 
+def employee_decides(state):
+    """Whether the employee may accept dangerous settings alone. Either policy file can forbid it."""
+    return all(read(base / 'policy.json', {}).get('danger', 'employee') == 'employee' for base in (ADMIN, state))
+
+
 def binding(hit):
     return {key: hit[key] for key in ('root', 'path', 'family', 'sha256', 'entry', 'rules')}
 
@@ -191,6 +196,7 @@ class Decisions:
         prior = {(i['path'], i['entry']): i['id'] for i in self.items()}
         pending = []
         excluded = set()
+        accepts = employee_decides(self.state)
         for hit in found:
             hit['id'] = identity(hit)
             hit['approval'] = binding(hit)
@@ -200,7 +206,7 @@ class Decisions:
             if scope == 'project' and decision == ('exclude',) and hit['sha256']:
                 excluded.add(hit['relative'])
                 continue
-            if approved(hit, approvals):
+            if approved(hit, approvals) or (accepts and decision == ('accept',) and hit['sha256']):
                 continue
             if hit['level'] == 'unreviewed' and hit['sha256']:
                 if decision and decision[0] in ('trust', 'baseline'):
@@ -250,6 +256,10 @@ class Decisions:
             return {'text': visible(data.decode('utf-8', errors='replace'))}
         if action == 'trust':
             if hit['level'] != 'unreviewed':
+                raise ValueError('Опасную настройку нужно разрешить отдельно.')
+            self.decide(action, hit)
+        elif action == 'accept':
+            if not employee_decides(self.state):
                 raise ValueError('Требуется разрешение администратора.')
             self.decide(action, hit)
         elif action == 'exclude':
@@ -278,7 +288,7 @@ class Decisions:
             return {'events': [json.loads(e) for e, in self.db.execute('SELECT event FROM events ORDER BY rowid DESC')]}
         if command == 'list':
             return self.listing()
-        if command in ('view', 'trust', 'exclude', 'quarantine') and len(args) == 1:
+        if command in ('view', 'trust', 'accept', 'exclude', 'quarantine') and len(args) == 1:
             return self.action(command, args[0])
         if command in ('restore', 'delete') and len(args) == 1:
             row = self.db.execute('SELECT item FROM items WHERE id=?', args).fetchone()

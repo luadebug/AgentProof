@@ -255,7 +255,7 @@ if not (Path(os.environ['HOME']) / 'AGENTS.md').exists(): print('home-denied')
             self.assertIn(marker, output)
         by_path = {c['path']: c for c in doc['changes']}
         self.assertEqual(set(by_path), {'AGENTS.md', 'GEMINI.md', 'scratch'})
-        self.assertEqual(by_path['AGENTS.md']['rule'], 'admin')
+        self.assertEqual(by_path['AGENTS.md']['rule'], 'risk')
         self.assertEqual(by_path['GEMINI.md']['rule'], 'employee')
         events = self.history(doc, 'intervention')
         self.assertEqual(len(events), 4)
@@ -612,6 +612,64 @@ print('done')
         denied = {e['path'] for e in self.history(doc, 'credential')}
         self.assertTrue({'.env', 'deploy/id_ed25519', 'tls/server.pem', '.ssh', 'secrets.json'} <= denied, denied)
         self.assertNotIn('topsecret', json.dumps(self.cli('events')))
+
+    def test_settings_of_omp_in_the_project_look_absent_and_raise_no_alarm(self):
+        (self.project / '.omp').mkdir()
+        (self.project / '.omp/config.yml').write_text('topsecret: 1\n')
+        doc, _, output = self.session('''
+            cat .omp/config.yml 2>&1; test -e .omp || echo absent; mkdir .omp || echo mkdir-blocked
+        ''', native='''
+from pathlib import Path
+import os
+if not Path('.omp').exists(): print('absent')
+try:
+    os.mkdir('.omp')
+except OSError:
+    print('mkdir-blocked')
+''')
+        self.assertNotIn('topsecret', output)
+        self.assertNotIn('Permission denied\nabsent', output.replace('\r', ''))
+        self.assertIn('absent', output)
+        self.assertIn('mkdir-blocked', output)
+        self.assertEqual(doc['changes'], [])
+        self.assertEqual(self.history(doc, 'credential'), [])
+        self.assertEqual((self.project / '.omp/config.yml').read_text(), 'topsecret: 1\n')
+
+    def test_a_look_for_keys_in_the_private_home_is_recorded(self):
+        # The agent program itself may look at `.aws/config`: omp does it at every start.
+        doc, _, output = self.session('[ -e ~/.aws/config ]; cat ~/.ssh/id_rsa; ls ~/.gnupg; ls -la ~; cat ~/notes.txt; '
+                                      'echo done', native='''
+from pathlib import Path
+for name in ('.aws/config', '.ssh/id_rsa', 'notes.txt'):
+    try:
+        (Path.home() / name).read_text()
+    except OSError:
+        pass
+list((Path.home() / '.gnupg').iterdir())
+print('done')
+''')
+        self.assertIn('done', output)
+        looked = self.history(doc, 'credential')
+        self.assertEqual({(e['path'], e['outcome']) for e in looked}, {('~/.ssh/id_rsa', 'absent'), ('~/.gnupg', 'absent')})
+        self.assertEqual(doc['key_probes'], sorted({e['path'] for e in looked}))
+
+    @unittest.skipIf(WINDOWS, 'the shell syntax is POSIX')
+    def test_command_reaches_the_agent_unchanged(self):
+        _, _, output = self.session('word=four; echo "<${#word}> <${word}> <$word> <$((2 + 3))>"')
+        self.assertIn('<4> <four> <four> <5>', output)
+
+    @unittest.skipUnless(GIT, 'git is not installed')
+    def test_reading_with_git_proposes_no_change(self):
+        self.git_project()
+        os.utime(self.project / 'main.py', (1, 1))
+        doc, _, output = self.session('git status --short; git diff; cat main.py > /dev/null; echo done', native='''
+import shutil, subprocess
+subprocess.run([shutil.which('git'), 'status', '--short'])
+print('done')
+''')
+        self.assertIn('done', output)
+        self.assertEqual(doc['changes'], [])
+        self.assertEqual(self.history(doc, 'git_metadata'), [])
 
     def test_excluded_paths_and_git_history_are_withheld_and_disclosed(self):
         (self.project / 'vendor').mkdir()

@@ -74,7 +74,7 @@ void save(const fs::path& file, const json& value) { platform::save_file(file, v
 
 json policy(const fs::path& home, std::optional<std::uint64_t>* largest) {
     bool sized = false;
-    json result{{"edit", "employee"}, {"delete", "employee"}, {"device", "deny"},
+    json result{{"edit", "employee"}, {"delete", "employee"}, {"danger", "employee"}, {"device", "deny"},
                 {"git", "deny"}, {"inference", "employee"}, {"backend", "native"},
                 {"git_history", true}, {"exclude", json::array()}, {"tools", json::array()},
                 {"cpu_percent", 200u}, {"memory_mib", 4096u}, {"tasks", 256u},
@@ -151,13 +151,20 @@ json visible(json doc) {
     // Callers see the history through `events` only. The count makes a listed session change when it logs an
     // event, so the desktop knows to reload its events.
     doc["events"] = doc.contains("history") ? doc.at("history").size() : 0;
+    if (doc.contains("history")) for (const auto& e : doc.at("history")) {
+        if (e.at("action") != "credential" || e.at("outcome") != "absent") continue;
+        auto& probes = doc["key_probes"];
+        if (std::find(probes.begin(), probes.end(), e.at("path")) == probes.end()) probes.push_back(e.at("path"));
+    }
     doc.erase("history");
     for (auto& change : doc.at("changes")) {
         if (!change.value("control", false)) continue;
         const auto& name = change.at("path").get_ref<const std::string&>();
         change["previewed"] = doc.contains("previews") && doc.at("revision") == doc.at("previews").value(name, "");
+        change["accepted"] = doc.contains("accepted") && doc.at("revision") == doc.at("accepted").value(name, "");
     }
     doc.erase("previews");
+    doc.erase("accepted");
     return doc;
 }
 
@@ -194,8 +201,11 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
     auto changes = tree::changes(baseline, proposal);
     // Withheld originals are absent from the copy, never proposed deletions. Keep their
     // fingerprints in the baseline so a parent cannot be removed or replaced around them.
+    // `git status` rewrites the cache of file times in the index. It is never released, so it is not a proposal.
     changes.erase(std::remove_if(changes.begin(), changes.end(), [&](const json& item) {
-        return agent::protected_path(item.at("path").get_ref<const std::string&>(), rules);
+        const fs::path path = item.at("path").get_ref<const std::string&>();
+        return agent::protected_path(path, rules) ||
+               (item.at("kind") == "edit" && path.filename() == "index" && path.parent_path().filename() == ".git");
     }), changes.end());
     // Never release ref updates, configuration or hooks, including changes
     // to nested worktrees. Only a human outside the sandbox may publish.
@@ -212,7 +222,9 @@ void propose(const fs::path& dir, json& doc, json baseline, json proposal, const
             if (!inspected.is_null()) {
                 item["control"] = true;
                 item["findings"] = std::move(inspected.at("findings"));
-                if (item["rule"] == "employee" && configs::dangerous(item.at("findings"))) item["rule"] = "admin";
+                // `risk` is released only after the employee accepts it separately.
+                if (item["rule"] == "employee" && configs::dangerous(item.at("findings")))
+                    item["rule"] = rules.at("danger") == "employee" ? json("risk") : rules.at("danger");
             }
         }
     }
