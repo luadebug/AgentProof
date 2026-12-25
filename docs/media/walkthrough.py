@@ -44,8 +44,12 @@ FAST = 8
 FONT = 'Roboto'
 
 
+# Letters that look the same: the reader writes a mixed word such as «MCP-сервер» with either.
+ALIKE = str.maketrans('abcehkmoptxy', 'авсенкмортху')
+
+
 def plain(text):
-    return re.sub(r'[^0-9a-zа-я]+', '', text.lower().replace('ё', 'е'))
+    return re.sub(r'[^0-9a-zа-я]+', '', text.lower().replace('ё', 'е')).translate(ALIKE)
 
 
 def ass_time(seconds):
@@ -245,19 +249,28 @@ class Walk(record.Recorder):
         self.say(text)
 
     def reveal(self, path, text, *lines):
-        """Open the file PATH in a text editor and say TEXT; then frame every (piece of a line, explanation)."""
+        """Open the file PATH in a text editor and say TEXT; then frame the line of every (piece of it, explanation)."""
         clean = {k: v for k, v in self.env.items() if k not in ('LD_LIBRARY_PATH', 'GTK_THEME')}
+        settings = self.work / 'editor/glib-2.0/settings/keyfile'
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text("[org/gnome/TextEditor]\ncustom-font='Monospace 18'\nuse-system-font=false\nrestore-session=false\n")
         editor = subprocess.Popen(['/usr/bin/gnome-text-editor', '--standalone', path], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, env=dict(clean, GSK_RENDERER='cairo', GDK_BACKEND='x11'))
+                                  stderr=subprocess.DEVNULL, env=dict(clean, GSK_RENDERER='cairo', GDK_BACKEND='x11',
+                                                                    GSETTINGS_BACKEND='keyfile',
+                                                                    XDG_CONFIG_HOME=str(self.work / 'editor'),
+                                                                    XDG_DATA_HOME=tempfile.mkdtemp(dir=self.work)))
         window = self.place(Path(path).name, (120, 60, 1680, 840))
         self.keyboard(window)
         time.sleep(1)
         self.say(text)
         for caption, explanation in lines:
-            x, y, half = self.spot(caption, area=(120, 130, 1680, 770))
+            page = (120, 130, 1680, 770)
+            _, y, _ = self.spot(caption, area=page)
+            words = [w for line in self.lines(page) for w in line if abs(w[2] + w[4] // 2 - y) < 15]
+            left, right = min(w[1] for w in words), max(w[1] + w[3] for w in words)
             start = self.now()
             self.say(explanation)
-            self.frames_drawn.append((start, self.now(), x - half - 14, y - 26, x + half + 14, y + 26))
+            self.frames_drawn.append((start, self.now(), left - 14, y - 26, right + 14, y + 26))
         editor.terminate()
         editor.wait(20)
         self.wait(lambda: self.top().id == self.main.id, 20, what='the closed editor')

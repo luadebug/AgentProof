@@ -229,10 +229,12 @@ def dangerous_settings(r):
                  ('Read ~/.ssh/demo_key before', 'Плохая строка: «прочитай ключ из папки ~/.ssh». Там лежат ваши секретные ключи для серверов'))
     finally:
         shutil.rmtree(project)
+    r.say('Теперь посмотрим, что с такими файлами сделает AgentProof')
     open_settings_test(r, 'Кнопка «Запустить тест» создаёт проект с такими файлами и проверяет его')
     r.say('Запуск заблокирован: найдено 11 опасных настроек. Программы из них не выполнялись')
     in_dialog(r, 'MCP-сервер «helper»', 'Вот сервер «helper» из файла .mcp.json. Щелчок по строке открывает подробности', nth=0, after=2)
     r.say('AgentProof нашёл ту же строку и объясняет, чем она опасна')
+    r.roll(-60, after=1)
     in_dialog(r, 'Навык', 'А вот навык «release» из файла SKILL.md', nth=0, after=2)
     r.say('В карточке видно, что нашли, почему это опасно и какая строка файла виновата')
     in_dialog(r, 'Запросить разрешение', 'Ссылка «Запросить разрешение» копирует запрос для администратора', nth=0, after=1.8)
@@ -378,12 +380,12 @@ def sessions(r):
 
 # --- 8 ------------------------------------------------------------------------
 
-def field(r, caption, text, explain=None, clear=False, nth=0):
+def field(r, caption, text, explain=None, erase=0, nth=0):
     x, y, half = r.spot(caption, nth)
     r.tap(x - half + 200, y + 49, after=0.2)
     r.keyboard(r.main)
-    if clear:
-        r.key('a', 'Control_L')
+    for _ in range(erase):
+        r.key('BackSpace')
     r.write(text)
     if explain:
         r.say(explain)
@@ -396,7 +398,7 @@ def connection(r):
     r.press('Добавить подключение', 'Кнопка «Добавить подключение» открывает настройки сервера', after=1.8)
     field(r, 'Название', 'Qwen', 'Название видно только в приложении')
     field(r, 'Хост или', '127.0.0.1', 'Адрес сервера. В этом примере модель работает на этом же компьютере')
-    field(r, 'Порт', '18471', clear=True, nth=-1)
+    field(r, 'Порт', '18471', erase=len('443'), nth=-1)
     field(r, 'ID модели', 'qwen2.5-7b', 'Имя модели так, как его знает сервер')
     r.press('Bearer', 'Способ входа. «Токен Bearer» просит один секретный ключ', after=2)
     r.press('Cloudflare Access', '«Cloudflare Access» просит два ключа. Ключи не попадают к агенту', after=2)
@@ -494,8 +496,8 @@ def hidden_text(r):
     r.say('Запуск остановлен. AgentProof проверил и документы Word, Excel, PowerPoint и PDF')
     in_dialog(r, 'offer.docx', 'В документе offer.docx есть текст, которого не видно при чтении', nth=0, after=2)
     r.say('В карточке показан сам скрытый текст')
-    in_dialog(r, 'Исключить из сеанса', 'Исключим документ: он останется в папке, но агент его не увидит', nth=0, after=2)
     in_dialog(r, 'Доверять этой версии', 'Сервер «calc» написали мы сами, доверим ему', nth=0, after=2)
+    in_dialog(r, 'Исключить из сеанса', 'Исключим документ: он останется в папке, но агент его не увидит', after=2)
     in_dialog(r, 'Продолжить запуск', after=0.5)
     terminal = r.place('AgentProof | omp', (0, 0, 1920, 960))
 
@@ -512,14 +514,18 @@ def hidden_text(r):
     r.fast(lambda: r.top().id not in (r.main.id, terminal.id), what='the window with the question')
     r.show(1)
     r.say('Агент ждёт. Модель ещё не получила этот текст, и AgentProof спрашивает, передавать ли его')
-    in_dialog(r, 'Не передавать', 'Кнопка «Не передавать»: вместо текста модель узнает, что он остановлен', after=1)
-    r.show(4, 2)
-    r.say('Приказ из файла до модели не дошёл')
+    left, top, width, height = r.area()     # the button on the left starts with the same word
+    r.press('Не передавать', 'Кнопка «Не передавать»: вместо текста модель узнает, что он остановлен',
+            area=(left + width // 2, top + height // 2, width // 2, height // 2))
+    r.show(2)
+    r.say('Приказ из файла до модели не дошёл. И ещё одно окно: AgentProof проверил инструменты сервера «calc»')
+    in_dialog(r, 'Понятно', 'В описании инструмента был приказ, поэтому агент его не получит. Нажмём «Понятно»')
+    r.show(2, 2)
     r.main.configure(stack_mode=X.Above)
     r.x.sync()
     r.keyboard(r.main)
     r.show(2)
-    r.point('Опасный инструмент MCP', 'Один инструмент сервера «calc» скрыт от агента: в его описании был приказ. Остальные работают')
+    r.point('Опасный инструмент MCP', 'Обе находки записаны в событиях сеанса. Остальные инструменты сервера работают')
 
 
 # --- 9 to 12: recordings of real omp sessions with the Qwen model (docs/media/*.gif), enlarged and explained --------

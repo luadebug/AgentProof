@@ -18,7 +18,7 @@ fs::path system_config() { return "/Library/Application Support/AgentProof"; }
 fs::path python() { return "/usr/local/bin/python3"; }
 void open_terminal(const Args& args) {
     // The employee's own settings do not apply. The agent cannot rename the window or reach the clipboard.
-    Args command{ALACRITTY, "--config-file", "/dev/null", "--title", "AgentProof | omp",
+    Args command{shipped("alacritty", ALACRITTY), "--config-file", "/dev/null", "--title", "AgentProof | omp",
                  "-o", "terminal.osc52='Disabled'", "-e", program().string()};
     command.insert(command.end(), args.begin(), args.end());
     detach(command, no_handle);

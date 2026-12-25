@@ -221,6 +221,23 @@ Question question(const Json& intervention) {
     return {};
 }
 
+// Decisions about a text for the model or about more space, not about files: their count is always one.
+bool aboutPhrase(const Json& event) { return event.value("kind", string{}) == "phrase"; }
+bool aboutSpace(const Json& event) { return event.value("kind", string{}) == "space"; }
+bool countsFiles(const Json& event) { return event.contains("count") && !aboutPhrase(event) && !aboutSpace(event); }
+
+string eventName(const Json& event) {
+    return aboutPhrase(event) ? ru::phraseTitle : ru::event(aboutSpace(event) ? "space" : field(event, "action"));
+}
+
+string eventResult(const Json& event) {
+    const auto& outcome = field(event, "outcome");
+    const bool allowed = outcome == "allowed";
+    if (aboutPhrase(event)) return allowed ? ru::phraseAllowed : ru::phraseDenied;
+    if (aboutSpace(event)) return allowed ? ru::spaceAdded : ru::spaceKept;
+    return ru::event(outcome);
+}
+
 struct Review {
     string id;
     string revision;
@@ -963,17 +980,21 @@ private:
             // A session that changed nothing still records its (empty) proposal.
             const bool unchanged = outcome == "proposed" && e.value("count", std::size_t{1}) == 0;
             const bool neutral = outcome == "rejected" || outcome == "stopped" || unchanged;
-            const string result = unchanged ? string(ru::noChanges) : ru::event(outcome);
+            const string result = unchanged ? string(ru::noChanges) : eventResult(e);
             auto who = field(e, "agent") + "   /   " + field(e, "session").substr(0, 8);
             if (e.contains("family")) who += "   /   " + ru::family(field(e, "family"));
             if (e.contains("employee")) {
                 who += string("   /   ") + ru::employee + e.at("employee").dump();
                 if (!e.at("reviewer").is_null()) who += string("   /   ") + ru::reviewer + e.at("reviewer").dump();
             }
-            auto what = column({label(ru::event(field(e, "action")), 14_dp, ink, true)}, 4_dp);
+            auto what = column({label(eventName(e), 14_dp, ink, true)}, 4_dp);
             const auto path = e.value("path", string{});
             if (!path.empty()) what->addView(detail(path == "." ? string(ru::wholeProject) : path));
-            if (e.contains("count")) what->addView(label(ru::affected + ru::count(e.at("count").get<std::size_t>()), 13_dp));
+            if (field(e, "action") == "hidden_text")
+                what->addView(label(ru::characters + ru::count(e.at("count").get<std::size_t>()), 13_dp));
+            else if (countsFiles(e))
+                what->addView(label(ru::affected + ru::count(e.at("count").get<std::size_t>()), 13_dp));
+            if (e.contains("tool")) what->addView(detail(field(e, "tool")));
             if (e.value("times", std::size_t{1}) > 1) what->addView(label(ru::times(e.at("times").get<std::size_t>()), 13_dp, red));
             if (e.contains("objects")) for (const auto& found : e.at("objects"))
                 what->addView(detail(ru::subject(field(found, "object"), field(found, "name"))));
@@ -1767,12 +1788,13 @@ void Window::sessionPage(const Box& body, const Json& s) {
         for (const auto& e : events) {
             if (e.at("session") != review.id) continue;
             const auto& outcome = field(e, "outcome");
-            auto what = ru::event(field(e, "action"));
+            auto what = eventName(e);
             if (e.contains("path") && e.at("path") != ".") what += "  " + field(e, "path");
-            if (e.contains("count")) what += "  " + ru::count(e.at("count").get<std::size_t>());
+            if (e.contains("tool")) what += "  " + field(e, "tool");
+            if (countsFiles(e)) what += "  " + ru::count(e.at("count").get<std::size_t>());
             if (e.value("times", std::size_t{1}) > 1) what += ",  " + ru::times(e.at("times").get<std::size_t>());
             log->addView(tableRow({label(span(e), 12_dp, muted),
-                                   detail(what), label(ru::event(outcome), 13_dp, outcome == "denied" ? red : ink)}));
+                                   detail(what), label(eventResult(e), 13_dp, outcome == "denied" ? red : ink)}));
             if (++shown == 8) break;
         }
         if (shown) body->addView(log);

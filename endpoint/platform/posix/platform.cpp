@@ -216,6 +216,11 @@ Lock::Lock(Handle inherited) : handle(inherited), held(true) {
 
 Lock::~Lock() { close(handle); }
 
+std::string shipped(const char* name, const char* built) {
+    const auto path = program().parent_path() / name;
+    return fs::exists(path) ? path.string() : built;
+}
+
 fs::path find_executable(const std::string& name) {
     std::istringstream path(getenv("PATH") ? getenv("PATH") : "");
     for (std::string dir; std::getline(path, dir, path_list_separator);) {

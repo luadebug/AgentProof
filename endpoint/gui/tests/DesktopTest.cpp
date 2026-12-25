@@ -947,6 +947,34 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     saveScreenshot("events");
 }
 
+TEST_F(DesktopTest, EventLogTellsTextFromFiles) {
+    open(Json::array());
+    auto event = [](const char* action, const char* outcome, Json more) {
+        Json e{{"time", "2026-12-20T07:00:01.000000Z"}, {"action", action}, {"outcome", outcome},
+               {"path", ""}, {"agent", "omp"}, {"session", sessionId}};
+        e.update(more);
+        return e;
+    };
+    endpoint->events = Json::array({event("intervention", "allowed", {{"kind", "phrase"}, {"count", 1}}),
+                                    event("intervention", "denied", {{"kind", "phrase"}, {"count", 1}}),
+                                    event("intervention", "allowed", {{"kind", "space"}, {"count", 1}}),
+                                    event("intervention", "denied", {{"kind", "space"}, {"count", 1}}),
+                                    event("hidden_text", "removed", {{"count", 12}}),
+                                    event("mcp_tool", "hidden", {{"tool", "mcp__calc__add"}})});
+    showOverview();
+    By::text("Журнал событий").perform(click());
+    await("Подозрительный текст для агента");
+    By::text("Передано модели").check(visible());
+    By::text("Не передано модели").check(visible());
+    By::text("Место добавлено").check(visible());
+    By::text("Место не добавлено").check(visible());
+    By::text("Символов: 12").check(visible());
+    By::text("mcp__calc__add").check(visible());
+    EXPECT_TRUE(absent("Опасная операция агента"));
+    EXPECT_TRUE(absent("Файлов: 1"));
+    saveScreenshot("events-text");
+}
+
 // «-1 text» for a removed line, «+2 text» for an added one, « 1:1 text» for an unchanged one, «...3» for a gap.
 std::vector<std::string> rows(const diff::Diff& difference) {
     std::vector<std::string> out;

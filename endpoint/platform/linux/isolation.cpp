@@ -62,12 +62,14 @@ std::pair<int, string> capture(const std::vector<string>& args) {
 
 fs::path bin() { return platform::program().parent_path(); }
 
+string bwrap() { return platform::shipped("bwrap", BWRAP); }
+
 // The setting that blocks unprivileged user namespaces, and the command that lifts it.
 std::string userns_fix() {
     if (read_setting("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1") {
         // Ubuntu 24.04 and later: allow user namespaces for bubblewrap and this endpoint only.
         std::string command = "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>'";
-        for (const auto& [name, path] : {std::pair<std::string, std::string>{"agentproof-bwrap", BWRAP},
+        for (const auto& [name, path] : {std::pair<std::string, std::string>{"agentproof-bwrap", bwrap()},
                                          {"agentproof-endpoint", platform::program().string()}})
             command += " " + quote("profile " + name + " \"" + path + "\" flags=(unconfined) {") + " '  userns,' '}'";
         return command + " | sudo tee /etc/apparmor.d/agentproof >/dev/null"
@@ -106,7 +108,7 @@ string terminal() {
 
 std::vector<string> sandbox(const Launch& launch) {
     const auto& [dir, doc, rules, resumed, kit] = launch;
-    std::vector<string> args{BWRAP, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+    std::vector<string> args{bwrap(), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv",
         "--setenv", "PATH", kit.search_path(), "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
         "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", terminal(), "--setenv", "COLORTERM", "truecolor",
@@ -137,12 +139,12 @@ std::vector<string> machine(const Launch& launch) {
     auto number = [&](const char* key) { return std::to_string(rules.at(key).get<std::uint64_t>()); };
     return {platform::python(), "-I", bin() / "vm/run.py", launch.dir, launch.doc.at("executable").get<string>(),
             launch.resumed ? "1" : "0", number("tasks"), number("memory_mib"), number("cpu_percent"),
-            number("workspace_mib"), BWRAP, ZSTD, terminal(), launch.kit.describe().dump()};
+            number("workspace_mib"), bwrap(), platform::shipped("zstd", ZSTD), terminal(), launch.kit.describe().dump()};
 }
 
 std::vector<std::string> command(const Job& job, const fs::path& guard, const fs::path& work,
                                  const tools::Mounts& kit) {
-    std::vector<std::string> args{BWRAP, "--unshare-all", "--unshare-user", "--disable-userns",
+    std::vector<std::string> args{bwrap(), "--unshare-all", "--unshare-user", "--disable-userns",
         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
         "--setenv", "PATH", kit.search_path(), "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
         // Deny even file transports. External effects are independently confined by
@@ -219,7 +221,7 @@ void preflight(const nlohmann::json& rules) {
     if (syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 5)
         throw Unavailable("Landlock ABI 5 or later required", "");
     // The same namespaces every sandbox needs, without any of its mounts.
-    const auto [status, said] = capture({BWRAP, "--unshare-all", "--unshare-user", "--disable-userns",
+    const auto [status, said] = capture({bwrap(), "--unshare-all", "--unshare-user", "--disable-userns",
                                          "--die-with-parent", "--ro-bind", "/", "/", "/usr/bin/true"});
     if (status != 0) {
         auto lower = said;

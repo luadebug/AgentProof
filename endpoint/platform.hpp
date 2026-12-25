@@ -59,6 +59,10 @@ bool replaceable(const fs::path& dir);
 fs::path system_config();
 // The interpreter for endpoint helpers. It never comes from the employee's PATH.
 fs::path python();
+#ifndef _WIN32
+// A tool of the build. A copy of the program made for another computer carries the tool beside it.
+std::string shipped(const char* name, const char* built);
+#endif
 void random_bytes(void* data, std::size_t size);
 // Prepares this process: new files and directories are private to the employee, and no file it opens can take
 // the place of a standard stream its caller closed.
