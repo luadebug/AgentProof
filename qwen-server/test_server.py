@@ -1,6 +1,7 @@
 """Deterministic CPU-only tests with a fake llama-server and fake nvidia-smi telemetry."""
 import asyncio
 import contextlib
+import dataclasses
 from datetime import datetime
 import io
 import json
@@ -56,7 +57,7 @@ class FakeWorker:
         self.processes = []
         self.writers = set()
 
-    def start(self, path):
+    def start(self, profile, path):
         self.starts += 1
         task = asyncio.get_running_loop().create_task(self.serve(path))
         process = FakeProcess(task, self.writers)
@@ -100,6 +101,8 @@ class FakeWorker:
                 text = 'x' * self.payload_size
                 await self.respond(writer, connection, b'application/json', [json.dumps(
                     {'choices': [{'message': {'role': 'assistant', 'content': text or 'hello'}}]}).encode()])
+        except ConnectionError:
+            pass  # The origin dropped the request.
         finally:
             self.writers.discard(writer)
             writer.close()
@@ -114,14 +117,15 @@ class FakeWorker:
         await writer.drain()
 
 
-def sample(average=30.0, instant=30.0, gpu=40.0, stamp=None):
+def sample(average=30.0, instant=30.0, gpu=40.0, limit=200.0, stamp=None):
     stamp = datetime.fromtimestamp(time.time() if stamp is None else stamp)
-    text = f'{stamp:%Y/%m/%d %H:%M:%S.%f}, {average}, {instant}, 100.0, {gpu}, 500, 5001\n'
+    text = f'{stamp:%Y/%m/%d %H:%M:%S.%f}, {average}, {instant}, {limit}, {gpu}\n'
     return text.encode('ascii')
 
 
 class Harness(unittest.IsolatedAsyncioTestCase):
     worker_options = {}
+    profile = guard.OFFICE
 
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -129,7 +133,7 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.cpu = root / 'temp1_input'
         self.cpu.write_text('40000\n')
         self.worker = FakeWorker(**self.worker_options)
-        self.guard = guard.Guard(root / 'worker.sock', start=self.worker.start)
+        self.guard = guard.Guard(root / 'worker.sock', self.profile, self.worker.start)
         self.telemetry = asyncio.StreamReader()
         self.reading = {}
         self.feeding = asyncio.create_task(self.feed())
@@ -343,7 +347,7 @@ class SafetyGuard(Harness):
         pending = asyncio.create_task(self.call('POST', '/v1/chat/completions', self.chat()))
         await asyncio.sleep(0.3)
         self.assertIsNotNone(self.guard.process)
-        self.reading['values'] = {'average': 114.0}
+        self.reading['values'] = {'average': guard.AVERAGE_TRIP + 1}
         await self.assert_tripped('Power or temperature')
         self.assertNotEqual((await pending)[0], 200)
         self.reading['values'] = {}
@@ -364,20 +368,20 @@ class SafetyGuard(Harness):
             return status
 
         self.worker.delay = 0
-        self.assertEqual(await request_at(107), 429)
+        self.assertEqual(await request_at(guard.START_POWER + 1), 429)
         self.assertEqual(self.worker.starts, 0)
         self.assertEqual(await request_at(100), 200)
-        self.assertEqual(await request_at(110), 200)
+        self.assertEqual(await request_at(guard.POWER_LIMIT), 200)
         self.assertEqual(self.worker.starts, 1)
         self.guard.unload()
         # The power average may still include the loaded second.
-        self.assertEqual(await request_at(107), 429)
+        self.assertEqual(await request_at(guard.START_POWER + 1), 429)
         self.assertEqual(self.worker.starts, 1)
         self.assertEqual(await request_at(100), 200)
         self.assertEqual(self.worker.starts, 2)
 
     async def test_temperature_trip(self):
-        self.reading['values'] = {'gpu': 73.0}
+        self.reading['values'] = {'gpu': guard.GPU_TRIP}
         await self.assert_tripped('Power or temperature')
 
     async def test_stale_timestamp_fails_closed(self):
@@ -394,25 +398,65 @@ class Thresholds(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cpu = Path(directory) / 'temp1_input'
             cpu.write_text('40000\n')
-            self.assertFalse(guard.check(sample(average=112.0, instant=134.0, gpu=72.0), [cpu])[1])
-            for values in ({'average': 113.5}, {'instant': 136.0}, {'gpu': 73.0}):
+            self.assertFalse(guard.check(sample(average=201.0, instant=250.0, gpu=74.0), [cpu])[1])
+            for values in ({'average': 221.0}, {'instant': 281.0}, {'gpu': 83.0}, {'limit': 201.0}):
                 with self.assertRaises(guard.SafetyStop):
                     guard.check(sample(**values), [cpu])
-            # A load may start at the measured idle desktop floor (99-104 W), not beside a game (106.7 W+).
-            self.assertTrue(guard.check(sample(average=105.9, gpu=67.0), [cpu])[1])
-            for values in ({'average': 106.0}, {'gpu': 68.0}):
+            self.assertTrue(guard.check(sample(average=149.0, gpu=74.0), [cpu])[1])
+            for values in ({'average': 150.0}, {'gpu': 75.0}):
                 self.assertFalse(guard.check(sample(**values), [cpu])[1])
             cpu.write_text('76000\n')
             with self.assertRaises(guard.SafetyStop):
                 guard.check(sample(), [cpu])
         with mock.patch.object(guard.subprocess, 'Popen') as popen:
-            guard.launch(Path('/tmp/worker.sock'))
+            guard.launch(guard.OFFICE, Path('/tmp/worker.sock'))
         command = list(map(str, popen.call_args.args[0]))
         for flag, value in (('--gpu-layers', '20'), ('--ubatch-size', '32'), ('--ctx-size', '4096'),
                             ('--predict', '256'), ('--alias', 'qwen2.5-7b')):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertIn('--no-op-offload', command)
         self.assertEqual(server.LISTEN, ('127.0.0.1', 18471))
+
+
+    def test_operator_problems_exit_without_the_safety_latch(self):
+        with tempfile.NamedTemporaryFile() as file:
+            path = Path(file.name)
+            profile = dataclasses.replace(guard.DEMO, server=path, models=(path,), memory=15000)
+            for state, message in (('240.00, 24000', 'sudo nvidia-smi -pl 200'), ('200.00, 14999', '14999 MiB are free')):
+                with (mock.patch.object(guard.subprocess, 'check_output',
+                                        return_value=f'NVIDIA GeForce RTX 3090, {state}\n'),
+                      self.assertRaisesRegex(SystemExit, message)):
+                    guard.preflight(profile)
+
+
+class Resident(Harness):
+    profile = guard.DEMO
+    worker_options = {'delay': 0.3}
+
+    def ask(self):
+        return self.call('POST', '/v1/chat/completions', self.chat(
+            model=guard.DEMO.alias, max_tokens=9999, tools=[{'type': 'function', 'function': {'name': 'bash'}}]))
+
+    async def test_requests_wait_for_the_loaded_model_and_never_unload_it(self):
+        ready = asyncio.Event()
+        ready.set()
+        warm = asyncio.create_task(server.warm(self.guard, ready))
+        with (mock.patch.object(guard, 'IDLE', 0), mock.patch.object(guard, 'BURST', 0),
+              mock.patch.object(guard, 'PER_MINUTE', 1), contextlib.redirect_stdout(io.StringIO())):
+            results = await asyncio.gather(self.ask(), self.ask(), self.ask())
+            await asyncio.sleep(0.3)
+        await warm
+        self.assertEqual([status for status, _, _ in results], [200, 200, 200])
+        self.assertEqual(self.worker.starts, 1)
+        self.assertIsNotNone(self.guard.process)
+        # Qwen3 separates text from a call with a newline: the stop string of Qwen2.5 would cut the call.
+        self.assertEqual((self.worker.bodies[0]['stop'], self.worker.bodies[0]['max_tokens']), ([], 2048))
+
+    async def test_abandoned_request_does_not_unload_the_model(self):
+        with mock.patch.object(server, 'REQUEST_SECONDS', 0.1):
+            self.assertEqual((await self.ask())[0], 504)
+        self.assertEqual((await self.ask())[0], 200)
+        self.assertEqual(self.worker.starts, 1)
 
 
 class ServiceContract(unittest.TestCase):

@@ -11,7 +11,7 @@ import time
 
 import h11
 
-from guard import ALIAS, FIELDS, TOKENS, Guard, SafetyStop, notify, preflight
+from guard import FIELDS, PROFILES, Guard, SafetyStop, notify, preflight
 
 LISTEN = ('127.0.0.1', 18471)
 CHAT = b'/v1/chat/completions'
@@ -39,10 +39,10 @@ def encode(value):
     return json.dumps(value, allow_nan=False, separators=(',', ':'), ensure_ascii=False).encode()
 
 
-def completion(body):
+def completion(body, profile):
     try:
         data = json.loads(body.decode())
-        if (not isinstance(data, dict) or data.keys() - FIELDS_ALLOWED or data.get('model') != ALIAS
+        if (not isinstance(data, dict) or data.keys() - FIELDS_ALLOWED or data.get('model') != profile.alias
                 or data.get('n', 1) != 1 or data.pop('store', False) is not False
                 or not isinstance(data.get('stream', False), bool)):
             raise ValueError
@@ -63,20 +63,18 @@ def completion(body):
                 raise ValueError
         if 'max_tokens' in data and 'max_completion_tokens' in data:
             raise ValueError
-        limit = data.pop('max_completion_tokens', data.get('max_tokens', TOKENS))
+        limit = data.pop('max_completion_tokens', data.get('max_tokens', profile.tokens))
         if type(limit) is not int or limit < 1:
             raise ValueError
-        data['max_tokens'] = min(TOKENS, limit)
+        data['max_tokens'] = min(profile.tokens, limit)
         if data.get('tools'):
             data['parallel_tool_calls'] = False
-            # Qwen2.5 starts with <tool_call> and separates repeated calls with a newline.
-            # Stop before the next opening tag, preserving the first call's closing tag.
             stops = data.get('stop') or []
             if isinstance(stops, str):
                 stops = [stops]
             if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
                 raise ValueError
-            data['stop'] = [*stops, '\n<tool_call>']
+            data['stop'] = [*stops, *profile.stops]
         data['n'] = 1
         return encode(data), data.get('stream', False)
     except (ValueError, RecursionError) as error:
@@ -96,7 +94,7 @@ async def events(reader, connection):
             raise ConnectionError
 
 
-async def request(reader, connection):
+async def request(reader, connection, profile):
     body = bytearray()
     async for event in events(reader, connection):
         if isinstance(event, h11.Request):
@@ -117,7 +115,7 @@ async def request(reader, connection):
         if body:
             raise Rejected(400, 'Expected an empty request.')
         return None
-    return completion(body)
+    return completion(body, profile)
 
 
 class Reply:
@@ -208,7 +206,30 @@ async def generate(guard, body, reply):
     raise Rejected(503, 'Model unavailable.')
 
 
+async def warm(guard, ready):
+    """Load a resident model before the first request, as soon as the GPU is cool and quiet."""
+    await ready.wait()
+    if not guard.cool:
+        print('Waiting for another GPU load to end.', flush=True)
+    while not guard.acquire():
+        await asyncio.sleep(0.25)
+    started = time.monotonic()
+    completed = False
+    try:
+        while guard.process is not None and guard.process.poll() is None:
+            with suppress(OSError, h11.ProtocolError):
+                if await backend(guard.path, b'') == 200:
+                    completed = True
+                    print(f'{guard.profile.alias} loaded in {time.monotonic() - started:.0f} s.', flush=True)
+                    return
+            await asyncio.sleep(0.25)
+    finally:
+        guard.release(completed)
+
+
 async def chat(guard, body, streaming, reply):
+    while guard.busy and guard.profile.resident:
+        await asyncio.sleep(0.05)
     if not guard.acquire():
         raise Rejected(429, 'Model busy, cooling down or rate limited.')
     completed = False
@@ -250,11 +271,11 @@ class Origin:
         try:
             try:
                 async with asyncio.timeout(10):
-                    payload = await request(reader, reply.connection)
+                    payload = await request(reader, reply.connection, self.guard.profile)
                 if payload is None:
                     reply.begin(200, JSON)
                     await reply.write(encode({'object': 'list', 'data': [
-                        {'object': 'model', 'id': ALIAS, 'created': 0, 'owned_by': 'Qwen'}]}))
+                        {'object': 'model', 'id': self.guard.profile.alias, 'created': 0, 'owned_by': 'Qwen'}]}))
                 else:
                     await chat(self.guard, *payload, reply)
             except Rejected as error:
@@ -286,20 +307,23 @@ class Origin:
             await server.serve_forever()
 
 
-async def main():
+async def main(profile):
     if LATCH.exists():
         raise SafetyStop(f'Safety stop latched: {LATCH.read_text().strip()} Inspect the GPU, then run '
                          'pixi run --manifest-path qwen-server/pixi.toml recover.')
-    temperatures = preflight()
+    temperatures = preflight(profile)
     ready = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     with tempfile.TemporaryDirectory(prefix='qwen-', dir='/tmp') as directory:
-        guard = Guard(Path(directory) / 'worker.sock')
+        guard = Guard(Path(directory) / 'worker.sock', profile)
         monitor = await asyncio.create_subprocess_exec(
             '/usr/bin/nvidia-smi', '--query-gpu=timestamp,' + FIELDS, '--format=csv,noheader,nounits',
             '-lms', '250', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
-            await asyncio.gather(guard.monitor(monitor.stdout, temperatures, ready), Origin(guard).listen(ready))
+            tasks = [guard.monitor(monitor.stdout, temperatures, ready), Origin(guard).listen(ready)]
+            if profile.resident:
+                tasks.append(warm(guard, ready))
+            await asyncio.gather(*tasks)
         finally:
             guard.unload()
             if monitor.returncode is None:
@@ -324,7 +348,7 @@ if __name__ == '__main__':
         recover()
         raise SystemExit(0)
     try:
-        asyncio.run(main())
+        asyncio.run(main(PROFILES[sys.argv[1] if len(sys.argv) > 1 else 'office']))
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except SafetyStop as error:

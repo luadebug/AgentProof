@@ -8,17 +8,19 @@ gateway on the office LAN or a VPN such as Cisco AnyConnect.
 
 ## Hardware safety
 
-This GPU runs on an 800 W power supply. The profile below was proven safe on that machine. Do not
-change these values:
+This GPU runs on an 800 W power supply. The board limit approved for this machine is 200 W, with the clocks
+left to the board. The numbers are constants at the top of `guard.py`; do not raise them:
 
-- 20 GPU layers, `--no-op-offload`, `--ubatch-size 32`, `--batch-size 128`, 4096 context, 256 generated
-  tokens at most, one slot.
-- `nvidia-smi` is sampled every 250 ms. The model is killed when the average power is above 113 W, the
-  instant power is above 135 W, the GPU reaches 73 C or the CPU package reaches 76 C. The model only
-  loads while the latest reading is below 106 W average and 68 C; otherwise the request gets 429 and
-  nothing starts. This RTX 3090 idles at 99-104 W under a 4K desktop (P3, memory clock pinned), while a
-  game holds 107 W or more. The start limit is a gate, not a trip: right after an unload
+- `nvidia-smi` is sampled every 250 ms. The model is killed when the enforced power limit is above 200 W,
+  the average power is above 220 W, the instant power is above 280 W (spikes of 250 W are normal under a
+  200 W limit), the GPU reaches 83 C or the CPU package reaches 76 C.
+- The model only loads while the latest reading is below 150 W average and 75 C; otherwise the request
+  gets 429 and nothing starts. The start limit is a gate, not a trip: right after an unload
   `power.draw.average` still includes the loaded second, and latching on that would stop a healthy service.
+- After a boot the board limit may be higher. The server then refuses to start and names the command:
+  `sudo nvidia-smi -pl 200`.
+- The office model is set up for a light load beside a desktop: 20 GPU layers, `--no-op-offload`, `--ubatch-size 32`,
+  `--batch-size 128`, 4096 context, 256 generated tokens at most, one slot.
 - Telemetry that is missing, invalid, older than 2 s or not advancing stops the model (fail closed).
   systemd's watchdog (5 s) kills the service if the monitor itself stops.
 - Any trip is a safety stop: the model is killed, the service exits with code 3, and a latch file blocks
@@ -45,6 +47,27 @@ pixi run --manifest-path qwen-server/pixi.toml --locked serve
 The service starts the telemetry guard first and listens after 4 good samples. The model loads on the
 first chat request and unloads after 60 s idle. Requests are rejected with 429 while the model is busy,
 cooling down or rate limited.
+
+## Local model for a demo
+
+```sh
+pixi run --manifest-path qwen-server/pixi.toml --locked demo        # Qwen3.8-27B
+pixi run --manifest-path qwen-server/pixi.toml --locked demo-fast   # Qwen3.5-35B-A3B, a mixture of experts that needs less work per token
+```
+
+These two serve larger models from this PC on the same address, behind the same guard, with a 32768-token
+context, 2048 generated tokens at most and thinking switched off. The model loads at once and stays loaded:
+there is no idle unload, burst limit or rate limit, and a second session waits for its turn instead of
+getting 429. The files are not fetched: `guard.py` names them and the CUDA build of llama.cpp in
+`~/.local/lib/llama.cpp`. `demo` needs 15.5 GB of free GPU memory, `demo-fast` 14 GB.
+
+Connect AgentProof to `127.0.0.1`, port `18471`, model `qwen3.8-27b` (or `qwen3.5-35b`), without
+authorization:
+
+```sh
+echo '{"id":"local","name":"Локальная модель","host":"127.0.0.1","port":18471,"model":"qwen3.8-27b","auth":"local"}' \
+  | agentproof-endpoint configure
+```
 
 ## systemd user service
 
@@ -120,6 +143,8 @@ systemctl --user start agentproof-qwen.service
 ```
 
 ## Limits
+
+The office server. The demo models differ as described above.
 
 | Limit | Value |
 | --- | --- |

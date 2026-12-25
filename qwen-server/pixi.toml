@@ -7,6 +7,9 @@ platforms = ["linux-64"]
 [tasks]
 fetch = "python -I fetch_qwen.py"
 serve = "python -E -s server.py"
+# Local models for a demo without the cloud (guard.py).
+demo = "python -E -s server.py demo"
+demo-fast = "python -E -s server.py demo-fast"
 recover = "python -E -s server.py --recover"
 test = "python -E -s -m unittest -v test_server test_lan"
 install-service = "python -I install_service.py"

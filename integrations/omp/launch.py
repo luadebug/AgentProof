@@ -8,6 +8,10 @@ import signal
 import subprocess
 import sys
 
+# Tokens the server gives a conversation and one answer. The office server is the small one (qwen-server/guard.py).
+LIMITS = {'qwen2.5-7b': (4096, 256)}
+DEFAULT_LIMITS = 32768, 2048
+
 
 def bridge(path=None, listener=None):
     """Use the private Linux netns, or a random authenticated loopback port on other hosts."""
@@ -44,16 +48,19 @@ def bridge(path=None, listener=None):
 
 def configure(agent, model, url='http://127.0.0.1:18471/v1', token='none'):
     agent.mkdir(mode=0o700, exist_ok=True)
+    context, answer = LIMITS.get(model, DEFAULT_LIMITS)
     (agent / 'config.yml').write_text(json.dumps({
         'models': {'offline': True}, 'personality': 'none', 'retry': {'enabled': False, 'modelFallback': False},
         'startup': {'quiet': True, 'setupWizard': False}, 'async': {'widgets': False}, 'tui': {'motion': 'reduced'},
         # MCP tools go to the model as definitions, where the broker checks them, not as text of the system prompt.
         'tools': {'commands': False}, 'dev': {'autoqa': False},
+        # A guess of the next question costs a whole answer of a local model.
+        'composer': {'predictions': False},
     }))
     (agent / 'models.yml').write_text(json.dumps({'providers': {'protected': {
         'api': 'openai-completions', 'type': 'llama.cpp', 'baseUrl': url, 'apiKey': token,
         'models': [{'id': model, 'name': model, 'reasoning': False, 'input': ['text'],
-                    'contextWindow': 4096, 'maxTokens': 256, 'cost': dict.fromkeys(
+                    'contextWindow': context, 'maxTokens': answer, 'cost': dict.fromkeys(
                         ('input', 'output', 'cacheRead', 'cacheWrite'), 0)}],
     }}}))
 
