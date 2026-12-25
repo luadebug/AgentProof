@@ -819,7 +819,7 @@ protected:
         endpoint->files["entries"] = {
             {{"name", "src"}, {"path", "src"}, {"type", "directory"}},
             entry("README.md"), entry("main.py", {{"changed", true}}), entry("notes.txt", {{"new", true}}),
-            entry("price.docx", {{"new", true}, {"added", "unreviewed"}}), entry("report.pdf", {{"new", true}, {"added", "clean"}}),
+            entry("price.csv", {{"new", true}, {"added", "unreviewed"}}), entry("report.pdf", {{"new", true}, {"added", "clean"}}),
         };
         showOverview();
         By::text("Сеансы").perform(click());
@@ -862,7 +862,7 @@ TEST_F(FilesTest, ListShowsWhatIsNewAndOpensFiles) {
     await("main.py");
 #ifdef __linux__
     press("Открыть в LibreOffice");
-    awaitCommand({"open", sessionId, "price.docx"});
+    awaitCommand({"open", sessionId, "price.csv"});
 #endif
 }
 

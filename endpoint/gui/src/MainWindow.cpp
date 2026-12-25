@@ -106,7 +106,8 @@ std::vector<string> droppedFiles(const AMimedData& data) {
 const char* programFor(const string& path) {
     auto suffix = path.substr(std::min(path.rfind('.'), path.size()));
     for (auto& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    for (const auto* office : {".doc", ".docx", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".ods", ".ppt", ".pptx", ".odp"})
+    for (const auto* office : {".doc", ".docx", ".docm", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".ods", ".csv",
+                               ".ppt", ".pptx", ".pptm", ".odp"})
         if (suffix == office) return ru::openOffice;
     return suffix == ".pdf" ? ru::openBrowser : ru::openEditor;
 }
@@ -1967,9 +1968,13 @@ Box Window::fileRow(const Json& entry) {
     if (entry.contains("changed")) line->addView(pill(ru::changedByAgent, link, blueTint));
     if (entry.contains("size")) line->addView(middle(label(ru::size(entry.at("size").get<std::size_t>()), 13_dp, muted)));
 #ifdef __linux__
-    if (!folder) line->addView(button(programFor(path), [this, path] {
+    // One width for all, so that the sizes stay in a column.
+    auto program = row({});
+    program->setCustomStyle({FixedSize{140_dp, {}}, Padding{0}});
+    if (!folder) program->addView(button(programFor(path), [this, path] {
         request({"open", review.id, path}, [](Json) {});
     }, Tone::link));
+    line->addView(program);
 #endif
     return line;
 }
@@ -2062,7 +2067,8 @@ void Window::filesPage(const Box& body, const Json& s) {
     trail->addView(button(ru::openFolder, [this] { request({"open", review.id, files.folder}, [](Json) {}); }));
 #endif
     const auto& entries = files.listing.at("entries");
-    auto list = column({trail}, 0);
+    body->addView(trail);
+    auto list = column({}, 0);
     if (files.offset >= entries.size()) files.offset = 0;
     for (auto i = files.offset; i < std::min(files.offset + pageSize, entries.size()); ++i) list->addView(fileRow(entries.at(i)));
     if (entries.empty()) list->addView(tableRow({text(ru::emptyFolder, muted)}));
