@@ -19,6 +19,7 @@
 #include <AUI/Common/ATimer.h>
 #include <AUI/Thread/AAsyncHolder.h>
 #include <AUI/Platform/ADesktop.h>
+#include <AUI/Platform/ADragNDrop.h>
 #include <AUI/View/ACheckBox.h>
 #include <AUI/View/ATextArea.h>
 
@@ -65,6 +66,49 @@ string statusText(const Json& doc) {
 
 bool active(const Json& doc) {
     return doc.at("state") == "starting" || doc.at("state") == "running";
+}
+
+// While the agent can still work, the employee may look into its copy and add files.
+bool holdsFiles(const Json& doc) {
+    const auto& state = doc.at("state");
+    return doc.at("agent") == "omp" && (active(doc) || state == "intervention" || state == "paused");
+}
+
+// The files of a drag. A desktop on X11 sends percent-encoded URLs, the other systems plain paths.
+std::vector<string> droppedFiles(const AMimedData& data) {
+    std::vector<string> files;
+    const auto urls = data.urls();
+    if (!urls) return files;
+    for (const auto& url : *urls) {
+        if (url.schema() != "file") continue;
+        auto path = url.path().toStdString();
+#ifdef __linux__
+        string plain;
+        for (std::size_t i = 0; i < path.size(); ++i) {
+            unsigned char byte = 0;
+            const auto* digits = path.data() + i + 1;
+            if (path[i] == '%' && i + 2 < path.size() && std::from_chars(digits, digits + 2, byte, 16).ptr == digits + 2) {
+                plain += static_cast<char>(byte);
+                i += 2;
+            } else {
+                plain += path[i];
+            }
+        }
+        path = std::move(plain);
+        path.erase(0, std::min(path.find('/'), path.size())); // file://localhost/...
+#endif
+        if (!path.empty()) files.push_back(std::move(path));
+    }
+    return files;
+}
+
+// The program that `open` starts for a file (endpoint/platform/linux/isolation.cpp, viewer).
+const char* programFor(const string& path) {
+    auto suffix = path.substr(std::min(path.rfind('.'), path.size()));
+    for (auto& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    for (const auto* office : {".doc", ".docx", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".ods", ".ppt", ".pptx", ".odp"})
+        if (suffix == office) return ru::openOffice;
+    return suffix == ".pdf" ? ru::openBrowser : ru::openEditor;
 }
 
 const char* authName(const string& code) {
@@ -275,7 +319,23 @@ struct Editor {
     _<ATextField> clientSecret = named(input(), "#client-secret", true);
 };
 
-enum class Page { overview, launch, connection, sessions, threats, events, session, preview, confirm };
+// The files of the session under review: one folder of the copy, or one open file.
+struct Files {
+    string folder;
+    Json listing;
+    string state;             // of the session when the page was drawn
+    string opened;            // the path of the file shown instead of the folder
+    string key;               // and of the held item it belongs to
+    Json contents;
+    std::size_t offset = 0;
+    std::size_t textOffset = 0;
+    Json notes = Json::array(); // what the last check found in files the agent did get
+    std::vector<string> refused;
+    std::size_t added = 0;
+    bool over = false;        // a drag is above the window
+};
+
+enum class Page { overview, launch, connection, sessions, threats, events, session, files, preview, confirm };
 enum class Launch { agent, program, test };
 struct Section { Page page; const char* name; const char* icon; };
 constexpr Section sections[] = {
@@ -302,11 +362,30 @@ public:
         // Pages scroll vertically only, so text wraps to the window width.
         viewport->setCustomStyle({ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
         setContents(container<AHorizontalLayout>({sidebar, main}));
+        allowDragNDrop();
         connect(closed, this, [this] { removeDemo(); });
         connect(timer->fired, this, [this] { tick(); });
         timer->start();
         refresh();
         tick();
+    }
+
+    bool onDragEnter(const ADragNDrop::EnterEvent& event) override {
+        const auto* doc = connected ? current() : nullptr;
+        if ((page != Page::files && page != Page::session) || alert || !doc || !holdsFiles(*doc) ||
+            droppedFiles(event.data).empty()) return false;
+        files.over = true;
+        if (page == Page::files) dirty = true;
+        return true;
+    }
+
+    void onDragLeave() override {
+        if (std::exchange(files.over, false) && page == Page::files) dirty = true;
+    }
+
+    void onDragDrop(const ADragNDrop::DropEvent& event) override {
+        onDragLeave();
+        chosenFiles = droppedFiles(event.data);
     }
 
 private:
@@ -376,6 +455,12 @@ private:
     _<ATextField> spaceSize = named(input(), "#session-size");
     string spaceError;
     string chosenFolder; // picked in a dialog while another command may still run
+    Files files;
+    std::vector<string> chosenFiles; // dropped or picked in a dialog, likewise
+    std::future<Json> listing;
+    string listed; // the folder it reads
+    bool discardListing = false;
+    Clock::time_point nextListing{};
     _<AWindow> alert;
     std::set<string> announced;
     string alertId;
@@ -419,6 +504,7 @@ private:
         failure.clear();
         notice();
         discardPoll = poll.valid();
+        discardListing = listing.valid();
         failureText = failText ? failText : ru::error;
         privateInput = !inputText.empty();
         operation = std::async(std::launch::async, backend, std::move(command), std::move(inputText));
@@ -429,7 +515,7 @@ private:
     }
 
     void refresh() {
-        nextPoll = {};
+        nextPoll = nextListing = {};
         if (page == Page::overview || page == Page::threats) nextScan = {};
         if (page == Page::events || page == Page::session) {
             request({"events"}, [this](Json value) { events = journal::merged(value); dirty = true; });
@@ -482,6 +568,8 @@ private:
             nextPoll = {};
         }
         if (!chosenFolder.empty() && !operation.valid()) showStorage({"storage", std::exchange(chosenFolder, {})});
+        if (!chosenFiles.empty() && !operation.valid()) addFiles(std::exchange(chosenFiles, {}));
+        pollFiles();
         if (poll.valid() && poll.wait_for(0ms) == std::future_status::ready) {
             if (discardPoll) {
                 poll = {};
@@ -544,7 +632,7 @@ private:
             showIntervention(s);
             return;
         }
-        if (alert || page == Page::preview || page == Page::confirm) return;
+        if (alert || files.over || page == Page::preview || page == Page::confirm) return;
         for (const auto& s : sessions) for (const auto* found : warnings) {
             if (!s.contains(found) || !announced.insert(warningKey(s, found)).second) continue;
             if (found == string("key_probes")) showKeyProbes(s);
@@ -595,6 +683,12 @@ private:
         });
         navDirty = true;
         if (page == Page::launch || page == Page::connection || page == Page::events || page == Page::threats) return;
+        if (page == Page::files) {
+            const auto* doc = current();
+            if (connected && (!doc || !holdsFiles(*doc))) openSession(review.id);
+            else if (doc && field(*doc, "state") != files.state) dirty = true;
+            return;
+        }
         if (page == Page::session || page == Page::preview || page == Page::confirm) {
             const auto* doc = current();
             if (!connected || !doc || doc->at("state") != "review" || doc->at("revision") != review.revision) {
@@ -701,6 +795,7 @@ private:
             pageTitle->setText(editor.managed ? ru::credentials : editor.existing ? ru::connection : ru::addConnection);
         }
         if (page == Page::session) pageTitle->setText(ru::session);
+        if (page == Page::files) pageTitle->setText(ru::filesTitle);
         if (page == Page::preview) pageTitle->setText(ru::compare);
         if (page == Page::confirm) pageTitle->setText(ru::confirm);
         if (page == Page::overview) overviewPage(body);
@@ -711,18 +806,23 @@ private:
         else if (!connected) body->addView(text(offline.empty() ? ru::loading : ru::lost, muted));
         else if (page == Page::sessions) sessionsPage(body);
         else if (const auto* session = current()) {
-            if (page == Page::preview) previewPage(body, *session);
+            if (page == Page::files) filesPage(body, *session);
+            else if (page == Page::preview) previewPage(body, *session);
             else if (page == Page::confirm) confirmPage(body, *session);
             else sessionPage(body, *session);
         } else if (review.id == launchedId) body->addView(text(ru::loading, muted));
         else body->addView(text(ru::lost, red));
         body->addView(space());
         body->setCustomStyle({Expanding{1, 1}, LayoutSpacing{16_dp}});
+        // The list of files changes while the employee reads it.
+        const auto place = page == Page::files && !resetScroll ? viewport->scroll() : glm::uvec2{0, 0};
+        resetScroll = false;
         viewport->setContents(body);
-        viewport->setScroll({0, 0});
+        viewport->setScroll(place);
         dirty = false;
     }
 
+    bool resetScroll = false;
     static constexpr std::size_t pageSize = 16;
     void pager(const Box& body, std::size_t& offset, std::size_t count) {
         if (offset >= count) offset = 0;
@@ -1049,6 +1149,16 @@ private:
     void showHiddenTools(const Json& s);
     void showKeyProbes(const Json& s);
     void showRisk(const string& path, std::size_t index);
+    void presentRisk(const string& path, const Json& hits, std::function<void()> allow);
+    void openFiles(string folder);
+    void addFiles(std::vector<string> paths);
+    void pollFiles();
+    void showFile(const string& path, const string& key);
+    void filesPage(const Box& body, const Json& session);
+    void filePage(const Box& body);
+    void heldFile(const Box& body, const Json& item);
+    void dropZone(const Box& body);
+    Box fileRow(const Json& entry);
     void sessionPage(const Box& body, const Json& session);
     void previewPage(const Box& body, const Json& session);
     void confirmPage(const Box& body, const Json& session);
@@ -1686,23 +1796,279 @@ void Window::showRisk(const string& path, std::size_t index) {
     alertId = review.id;
     alertRevision = review.revision;
     alertIntervention = false;
+    presentRisk(path, s->at("changes").at(index).at("findings"), [this, path] {
+        request({"accept", review.id, review.revision, path}, [this](Json result) {
+            for (auto& doc : sessions) if (doc.at("id") == result.at("id")) doc = std::move(result);
+            dirty = true;
+        });
+    });
+}
+
+void Window::presentRisk(const string& path, const Json& hits, std::function<void()> allow) {
     auto info = column({detail(path, ink, true, 15_dp)}, 9_dp);
     std::size_t shown = 0;
-    for (const auto& hit : s->at("changes").at(index).at("findings")) {
+    for (const auto& hit : hits) {
         if (hit.at("level") != "danger") continue;
         info->addView(evidence(hit));
         if (++shown == 2) break;
     }
     info->addView(text(ru::riskHelp, ink));
     info->addView(text(ru::riskAdvice, muted));
-    auto allow = button(ru::riskAllow, [this, path] {
+    auto accept = button(ru::riskAllow, [this, allow = std::move(allow)] {
         alert->close();
-        request({"accept", review.id, review.revision, path}, [this](Json result) {
-            for (auto& doc : sessions) if (doc.at("id") == result.at("id")) doc = std::move(result);
-            dirty = true;
-        });
+        allow();
     }, Tone::danger);
-    present(ru::riskTitle, red, info, row({space(), allow, button(ru::riskDeny, [this] { alert->close(); }, Tone::primary)}));
+    present(ru::riskTitle, red, info, row({space(), accept, button(ru::riskDeny, [this] { alert->close(); }, Tone::primary)}));
+}
+
+// The files the agent works with, as in a file manager. Everything added passes the scanners first.
+void Window::openFiles(string folder) {
+    if (page != Page::files) files = {};
+    files.folder = std::move(folder);
+    files.opened.clear();
+    files.offset = 0;
+    page = Page::files;
+    resetScroll = dirty = true;
+    request({"files", review.id, files.folder}, [this](Json found) {
+        files.listing = std::move(found);
+        dirty = true;
+    });
+}
+
+void Window::addFiles(std::vector<string> paths) {
+    const auto* doc = current();
+    if (!doc || !holdsFiles(*doc)) return;
+    if (page != Page::files) {
+        files = {};
+        page = Page::files;
+    }
+    files.opened.clear();
+    resetScroll = dirty = true;
+    Command command{"add", review.id, files.folder};
+    std::move(paths.begin(), paths.end(), std::back_inserter(command));
+    request(std::move(command), [this](Json found) {
+        files.notes = Json::array();
+        files.refused.clear();
+        files.added = 0;
+        for (const auto& item : found.at("items")) {
+            if (item.contains("error")) {
+                files.refused.push_back(field(item, "name") + ": " + ru::message(field(item, "error")));
+            } else if (item.at("level") != "danger") {
+                ++files.added;
+                if (item.at("level") == "unreviewed") files.notes.push_back(item);
+            }
+        }
+        files.listing = std::move(found);
+        dirty = true;
+    });
+    busy->setText(ru::waitFiles);
+}
+
+// The agent changes the folder too, so an open list is read again every two seconds.
+void Window::pollFiles() {
+    if (listing.valid() && listing.wait_for(0ms) == std::future_status::ready) {
+        const bool stale = std::exchange(discardListing, false) || listed != review.id + "/" + files.folder;
+        try {
+            auto found = listing.get();
+            if (!stale && found != files.listing) {
+                files.listing = std::move(found);
+                if (page == Page::files && files.opened.empty()) dirty = true;
+            }
+        } catch (const std::exception&) {
+            // The agent removed the folder; a session that ended leaves this page with the next poll.
+            if (!stale && page == Page::files && !files.folder.empty() && files.opened.empty() && !operation.valid()) openFiles({});
+        }
+    }
+    if (page != Page::files || !files.opened.empty() || files.over || listing.valid() || operation.valid() ||
+        Clock::now() < nextListing) return;
+    listed = review.id + "/" + files.folder;
+    listing = std::async(std::launch::async, backend, Command{"files", review.id, files.folder}, string{});
+    nextListing = Clock::now() + 2s;
+}
+
+void Window::showFile(const string& path, const string& key) {
+    Command command{"read", review.id, path};
+    if (!key.empty()) command.push_back(key);
+    request(std::move(command), [this, path, key](Json found) {
+        files.opened = path;
+        files.key = key;
+        files.contents = std::move(found.at("text"));
+        files.textOffset = 0;
+        resetScroll = dirty = true;
+    });
+}
+
+void Window::dropZone(const Box& body) {
+    auto pick = [this](bool directory) {
+        return button(directory ? ru::pickFolder : ru::pickFile, [this, directory] {
+            auto chosen = directory ? ADesktop::browseForDir(this) : ADesktop::browseForFile(this);
+            chosen.onValue([this](const APath& path) {
+                if (!path.empty()) getThread()->enqueue([this, path] { chosenFiles = {path.toStdString()}; });
+            });
+            dialogs << std::move(chosen);
+        });
+    };
+    auto words = column({heading(files.over ? ru::dropNow : ru::dropHere, 15_dp, files.over ? link : ink),
+                         text(ru::dropHelp, muted)}, 5_dp);
+    auto zone = row({words, middle(pick(false)), middle(pick(true))});
+    zone->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}, Padding{16_dp, 16_dp}, BorderRadius{6_dp},
+                          Border{1_dp, files.over ? link : edge}, BackgroundSolid{files.over ? blueTint : canvas}});
+    body->addView(zone);
+}
+
+// A dangerous file stays out of the agent's copy until the employee decides.
+void Window::heldFile(const Box& body, const Json& item) {
+    const auto& path = field(item, "path");
+    const auto key = field(item, "key");
+    const auto& hits = item.at("findings");
+    auto box = card({row({detail(path, ink, true, 15_dp), pill(ru::heldPill, red, redTint)})}, redTint);
+    std::size_t shown = 0;
+    string suspect;  // in a folder, the first of its dangerous files
+    for (const auto& hit : hits) {
+        if (hit.at("level") != "danger") continue;
+        if (++shown <= 2) box->addView(evidence(hit));
+        if (suspect.empty()) suspect = field(hit, "relative");
+    }
+    if (shown > 2) box->addView(label(ru::more + ru::count(shown - 2), 13_dp, muted));
+    auto decide = [this](const char* what, const string& id) {
+        request({what, review.id, id}, [this](Json) { openFiles(files.folder); });
+    };
+    auto actions = row({});
+    actions->addView(button(ru::readFile, [this, suspect, key] { showFile(suspect, key); }));
+    actions->addView(space());
+    if (files.listing.at("danger") == "employee") {
+        actions->addView(button(ru::acceptRisk, [this, path, key, hits, decide] {
+            if (operation.valid() || alert) return;
+            alertId = review.id;
+            alertRevision = review.revision;
+            alertIntervention = false;
+            presentRisk(path, hits, [decide, key] { decide("admit", key); });
+        }, Tone::danger));
+    } else {
+        box->addView(text(ru::heldForbidden, muted));
+    }
+    actions->addView(button(ru::discardFile, [decide, key] { decide("discard", key); }, Tone::primary));
+    box->addView(actions);
+    body->addView(box);
+}
+
+Box Window::fileRow(const Json& entry) {
+    const auto path = field(entry, "path");
+    const bool folder = entry.at("type") == "directory";
+    auto name = button(field(entry, "name"), [this, path, folder] {
+        if (folder) openFiles(path);
+        else showFile(path, {});
+    }, Tone::link);
+    auto line = tableRow({middle(icon(folder ? "folder.svg" : "file.svg", 17_dp)), name, space()});
+    if (const auto level = entry.value("added", string{}); level == "danger") line->addView(pill(ru::addedRisk, red, redTint));
+    else if (level == "unreviewed") line->addView(pill(ru::addedNote, amber, amberTint));
+    else if (!level.empty()) line->addView(pill(ru::addedClean, green, greenTint));
+    else if (entry.contains("new")) line->addView(pill(ru::madeByAgent, link, blueTint));
+    if (entry.contains("changed")) line->addView(pill(ru::changedByAgent, link, blueTint));
+    if (entry.contains("size")) line->addView(middle(label(ru::size(entry.at("size").get<std::size_t>()), 13_dp, muted)));
+#ifdef __linux__
+    if (!folder) line->addView(button(programFor(path), [this, path] {
+        request({"open", review.id, path}, [](Json) {});
+    }, Tone::link));
+#endif
+    return line;
+}
+
+void Window::filePage(const Box& body) {
+    auto head = row({button(ru::allFiles, [this] { openFiles(files.folder); }, Tone::link),
+                     detail(files.opened, ink, true, 15_dp)});
+#ifdef __linux__
+    if (files.key.empty()) head->addView(button(programFor(files.opened), [this, path = files.opened] {
+        request({"open", review.id, path}, [](Json) {});
+    }));
+#endif
+    body->addView(head);
+    if (!files.key.empty()) body->addView(text(ru::heldReading, red));
+    if (!files.contents.is_string()) {
+        body->addView(text(ru::noText, muted));
+        return;
+    }
+    const auto& contents = files.contents.get_ref<const string&>();
+    if (contents.empty()) {
+        body->addView(text(ru::emptyFile, muted));
+        return;
+    }
+    // A page ends with a line, or within one that is longer than a page.
+    static constexpr std::size_t chunk = 6000;
+    auto end = std::min(contents.size(), files.textOffset + chunk);
+    if (end < contents.size()) {
+        if (const auto stop = contents.rfind('\n', end); stop != string::npos && stop > files.textOffset) end = stop + 1;
+        while (end < contents.size() && (contents[end] & 0xc0) == 0x80) ++end;
+    }
+    auto sheet = column({code(contents.substr(files.textOffset, end - files.textOffset))});
+    sheet->setCustomStyle({Expanding{1, 0}, BackgroundSolid{canvas}, Padding{10_dp, 12_dp}, BorderRadius{4_dp}});
+    body->addView(sheet);
+    if (contents.size() <= chunk) return;
+    auto prev = button(ru::previous, [this] {
+        const auto& all = files.contents.get_ref<const string&>();
+        auto start = files.textOffset - std::min(chunk, files.textOffset);
+        if (start) {
+            if (const auto stop = all.find('\n', start); stop != string::npos && stop + 1 < files.textOffset) start = stop + 1;
+            while (start && (all[start] & 0xc0) == 0x80) --start;
+        }
+        files.textOffset = start;
+        resetScroll = dirty = true;
+    });
+    prev->setEnabled(files.textOffset != 0);
+    auto next = button(ru::next, [this, end] {
+        files.textOffset = end;
+        resetScroll = dirty = true;
+    });
+    next->setEnabled(end < contents.size());
+    body->addView(row({prev, next, space()}));
+}
+
+void Window::filesPage(const Box& body, const Json& s) {
+    files.state = field(s, "state");
+    if (!files.opened.empty()) return filePage(body);
+    body->addView(row({button(ru::back, [this] { openSession(review.id); }, Tone::link), detail(projectLabel(s)),
+                       dot(stateColor(files.state)), heading(statusText(s))}));
+    dropZone(body);
+    if (files.listing.is_null()) {
+        body->addView(text(ru::loading, muted));
+        return;
+    }
+    for (const auto& line : files.refused) body->addView(detail(ru::notAdded + line, red));
+    if (files.added) body->addView(text(ru::checkedFiles + ru::count(files.added), green));
+    for (const auto& note : files.notes) {
+        auto box = card({row({detail(field(note, "path"), ink, true, 15_dp), pill(ru::addedNote, amber, amberTint)})}, amberTint);
+        std::size_t shown = 0;
+        for (const auto& hit : note.at("findings")) if (++shown <= 2) box->addView(evidence(hit));
+        if (shown > 2) box->addView(label(ru::more + ru::count(shown - 2), 13_dp, muted));
+        box->addView(row({space(), button(ru::understood, [this, key = field(note, "key")] {
+            auto& notes = files.notes.get_ref<Json::array_t&>();
+            std::erase_if(notes, [&](const Json& n) { return n.at("key") == key; });
+            dirty = true;
+        })}));
+        body->addView(box);
+    }
+    for (const auto& item : files.listing.at("held")) heldFile(body, item);
+
+    // Each part of the path leads to its folder.
+    auto trail = row({button(ru::copyRoot, [this] { openFiles({}); }, Tone::link)}, 4_dp);
+    for (std::size_t from = 0; from < files.folder.size();) {
+        const auto to = std::min(files.folder.find('/', from), files.folder.size());
+        trail->addView(label("/", 13_dp, muted));
+        trail->addView(button(files.folder.substr(from, to - from), [this, path = files.folder.substr(0, to)] { openFiles(path); }, Tone::link));
+        from = to + 1;
+    }
+    trail->addView(space());
+#ifdef __linux__
+    trail->addView(button(ru::openFolder, [this] { request({"open", review.id, files.folder}, [](Json) {}); }));
+#endif
+    const auto& entries = files.listing.at("entries");
+    auto list = column({trail}, 0);
+    if (files.offset >= entries.size()) files.offset = 0;
+    for (auto i = files.offset; i < std::min(files.offset + pageSize, entries.size()); ++i) list->addView(fileRow(entries.at(i)));
+    if (entries.empty()) list->addView(tableRow({text(ru::emptyFolder, muted)}));
+    body->addView(list);
+    pager(body, files.offset, entries.size());
+    if (files.listing.at("more").get<bool>()) body->addView(text(ru::moreFiles, muted));
 }
 
 void Window::showAlert(const Json& s, bool proposal) {
@@ -1810,11 +2176,13 @@ void Window::sessionPage(const Box& body, const Json& s) {
         for (const auto& path : s.at("key_probes")) paths += (paths.empty() ? "" : ", ") + path.get<string>();
         body->addView(card({heading(ru::keysTitle, 15_dp, amber), detail(paths, ink, true), text(ru::keysHelp)}, amberTint));
     }
+    auto openCopy = button(ru::filesTitle, [this] { openFiles({}); });
     if (active(s)) {
         summary->addView(text(omp ? ru::terminalActive : ru::persist, muted));
         auto actions = row({});
         if (omp && state == "running") {
             actions->addView(button(ru::finish, [this] { sessionCommand({"finish", review.id}); }, Tone::primary));
+            actions->addView(openCopy);
         }
         actions->addView(button(ru::stop, [this] { sessionCommand({"stop", review.id}); }, Tone::danger));
         actions->addView(space());
@@ -1833,7 +2201,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
     } else if (state == "paused") {
         summary->addView(text(ru::pausedHelp, muted));
         summary->addView(row({button(ru::resume, [this] { terminalCommand({"resume", review.id}); }, Tone::primary),
-                              button(ru::finish, [this] { sessionCommand({"finish", review.id}); }), space()}));
+                              openCopy, button(ru::finish, [this] { sessionCommand({"finish", review.id}); }), space()}));
     }
     if (state == "rejected" || state == "stopped") {
         summary->addView(text(ru::untouched, green));

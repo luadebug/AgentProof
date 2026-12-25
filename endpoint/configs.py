@@ -14,6 +14,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import arrival
 import control_scan as scanner
 import document_scan
 import quarantine as storage
@@ -153,6 +154,32 @@ def examine(state, scope, root, source=None):
     return scope, root, source, approvals, found, watched
 
 
+def arrive(state, tree, root):
+    """Findings of files the employee adds to a session. TREE holds them until they are let in."""
+    tree, root = Path(tree).resolve(strict=True), Path(root)
+    if not any(map(tree.is_relative_to, locations.stores(state))):
+        raise ValueError('Рабочая копия вне хранилища AgentProof.')
+    rules, approvals = settings(state)
+    found = [hit for hit in arrival.check(state, root, tree, rules) if not approved(hit, approvals)]
+    for hit in found:
+        hit['id'] = identity(hit)
+    return {'findings': found}
+
+
+def contents(file):
+    """What a person may read of a file without a program for it: null if it is not text."""
+    file = Path(file)
+    try:
+        data = scanner.read_file(file, document_scan.LARGEST)
+        if file.suffix.lower() == '.docx':
+            text = document_scan.plain(data)
+        else:
+            text = data[:scanner.MAX_BYTES].decode('utf-8-sig', errors='ignore' if len(data) > scanner.MAX_BYTES else 'strict')
+    except (ValueError, KeyError, document_scan.zipfile.BadZipFile, document_scan.ElementTree.ParseError):
+        return {'text': None}
+    return {'text': None if '\0' in text else visible(text)}
+
+
 class Decisions:
     def __init__(self, state):
         self.state = state
@@ -288,6 +315,12 @@ class Decisions:
             return {'events': [json.loads(e) for e, in self.db.execute('SELECT event FROM events ORDER BY rowid DESC')]}
         if command == 'list':
             return self.listing()
+        if command == 'admit' and len(args) == 1:
+            # The employee let dangerous files into a session: the same bytes are not asked about when it resumes.
+            for hit in read(Path(args[0]), {}).get('findings', []):
+                if hit['level'] == 'danger' and hit['sha256']:
+                    self.decide('accept', hit)
+            return {}
         if command in ('view', 'trust', 'accept', 'exclude', 'quarantine') and len(args) == 1:
             return self.action(command, args[0])
         if command in ('restore', 'delete') and len(args) == 1:
@@ -317,6 +350,10 @@ def run(state, command, *args):
         raise ValueError('Проверка настроек выполняется только от имени пользователя.')
     if command == 'inspect' and len(args) in (3, 4):
         return inspect(state, *args)
+    if command == 'arrive' and len(args) == 2:
+        return arrive(state, *args)
+    if command == 'contents' and len(args) == 1:
+        return contents(*args)
     examined = None
     if command == 'host' and not args:
         remove_demos(age=3600)

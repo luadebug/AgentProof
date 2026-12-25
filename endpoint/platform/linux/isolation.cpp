@@ -107,7 +107,7 @@ string terminal() {
 }
 
 std::vector<string> sandbox(const Launch& launch) {
-    const auto& [dir, doc, rules, resumed, kit] = launch;
+    const auto& [dir, doc, rules, resumed, kit, app] = launch;
     std::vector<string> args{bwrap(), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv",
         "--setenv", "PATH", kit.search_path(), "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent",
@@ -130,6 +130,42 @@ std::vector<string> sandbox(const Launch& launch) {
         args.insert(args.end(), {"--bind", dir / "api", "/run/inference.sock"});
     if (resumed) args.insert(args.end(), {"--setenv", "AGENTPROOF_RESUME", "1"});
     args.insert(args.end(), {"--", "/guard", "--agent", "/usr/bin/python3", "-I", "/launch.py"});
+    return args;
+}
+
+// The socket of the employee's desktop. X11 is not offered: programs on one X server can watch each other.
+fs::path desktop() {
+    const char* name = getenv("WAYLAND_DISPLAY");
+    const char* runtime = getenv("XDG_RUNTIME_DIR");
+    if (!name || !*name) return {};
+    const fs::path socket = fs::path(name).is_absolute() || !runtime ? fs::path(name) : fs::path(runtime) / name;
+    return fs::is_socket(socket) ? socket : fs::path();
+}
+
+// A desktop program on the same private copy: no network, no terminal, no files of the employee, a home that is
+// forgotten. It shares nothing with the agent but the copy.
+std::vector<string> window(const Launch& launch) {
+    std::vector<string> args{bwrap(), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+        "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/home/agent",
+        "--setenv", "USER", "agent", "--setenv", "LANG", "C.UTF-8", "--setenv", "XDG_RUNTIME_DIR", "/tmp",
+        "--setenv", "WAYLAND_DISPLAY", "/run/desktop", "--setenv", "XDG_SESSION_TYPE", "wayland",
+        "--setenv", "GDK_BACKEND", "wayland", "--setenv", "SAL_USE_VCLPLUGIN", "gtk3", "--setenv", "MOZ_ENABLE_WAYLAND", "1",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+        "--ro-bind", launch.dir / "passwd", "/etc/passwd", "--proc", "/proc", "--dev", "/dev",
+        "--size", "268435456", "--tmpfs", "/tmp", "--size", "536870912", "--tmpfs", "/home/agent",
+        "--ro-bind", desktop(), "/run/desktop", "--bind", launch.dir / "mnt", "/work", "--chdir", "/work",
+        "--ro-bind", bin() / "agentproof-guard", "/guard"};
+    for (const char* shared : {"/lib64", "/etc/fonts", "/etc/libreoffice", "/etc/ld.so.cache"})
+        if (fs::exists(shared)) args.insert(args.end(), {"--ro-bind", shared, shared});
+    // The editor asks no questions that make sense only on the employee's own desktop.
+    const auto settings = launch.dir / "editor.json";
+    state::save(settings, {{"update.mode", "none"}, {"telemetry.telemetryLevel", "off"},
+        {"chat.disableAIFeatures", true}, {"workbench.startupEditor", "none"}, {"extensions.autoCheckUpdates", false},
+        {"security.workspace.trust.enabled", false}, {"files.autoSave", "afterDelay"}, {"git.enabled", false},
+        {"window.titleBarStyle", "native"}, {"window.title", "AgentProof - ${activeEditorShort}"}});
+    args.insert(args.end(), {"--ro-bind", settings, "/home/agent/.config/Code/User/settings.json",
+                             "--", "/guard", "--app"});
+    args.insert(args.end(), launch.app.begin(), launch.app.end());
     return args;
 }
 
@@ -268,6 +304,28 @@ nlohmann::json run(const Job& job, const std::function<void()>& ready) {
     return tree::snapshot(staged, {});
 }
 
+std::vector<string> viewer(const nlohmann::json& rules, const fs::path& file) {
+    if (rules.at("backend") != "native")
+        throw Unavailable("Programs with a window are not available in a virtual machine session", "");
+    if (desktop().empty()) throw Unavailable("Opening files in a program needs a Wayland desktop", "");
+    auto end = file.extension().string();
+    std::transform(end.begin(), end.end(), end.begin(), [](unsigned char c) { return std::tolower(c); });
+    const auto path = (fs::path("/work") / file).string();
+    static constexpr const char* office[] = {".doc", ".docx", ".docm", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".ods",
+                                             ".ppt", ".pptx", ".pptm", ".odp"};
+    std::vector<string> command;
+    if (std::any_of(std::begin(office), std::end(office), [&](const char* known) { return end == known; }))
+        command = {"/usr/lib/libreoffice/program/soffice.bin", "--norestore", "--nologo", "--nofirststartwizard", path};
+    else if (end == ".pdf")
+        command = {"/usr/lib/firefox/firefox", "--no-remote", "--new-instance", "--profile", "/tmp", path};
+    else
+        command = {"/usr/share/code/code", "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu",
+                   "--password-store=basic", "--skip-welcome", "--skip-release-notes", "/work", path};
+    if (!platform::executable_file(command.front()))
+        throw Unavailable("No program for this file: " + command.front() + " is not installed", "");
+    return command;
+}
+
 bool reserved(const fs::path& path) {
     // Paths the sandboxes and the VM guest build for themselves, and shared scratch space.
     static constexpr const char* trees[] = {"/proc", "/sys", "/dev", "/run", "/usr", "/bin", "/sbin", "/lib",
@@ -304,7 +362,8 @@ Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
     check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) == 0, "Guard handshake");
     try {
         // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
-        impl->child = resources::spawn(launch.rules.at("backend") == "vm" ? machine(launch) : sandbox(launch),
+        impl->child = resources::spawn(!launch.app.empty() ? window(launch) :
+                                       launch.rules.at("backend") == "vm" ? machine(launch) : sandbox(launch),
                                        channel[1], 3, launch.rules);
     } catch (...) {
         close(channel[0]);

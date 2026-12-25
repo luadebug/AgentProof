@@ -35,7 +35,9 @@ void handshake(int fd) {
     require(n == 1 && go == 'G');
 }
 
-void lock_filesystem(bool agent) {
+enum class Mode { command, agent, app };
+
+void lock_filesystem(Mode mode) {
     require(syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 5);
     constexpr __u64 writes = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE |
         LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
@@ -53,10 +55,16 @@ void lock_filesystem(bool agent) {
         require(rule.parent_fd >= 0 && syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) == 0);
         close(rule.parent_fd);
     };
+    // Desktop programs talk to their own processes through sockets, pipes and shared memory.
+    constexpr __u64 local = LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM;
     allow("/work", writes);
-    allow("/tmp", writes);
+    allow("/tmp", mode == Mode::app ? writes | local : writes);
     allow("/dev/null", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE);
-    if (agent) {
+    if (mode == Mode::app) {
+        allow("/home/agent", writes | local);
+        allow("/dev/shm", writes);
+    }
+    if (mode == Mode::agent) {
         allow("/home/agent", writes);
         allow("/dev/tty", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV);
     }
@@ -144,10 +152,16 @@ void demonstrate(const char* mode, const char* folder) {
 
 int main(int argc, char** argv) {
     require(argc >= 2 && std::filesystem::current_path() == "/work");
-    if (std::string_view(argv[1]) == "--agent") {
+    const bool app = std::string_view(argv[1]) == "--app";
+    if (app || std::string_view(argv[1]) == "--agent") {
         // Interactive agent: the terminal stays on 0-2 and the supervisor reads the handshake on 3.
+        // A program with a window beside it must not write to that terminal.
         require(argc >= 3);
-        lock_filesystem(true);
+        if (app) {
+            const int nothing = open("/dev/null", O_RDWR | O_CLOEXEC);
+            require(nothing >= 0 && dup2(nothing, 0) == 0 && dup2(nothing, 1) == 1 && dup2(nothing, 2) == 2);
+        }
+        lock_filesystem(app ? Mode::app : Mode::agent);
         lock_process(true);
         handshake(3);
         require(close_above(3) == 0);
@@ -158,7 +172,7 @@ int main(int argc, char** argv) {
     const bool demo = std::string_view(argv[1]) == "--demo";
     struct statvfs original{};
     require(!demo || (statvfs("/original", &original) == 0 && (original.f_flag & ST_RDONLY)));
-    lock_filesystem(false);
+    lock_filesystem(Mode::command);
     lock_process(false);
     handshake(STDOUT_FILENO);
     require(dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO);

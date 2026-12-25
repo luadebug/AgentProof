@@ -118,6 +118,11 @@ void preflight(const json& rules) {
     if (!fs::exists("/usr/local/lib/libfuse3.dylib"))
         throw Unavailable("Sandbox unavailable: FUSE-T is not installed", "");
 }
+
+std::vector<std::string> viewer(const nlohmann::json&, const fs::path&) {
+    throw Unavailable("Opening files in a program is available on Linux only", "");
+}
+
 bool reserved(const fs::path& path) {
     auto inside = [&](const char* base) {
         const auto rel = path.lexically_relative(base);

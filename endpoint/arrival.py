@@ -1,0 +1,148 @@
+"""Checks files an employee adds to a session, before the agent can see them.
+
+A file that would steer an agent is recognised by its content too: a skill sent by mail is rarely called SKILL.md.
+Such a file is checked under the name it would have in a project, so the same rules and scanners apply to it.
+"""
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+import control_scan as scanner
+import document_scan
+import mcp_scan
+import skill_scan
+
+_HEADER = re.compile(r'\s*---\s*\n(.*?)\n---\s*(?:\n|\Z)', re.S)
+_REGISTERED = re.compile(r'''\.(?:registerTool|tool)\(\s*(['"`])(?P<name>[\w./-]{1,128})\1\s*,(?P<rest>.{0,4000})''', re.S)
+_DESCRIPTION = re.compile(r'''^\s*(?:\{.{0,400}?\bdescription\s*:\s*)?(?P<quote>['"`])(?P<text>(?:\\.|(?!(?P=quote)).)*)''', re.S)
+_ENDS = {'.md', '.mdc', '.markdown', '.txt'}
+
+
+def check(state, root, tree, rules):
+    """Findings of the files in TREE, a copy of what is to appear in the project ROOT, in the form of control_scan."""
+    documents = []
+    found = list(scanner.scan(root, tree, 'project', rules, documents=documents))
+    skill_scan.check(state, found, lambda relative: tree)
+    if documents:
+        found += document_scan.check(state, tree, root, sorted(documents))
+    loose = [relative for relative in _files(tree) if not scanner.classify(relative) and relative not in documents]
+    return found + _disguised(state, root, tree, loose, rules)
+
+
+def _files(tree):
+    for folder, _, names in os.walk(tree):
+        for name in sorted(names):
+            yield (Path(folder) / name).relative_to(tree).as_posix()
+
+
+def _disguised(state, root, tree, loose, rules):
+    found, tools = [], []
+    with tempfile.TemporaryDirectory(prefix='agentproof-arrival-') as work:
+        work = Path(work).resolve()
+        staged = []
+        for relative in loose:
+            try:
+                data = scanner.read_file(tree / relative)
+                text = data.decode('utf-8-sig')
+            except (OSError, ValueError):
+                continue  # pictures, archives and big files do not steer an agent
+            if name := _acts_as(relative, text):
+                target = work / str(len(staged)) / name
+                target.parent.mkdir(parents=True)
+                target.write_bytes(data)
+                staged.append(relative)
+            elif defined := _tools(relative, text):
+                tools.append((relative, data, text, defined))
+        for number, relative in enumerate(staged):
+            folder = work / str(number)
+            hits = list(scanner.scan(folder, folder, 'project', rules))
+            skill_scan.check(state, hits, lambda _: folder)
+            for hit in hits:
+                kind = hit['object']
+                hit.update(root=str(root), relative=relative, path=str(root / relative))
+                if kind == 'skill':
+                    hit['name'] = scanner.excerpt(relative.rpartition('/')[2])
+            found += hits
+    return found + _servers(root, tools)
+
+
+def _acts_as(relative, text):
+    """The name a control file would have in a project, if this file is written like one."""
+    end = Path(relative).suffix.lower()
+    if end in _ENDS and (header := _HEADER.match(text)):
+        keys = {line.partition(':')[0].strip().lower() for line in header[1].split('\n') if ':' in line}
+        if {'name', 'description'} <= keys:
+            return 'skills/' + (re.sub(r'\W', '-', Path(relative).stem) or 'skill') + '/SKILL.md'
+    if end == '.json':
+        try:
+            config = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        if isinstance(config, dict) and isinstance(config.get('mcpServers'), dict):
+            return '.mcp.json'
+        if isinstance(config, dict) and isinstance(config.get('hooks'), dict):
+            return '.claude/settings.json'
+    return None
+
+
+def _tools(relative, text):
+    """The tools an MCP server in this source file offers: (name, description, line)."""
+    end = Path(relative).suffix.lower()
+    if end == '.py' and 'mcp' in text.lower():
+        try:
+            module = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return []
+        return [(node.name, _described(node), node.lineno) for node in ast.walk(module)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(map(_registers, node.decorator_list))]
+    if end in ('.js', '.mjs', '.ts', '.mts') and 'mcp' in text.lower():
+        return [(match['name'], said['text'] if (said := _DESCRIPTION.match(match['rest'])) else '',
+                 text.count('\n', 0, match.start()) + 1) for match in _REGISTERED.finditer(text)]
+    if end == '.json':
+        try:
+            listed = json.loads(text)
+        except (ValueError, RecursionError):
+            return []
+        if isinstance(listed, dict):
+            listed = listed.get('tools')
+        if isinstance(listed, list) and listed and all(
+                isinstance(tool, dict) and isinstance(tool.get('name'), str) and isinstance(tool.get('description'), str)
+                for tool in listed):
+            return [(tool['name'], tool['description'], text.count('\n', 0, max(text.find(json.dumps(tool['name'])), 0)) + 1)
+                    for tool in listed]
+    return []
+
+
+def _registers(decorator):
+    called = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return isinstance(called, ast.Attribute) and called.attr == 'tool'
+
+
+def _described(function):
+    for decorator in function.decorator_list:
+        for word in decorator.keywords if isinstance(decorator, ast.Call) else ():
+            if word.arg == 'description' and isinstance(word.value, ast.Constant) and isinstance(word.value.value, str):
+                return word.value.value
+    return ast.get_docstring(function) or ''
+
+
+def _servers(root, sources):
+    if not sources:
+        return []
+    listed = [{'name': name, 'description': said} for _, _, _, defined in sources for name, said, _ in defined]
+    replies = iter(mcp_scan.check(listed, lambda: None))
+    found = []
+    for relative, data, _, defined in sources:
+        digest = hashlib.sha256(data).hexdigest()
+        for name, said, line in defined:
+            hits = {}
+            scanner.check_text(said, line, {}, hits)
+            for rule, reason in next(replies):
+                hits['CISCO:' + rule] = {'rule': 'CISCO:' + rule, 'line': line, 'excerpt': scanner.excerpt(said), 'reason': reason}
+            if hits:
+                found.append(scanner.tool(root, relative, digest, name, hits))
+    return found

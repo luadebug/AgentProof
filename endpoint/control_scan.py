@@ -223,6 +223,11 @@ def document(root, relative, digest, hits):
     return _finding(root, relative, 'project', digest, 'document', _SHARED, '', hits)
 
 
+def tool(root, relative, digest, name, hits):
+    """A tool that an MCP server in this source file offers."""
+    return _finding(root, relative, 'project', digest, 'mcp', _SHARED, name, hits, ('mcp_tool', _label(name)))
+
+
 def _file_subject(relative, family):
     parts = relative.split('/')
     lower = [p.lower() for p in parts]
@@ -230,6 +235,8 @@ def _file_subject(relative, family):
         if tree in lower[:-2]:
             # A skill or a plugin in a directory: name it after the directory, whichever of its files this is.
             return family, _label(parts[len(lower) - lower[::-1].index(tree)])
+    if lower[-1] == 'skill.md' and len(parts) > 1:
+        return family, _label(parts[-2])
     if family == 'subagent':
         return family, _label(parts[-1].rsplit('.', 1)[0] or parts[-1])
     return family, _label(parts[-1])
@@ -388,7 +395,7 @@ def excerpt(text, pos=0, end=None):
     return prefix + _reveal(text[start:stop]).strip() + suffix
 
 
-def _check_text(text, line, rules, hits):
+def check_text(text, line, rules, hits):
     def record(rule, pos, end=None):
         hits[rule] = _hit(rule, line + text.count('\n', 0, pos), excerpt(text, pos, end))
 
@@ -648,7 +655,7 @@ def _structured(text, relative, default, rules):
             if ((key == 'approval_mode' and item == 'approve') or
                     ('permissions' in path and re.fullmatch(r'Bash\(\*\)|mcp__.*\*.*', item, re.I))):
                 hits['D1'] = _hit('D1', item_line, excerpt(item))
-            _check_text(item, item_line, rules, hits)
+            check_text(item, item_line, rules, hits)
         yield pointer, family, hits, _entry_subject(relative, family, path, value)
 
 
@@ -691,7 +698,7 @@ def _memory(data, rules, hits):
                         remaining -= len(cell)
                         if remaining < 0:
                             raise ValueError('Превышен лимит чтения памяти')
-                        _check_text(cell, 1, rules, hits)
+                        check_text(cell, 1, rules, hits)
                 for rule in set(hits) - known:
                     # Records have no lines. The record number names where the finding is.
                     hits[rule]['line'] = 0
@@ -769,7 +776,7 @@ def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict
                 elif relative.lower().endswith(('.json', '.toml')):
                     entries = list(_structured(text, relative, family, rules))
                 else:
-                    _check_text(text, 1, rules, hits)
+                    check_text(text, 1, rules, hits)
     except TimeoutError:
         hits['ADMIN_PATTERN'] = _hit('ADMIN_PATTERN')
     except UnicodeDecodeError:

@@ -150,13 +150,13 @@ target("agentproof-endpoint")
     add_rules("agentproof.native", "agentproof.binaries")
     add_files("endpoint/session.cpp", "endpoint/state.cpp", "endpoint/tree.cpp", "endpoint/agent.cpp",
               "endpoint/supervisor.cpp", "endpoint/workspace.cpp", "endpoint/tools.cpp", "endpoint/configs.cpp",
-              "endpoint/store.cpp")
+              "endpoint/explorer.cpp", "endpoint/store.cpp")
     add_includedirs("endpoint", "endpoint/platform/" .. endpoint_platform)
     set_values("binaries", "libcrypto", "nlohmann_json")
     -- Copied beside the endpoint, which runs them from its own directory.
     set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/outgoing.py", "endpoint/mcp_scan.py",
                "endpoint/mcp_worker.py", "endpoint/bridge.py", "endpoint/inventory.py",
-               "endpoint/configs.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
+               "endpoint/configs.py", "endpoint/arrival.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
                "endpoint/document_scan.py", "endpoint/pdf_worker.py",
                "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
                "endpoint/samples.py", "endpoint/samples.zip",

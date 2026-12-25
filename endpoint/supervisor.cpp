@@ -1,6 +1,7 @@
 #include "supervisor.hpp"
 #include "agent.hpp"
 #include "configs.hpp"
+#include "explorer.hpp"
 #include "isolation.hpp"
 #include "store.hpp"
 #include "tools.hpp"
@@ -140,7 +141,7 @@ json attach(const fs::path& home, const fs::path& dir) {
     doc["excluded"] = rules.at("exclude");
     doc["policy"] = rules["version"];
     doc["backend"] = rules["backend"];
-    for (const char* name : {"finish", "cancel", "decision"}) fs::remove(dir / name);
+    for (const char* name : {"finish", "cancel", "decision", "request"}) fs::remove(dir / name);
     std::optional<platform::Console> console(std::in_place);
     const auto idle_limit = static_cast<double>(rules.at("idle_seconds").get<std::uint64_t>());
     const auto runtime_limit = std::chrono::duration<double>(rules.at("runtime_seconds").get<std::uint64_t>());
@@ -160,9 +161,11 @@ json attach(const fs::path& home, const fs::path& dir) {
         std::optional<agent::Connection> connection;
         std::optional<workspace::Filesystem> filesystem, private_home;
         std::optional<isolation::Agent> sandbox;
+        std::vector<std::unique_ptr<isolation::Agent>> windows; // programs the employee opened files with
+        tools::Mounts kit;
         if (outcome.empty()) try {
             isolation::preflight(rules);
-            const auto kit = tools::resolve(rules, doc.at("project").get<string>());
+            kit = tools::resolve(rules, doc.at("project").get<string>());
             if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
             isolation::private_mounts();
             const auto baseline = load(dir / "baseline.json");
@@ -216,7 +219,8 @@ json attach(const fs::path& home, const fs::path& dir) {
             }
             if (started) {
                 // Activity before the sandbox reported readiness (a guest boot) is not idleness.
-                const auto touched = std::max({filesystem->active(), private_home->active(), began});
+                // An open window may hold work that is not saved yet.
+                const auto touched = windows.empty() ? std::max({filesystem->active(), private_home->active(), began}) : now;
                 auto idle = std::chrono::duration<double>(now - touched).count();
                 if (const auto tty = console->idle()) idle = std::min(idle, *tty);
                 if (spent + (now - began) >= runtime_limit) {
@@ -246,6 +250,19 @@ json attach(const fs::path& home, const fs::path& dir) {
                 }
                 fs::remove(dir / "decision");
             }
+            explorer::serve(dir, doc, *quota, [&](const string& path) {
+                require(started, "Wait until the session has started");
+                windows.push_back(std::make_unique<isolation::Agent>(
+                    isolation::Launch{dir, doc, rules, resumed, kit, isolation::viewer(rules, path)}));
+            });
+            std::erase_if(windows, [](const auto& window) {
+                try {
+                    window->started();
+                    return window->exited();
+                } catch (const std::exception&) {
+                    return true; // Its limits are not confirmed, so it never ran.
+                }
+            });
             bool dirty = false;
             auto prompt = filesystem->prompt();
             auto home_prompt = private_home->prompt();
@@ -296,6 +313,7 @@ json attach(const fs::path& home, const fs::path& dir) {
             // Unblock any operation waiting for a decision, then end the whole sandbox.
             filesystem->close();
             private_home->close();
+            windows.clear();
             sandbox.reset();
         }
         console.reset();

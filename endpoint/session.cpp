@@ -1,5 +1,6 @@
 #include "agent.hpp"
 #include "configs.hpp"
+#include "explorer.hpp"
 #include "isolation.hpp"
 #include "store.hpp"
 #include "supervisor.hpp"
@@ -374,7 +375,8 @@ json run(const fs::path& home, const Args& args) {
 json dispatch(const Args& args) {
     require(!platform::privileged(), "Run as an ordinary user");
     require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
-                           "preview, decide, stop, events, policy, connections, configure, probe, inventory, configs, storage");
+                           "preview, decide, stop, files, add, admit, discard, read, open, events, policy, connections, "
+                           "configure, probe, inventory, configs, storage");
     const auto& cmd = args.front();
     // Inference profiles and secrets belong to the broker; this process never sees credentials.
     if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
@@ -417,6 +419,10 @@ json dispatch(const Args& args) {
     const auto dir = store::session(home, args[1]);
     if (cmd == "preview" || cmd == "accept" || cmd == "decide") return review(dir, args);
     if (cmd == "show") return visible(observed(dir));
+    if (cmd == "files" || cmd == "add" || cmd == "admit" || cmd == "discard" || cmd == "read" || cmd == "open") {
+        observed(dir);
+        return explorer::command(home, dir, args);
+    }
     if (cmd == "attach") return visible(supervisor::attach(home, dir));
     if (cmd == "resume") {
         const auto doc = observed(dir);

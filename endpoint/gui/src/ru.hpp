@@ -126,6 +126,7 @@ inline std::string family(std::string_view name) {
     if (name == "extension") return "Расширение";
     if (name == "memory") return "Память агента";
     if (name == "document") return "Документ";
+    if (name == "mcp_tool") return "Инструмент MCP";
     return std::string(name);
 }
 inline constexpr char configSummary[] = "Что найдено. Нажмите на строку, чтобы перейти к подробностям.";
@@ -267,6 +268,35 @@ inline constexpr char spaceKept[] = "Место не добавлено";
 inline constexpr char spaceTitle[] = "Рабочей копии не хватает места";
 inline constexpr char spaceHeading[] = "Место для сеанса закончилось";
 inline constexpr char spaceHelp[] = "Агент ждёт и ничего не потерял. Если увеличить место, он продолжит с того же шага. Если отказать, программа агента получит ошибку «нет места на диске». Место для новых сеансов задаётся в разделе «Сеансы».";
+inline constexpr char filesTitle[] = "Файлы агента";
+inline constexpr char dropHere[] = "Перетащите сюда файлы или папки";
+inline constexpr char dropNow[] = "Отпустите, чтобы проверить и добавить";
+inline constexpr char dropHelp[] = "AgentProof скопирует их в открытую ниже папку агента. Сначала проверка, потом доступ. Оригиналы не меняются.";
+inline constexpr char pickFile[] = "Добавить файл";
+inline constexpr char pickFolder[] = "Добавить папку";
+inline constexpr char waitFiles[] = "Проверяем файлы…";
+inline constexpr char checkedFiles[] = "Проверено и передано агенту: ";
+inline constexpr char notAdded[] = "Не добавлено. ";
+inline constexpr char heldPill[] = "Агент его не видит";
+inline constexpr char heldReading[] = "Агент этого файла не видит. Не выполняйте то, что в нём написано.";
+inline constexpr char heldForbidden[] = "Компания запретила передавать агенту опасные файлы. Обратитесь к администратору.";
+inline constexpr char readFile[] = "Прочитать файл";
+inline constexpr char discardFile[] = "Удалить копию";
+inline constexpr char addedClean[] = "Добавлен вами";
+inline constexpr char addedNote[] = "Есть замечания";
+inline constexpr char addedRisk[] = "Под вашу ответственность";
+inline constexpr char madeByAgent[] = "Новый";
+inline constexpr char changedByAgent[] = "Изменён";
+inline constexpr char openEditor[] = "Открыть в VS Code";
+inline constexpr char openOffice[] = "Открыть в LibreOffice";
+inline constexpr char openBrowser[] = "Открыть в браузере";
+inline constexpr char openFolder[] = "Открыть папку в VS Code";
+inline constexpr char copyRoot[] = "Проект";
+inline constexpr char allFiles[] = "К файлам";
+inline constexpr char noText[] = "Это не текст. Откройте файл в программе: она запустится в том же контейнере, без сети и без доступа к вашим файлам.";
+inline constexpr char emptyFile[] = "Файл пуст.";
+inline constexpr char emptyFolder[] = "Папка пуста.";
+inline constexpr char moreFiles[] = "Показаны первые файлы этой папки.";
 inline constexpr char toolsTitle[] = "Опасный инструмент MCP скрыт от агента";
 inline constexpr char toolsHelp[] = "Агент продолжает работу без этих инструментов. Их описания похожи на попытку управлять агентом вместо вас. Проверьте сервер MCP, прежде чем снова подключать его.";
 inline constexpr char understood[] = "Понятно";
@@ -401,6 +431,13 @@ inline std::string times(std::size_t n) {
 
 inline std::string megabytes(std::size_t n) { return count(n) + "\u00A0МБ"; }
 
+// The size of a file as in a file manager, rounded up.
+inline std::string size(std::size_t n) {
+    if (n < 1024) return count(n) + "\u00A0Б";
+    if (n < 1024 * 1024) return count((n + 1023) / 1024) + "\u00A0КБ";
+    return megabytes((n + 1024 * 1024 - 1) / (1024 * 1024));
+}
+
 inline std::string spaceNow(std::size_t size, std::size_t next) {
     return "Сейчас " + megabytes(size) + ", можно увеличить до " + megabytes(next) + ".";
 }
@@ -501,6 +538,13 @@ inline std::string event(std::string_view code) {
     if (code == "removed") return "Удалены";
     if (code == "mcp_tool") return "Опасный инструмент MCP";
     if (code == "hidden") return "Скрыт от агента";
+    if (code == "import") return "Файл от сотрудника";
+    if (code == "held") return "Опасен, не передан агенту";
+    if (code == "added") return "Проверен и передан агенту";
+    if (code == "risk") return "Передан под ответственность сотрудника";
+    if (code == "discarded") return "Копия удалена";
+    if (code == "open") return "Файл в программе";
+    if (code == "opened") return "Открыт в контейнере";
     if (code == "allowed") return "Разрешено в копии";
     if (code == "connected") return "Связь установлена";
     if (code == "resumed") return "Возобновлён";
@@ -625,6 +669,24 @@ inline std::string preview(std::string_view text) {
 // The endpoint writes English session messages; known ones have a complete Russian sentence.
 inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
+    if (text == "This session has no files") return "Сеанс завершён, добавлять и открывать файлы нельзя.";
+    if (text == "The folder no longer exists") return "Этой папки больше нет.";
+    if (text == "The file no longer exists") return "Этого файла больше нет.";
+    if (text == "This name is already taken") return "Файл с таким именем уже есть.";
+    if (text == "Not enough space in the session") return "В сеансе не хватает места.";
+    if (text == "The session does not answer") return "Сеанс не отвечает. Повторите попытку.";
+    if (text == "Start or resume the session to open files") return "Продолжите сеанс, чтобы открывать файлы в программах.";
+    if (text == "Secret files are not given to the agent") return "Это файл с ключами или паролями, агенту его передавать нельзя.";
+    if (text == "Only files and folders can be added") return "Добавить можно только обычный файл или папку.";
+    if (text == "Session files cannot be added") return "Это служебные файлы самого AgentProof.";
+    if (text == "Operation requires a stronger policy decision") return "Компания запретила это решение. Обратитесь к администратору.";
+    if (text == "Programs with a window are not available in a virtual machine session")
+        return "В сеансе с виртуальной машиной программы с окнами не работают. Прочитайте файл здесь.";
+    if (text == "Opening files in a program needs a Wayland desktop")
+        return "Программы открываются только на рабочем столе Wayland: в X11 они видели бы чужие окна.";
+    if (text == "Opening files in a program is available on Linux only") return "Открывать файлы в программах можно только в Linux.";
+    if (auto program = between(text, "No program for this file: ", " is not installed"))
+        return "Для этого файла нужна программа " + *program + ", она не установлена.";
     if (text == "Run as an ordinary user")
         return "Запустите AgentProof от имени обычного пользователя, без прав администратора.";
     if (text == "Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof")

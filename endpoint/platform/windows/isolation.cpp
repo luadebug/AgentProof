@@ -353,6 +353,11 @@ void preflight(const json& rules) {
     if (!fs::exists(win::known(FOLDERID_ProgramFilesX86) / "WinFsp/bin/winfsp-x64.dll"))
         throw Unavailable("Sandbox unavailable: WinFsp is not installed", "winget install -e --id WinFsp.WinFsp");
 }
+
+std::vector<std::string> viewer(const nlohmann::json&, const fs::path&) {
+    throw Unavailable("Opening files in a program is available on Linux only", "");
+}
+
 bool reserved(const fs::path& path) {
     auto inside = [&](const fs::path& base) {
         auto candidate = path.native(), parent = base.native();

@@ -50,6 +50,10 @@ struct Job {
 // result. READY runs once the command is confirmed to run under the policy limits.
 nlohmann::json run(const Job& job, const std::function<void()>& ready);
 
+// The command that shows FILE, a path inside the project, to the employee in a desktop program within the sandbox.
+// Throws Unavailable when this system or the policy's tier cannot do that.
+std::vector<std::string> viewer(const nlohmann::json& rules, const std::filesystem::path& file);
+
 // Interactive sessions call this once, before they mount the workspace views
 // (Linux: a private user and mount namespace).
 void private_mounts();
@@ -61,6 +65,7 @@ struct Launch {
     nlohmann::json rules;      // the effective policy
     bool resumed;
     tools::Mounts kit;         // the administrator's lent tool directories
+    std::vector<std::string> app{}; // from viewer(): run this on the desktop, beside the agent, instead of the agent
 };
 
 // The sandboxed agent process tree on the employee's terminal, held until its limits are confirmed.

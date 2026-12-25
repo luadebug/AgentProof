@@ -266,6 +266,7 @@ inline _<AButton> button(const std::string& value, std::function<void()> action,
     view->setCustomStyle({font(tone == Tone::active), FontSize{13_dp}, BackgroundImage{nullptr},
                            BackgroundSolid{bg}, TextColor{fg}, BorderRadius{3_dp},
                            Padding{tone == Tone::link ? 3_dp : 8_dp, tone == Tone::link ? 3_dp : 12_dp},
+                           MinSize{tone == Tone::link ? 0_dp : 60_dp, {}},
                            Margin{0}, Border{1_dp, outline}, BoxShadow{nullptr}, ATextAlign::CENTER, ACursor::POINTER,
                            PropertyListConditional{t<AButton>::hover(), BackgroundSolid{
                                tone == Tone::primary ? 0x1d4ed8_rgb : tone == Tone::danger ? redTint : blueTint}},
@@ -288,5 +289,10 @@ inline Box banner(const std::string& title, AColor color) {
 // A row stretches its children to its height; this keeps a view at its own height, at the top.
 inline Box top(_<AView> view) {
     return container<AVerticalLayout>({std::move(view), space()});
+}
+
+// The same, centred on the row.
+inline Box middle(_<AView> view) {
+    return container<AVerticalLayout>({space(), std::move(view), space()});
 }
 } // namespace desktop::ui

@@ -128,6 +128,16 @@ def word(data):
         return []
 
 
+def plain(data):
+    """The words of a .docx file, a line for each paragraph, with the hidden ones."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive, archive.open('word/document.xml') as part:
+        content = part.read(UNPACKED + 1)
+    if len(content) > UNPACKED:
+        raise ValueError('large')
+    return '\n'.join(''.join(run.text or '' for run in paragraph.iter(_W + 't'))
+                     for paragraph in ElementTree.fromstring(content).iter(_W + 'p'))
+
+
 def _on(element):
     return element.get(_W + 'val', 'true') not in ('false', '0', 'off')
 

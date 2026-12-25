@@ -259,11 +259,11 @@ void withheld(json& doc, const json& baseline, const json& rules) {
 
 void discard_data(const fs::path& dir) {
     for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm",
-                             "runtime"})
+                             "runtime", "arrivals"})
         fs::remove_all(dir / name);
     for (const char* name : {"seal.json", "baseline.json", "job.json", "launch.json", "profile.json", "passwd",
                              "decision", "finish", "api", "api.offline", "api.question", "api.answer", "api.events",
-                             "api.decisions", "cancel"}) {
+                             "api.decisions", "cancel", "request", "reply", "editor.json"}) {
         fs::remove(dir / name);
         fs::remove(dir / (std::string(name) + ".new"));
     }
