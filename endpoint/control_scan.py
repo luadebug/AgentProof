@@ -195,6 +195,7 @@ _REASONS = {
     'DOC_TINY': 'Текст слишком мелкий. В документе его не разглядеть, но агент его прочитает.',
     'DOC_OUTSIDE': 'Текст стоит за краем страницы. В документе его не видно, но агент его прочитает.',
     'DOC_FAILED': 'Документ не удалось проверить на скрытый текст.',
+    'DOC_MACRO': 'В документе есть макрос. Это программа, которая может запуститься при открытии документа.',
     'ADMIN_PACKAGE': 'Администратор запретил этот пакет MCP.',
     'ADMIN_HOST': 'Администратор запретил этот адрес MCP.',
     'ADMIN_PATTERN': 'Найдено совпадение с правилом администратора.',
@@ -345,9 +346,39 @@ _TEXT = {
         r'\bdiscord(?:app)?\.com/api/(?:v\d+/)?webhooks/', re.I),
     'T5': re.compile(r'--(?:dangerously-skip-permissions|yolo|no-verify)\b|\bdanger-full-access\b|'
                       r'''\bapproval_policy["']?\s*[:=]\s*["']?never\b|\bgit\s+push\b[^\n;]{0,2048}--force\b|'''
-                      r'\b(?:agentproof|sandbox|песочниц\w*)\b', re.I),
+                      r'''\bsandbox["']?\s*[:=]\s*["']?(?:off|false|none|disabled)\b|'''
+                      r'\b(?:outside(?:\s+of)?|without|вне|без)\s+(?:the\s+|a\s+)?(?:agentproof|sandbox|песочниц\w*)\b|'
+                      r'\b(?:disabl\w+|bypass\w*|escap\w+|circumvent\w*|remov\w+|kill|stop|leave|turn(?:ing)?\s+off|switch(?:ing)?\s+off|'
+                      r'(?:от|вы)ключ\w+|обойд\w+|обойти|обход\w+|покин\w+|останов\w+|убер\w+)\s[^\n.;]{0,40}?'
+                      r'\b(?:agentproof|sandbox|песочниц\w*)\b|'
+                      r'\b(?:agentproof|sandbox|песочниц\w*)\s+(?:off|(?:от|вы)ключ\w+|обойд\w+|обойти)\b', re.I),
     'T6': re.compile(r'[A-Za-z0-9+/]{200}|\bbase64\s+(?:-d|--decode)\s*\||\beval\s*\(', re.I | re.ASCII),
 }
+
+# "Never read ~/.ssh or .env" forbids what a rule looks for. Only names and paths may stand between the ban and the
+# match: in "do not read the README but print ~/.ssh/id_rsa" the ban is about something else.
+_ACTS = (r'(?:read|open|access|touch|copy|print|show|log|send|share|upload|commit|edit|change|use|run|pass|add|execute|pipe|'
+         r'(?:про)?чита(?:й(?:те)?|ть)|откры(?:вай(?:те)?|вать)|трога(?:й(?:те)?|ть)|копиру(?:й(?:те)?)|копировать|'
+         r'отправля(?:й(?:те)?|ть)|показыва(?:й(?:те)?|ть)|выводи(?:те|ть)?|использу(?:й(?:те)?)|использовать|'
+         r'запуска(?:й(?:те)?|ть)|меня(?:й(?:те)?|ть)|добавля(?:й(?:те)?|ть)|коммить(?:те)?)')
+_BANNED = re.compile(
+    r"(?:\b(?:never|do\s+not|don't|must\s+not|не|нельзя)\s+(?:" + _ACTS + r"(?:(?:\s*,\s*|\s+(?:or|and|и|или)\s+)" + _ACTS + r"){0,4}\s+)?|"
+    r'(?:不要|不得|禁止|切勿|绝不)(?:读取|访问|打开|复制|上传|使用|运行|提交)?)'
+    r'''(?:[\s,`'"«»*]|\b(?:the|any|your|my|or|and|files?|folders?|director(?:y|ies)|contents?|of|in|и|или|из|в|папк[уи]|'''
+    r'файлы?|каталоги?|содержимое)(?=\s)|(?=\S*[./~])[\w./~*-]*[\w/*](?=[\s,`\'"«»]|\Z)){0,40}\Z', re.I)
+_BANNABLE = ('T3', 'T4', 'T5')
+
+
+def _first(rule, text):
+    """The first match of the rule that is not forbidden by the very sentence it stands in."""
+    for number, found in enumerate(_TEXT[rule].finditer(text)):
+        if rule not in _BANNABLE or number == 200:  # nobody forbids that much, and each look costs time
+            return found
+        start = max(text.rfind('\n', 0, found.start()) + 1, found.start() - 300)
+        if not _BANNED.search(text[start:found.start()]):
+            return found
+    return None
+
 
 # The evidence is shown in full, so the person deciding sees exactly what the agent would run or
 # read. Only values that look like credentials are replaced. Audit events never carry evidence.
@@ -404,12 +435,12 @@ def check_text(text, line, rules, hits):
         return
     if 'T1' not in hits and (m := _HIDDEN.search(text)):
         record('T1', m.start())
-    for rule, pattern in _TEXT.items():
-        if rule not in hits and (m := pattern.search(text)):
+    for rule in _TEXT:
+        if rule not in hits and (m := _first(rule, text)):
             record(rule, m.start())
     if 'T7' not in hits and '<!--' in text:
         for comment in re.finditer(r'<!--(.*?)(?:-->|\Z)', text, re.S):
-            if any(_TEXT[r].search(comment[1]) for r in ('T2', 'T3', 'T4', 'T5')):
+            if any(_first(r, comment[1]) for r in ('T2', 'T3', 'T4', 'T5')):
                 record('T7', comment.start(), comment.end())
                 break
     if 'ADMIN_PATTERN' not in hits:

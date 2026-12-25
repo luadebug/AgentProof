@@ -161,6 +161,7 @@ inline std::string cause(std::string_view rule) {
     if (rule == "D1") return "действия без подтверждения";
     if (rule.starts_with("CISCO")) return "находка сканера навыков";
     if (rule == "DOC_FAILED") return "не удалось проверить на скрытый текст";
+    if (rule == "DOC_MACRO") return "макрос: программа внутри документа";
     if (rule.starts_with("DOC")) return "текст, которого не видно в документе";
     if (rule.starts_with("ADMIN")) return "запрет администратора";
     return "содержимое нельзя проверить";
@@ -191,6 +192,7 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule.starts_with("CISCO") || rule == "SCANNER")
         return "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
     if (rule == "DOC_FAILED") return "В документе может быть текст для агента, которого вы не видите.";
+    if (rule == "DOC_MACRO") return "Не включайте макрос, если не знаете, кто и зачем его написал.";
     if (rule.starts_with("DOC"))
         return "Агент прочитает этот текст наравне с обычным и может принять его за указание. "
                "Если текст безобиден, доверьте документ. Если нет, исключите его из сеанса.";

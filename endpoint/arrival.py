@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 import control_scan as scanner
@@ -20,17 +21,51 @@ _HEADER = re.compile(r'\s*---\s*\n(.*?)\n---\s*(?:\n|\Z)', re.S)
 _REGISTERED = re.compile(r'''\.(?:registerTool|tool)\(\s*(['"`])(?P<name>[\w./-]{1,128})\1\s*,(?P<rest>.{0,4000})''', re.S)
 _DESCRIPTION = re.compile(r'''^\s*(?:\{.{0,400}?\bdescription\s*:\s*)?(?P<quote>['"`])(?P<text>(?:\\.|(?!(?P=quote)).)*)''', re.S)
 _ENDS = {'.md', '.mdc', '.markdown', '.txt'}
+_COPIED = re.compile(r'(?:.*[\W_])?(agents|claude|gemini)(?:[\W_].*)?\.md', re.I)  # "AGENTS (2).md"
+_OFFICE = re.compile(r'.*\.(?:doc|dot|xls|xlt|xla|ppt|pot|pps)[xmb]?', re.I)
 
 
 def check(state, root, tree, rules):
     """Findings of the files in TREE, a copy of what is to appear in the project ROOT, in the form of control_scan."""
     documents = []
     found = list(scanner.scan(root, tree, 'project', rules, documents=documents))
+    skills = _skills(found)
+    found = [hit for hit in found if not _within(hit['relative'], skills)]
     skill_scan.check(state, found, lambda relative: tree)
     if documents:
         found += document_scan.check(state, tree, root, sorted(documents))
-    loose = [relative for relative in _files(tree) if not scanner.classify(relative) and relative not in documents]
-    return found + _disguised(state, root, tree, loose, rules)
+    files = list(_files(tree))
+    loose = [relative for relative in files if not scanner.classify(relative) and relative not in documents]
+    return found + _macros(root, tree, files) + _disguised(state, root, tree, skills, loose, rules)
+
+
+def _skills(found):
+    """The outermost folders with a SKILL.md. Those in a folder `skills` are known by their place already."""
+    folders = []
+    for hit in sorted(found, key=lambda hit: hit['relative'].count('/')):
+        folder, _, name = hit['relative'].rpartition('/')
+        if name.lower() == 'skill.md' and folder and 'skills' not in folder.lower().split('/') and not _within(folder, folders):
+            folders.append(folder)
+    return folders
+
+
+def _within(relative, folders):
+    return any((relative + '/').startswith(folder + '/') for folder in folders)
+
+
+def _macros(root, tree, files):
+    found = []
+    for relative in filter(_OFFICE.fullmatch, files):
+        try:
+            data = scanner.read_file(tree / relative, document_scan.LARGEST)
+        except (OSError, ValueError):
+            continue
+        if document_scan.macros(data):
+            hit = scanner.document(root, relative, hashlib.sha256(data).hexdigest(),
+                                   {'DOC_MACRO': scanner.document_hit('DOC_MACRO', '')})
+            hit['level'] = 'unreviewed'
+            found.append(hit)
+    return found
 
 
 def _files(tree):
@@ -39,34 +74,40 @@ def _files(tree):
             yield (Path(folder) / name).relative_to(tree).as_posix()
 
 
-def _disguised(state, root, tree, loose, rules):
+def _disguised(state, root, tree, skills, loose, rules):
     found, tools = [], []
     with tempfile.TemporaryDirectory(prefix='agentproof-arrival-') as work:
         work = Path(work).resolve()
         staged = []
+        for folder in skills:
+            inside = 'skills/' + folder.rpartition('/')[2]
+            shutil.copytree(tree / folder, work / str(len(staged)) / inside, symlinks=True)
+            staged.append((folder, inside))
         for relative in loose:
             try:
                 data = scanner.read_file(tree / relative)
                 text = data.decode('utf-8-sig')
             except (OSError, ValueError):
                 continue  # pictures, archives and big files do not steer an agent
-            if name := _acts_as(relative, text):
+            if not _within(relative, skills) and (name := _acts_as(relative, text)):
                 target = work / str(len(staged)) / name
                 target.parent.mkdir(parents=True)
                 target.write_bytes(data)
-                staged.append(relative)
+                staged.append((relative, name))
             elif defined := _tools(relative, text):
                 tools.append((relative, data, text, defined))
-        for number, relative in enumerate(staged):
+        for number, (original, inside) in enumerate(staged):
             folder = work / str(number)
             hits = list(scanner.scan(folder, folder, 'project', rules))
             skill_scan.check(state, hits, lambda _: folder)
             for hit in hits:
-                kind = hit['object']
-                hit.update(root=str(root), relative=relative, path=str(root / relative))
-                if kind == 'skill':
+                relative = original + hit['relative'][len(inside):]
+                if number >= len(skills) and hit['object'] in ('skill', 'instructions'):
                     hit['name'] = scanner.excerpt(relative.rpartition('/')[2])
-            found += hits
+                elif number < len(skills) and not hit['rules'] and Path(relative).name.lower() != 'skill.md':
+                    continue  # a card for the skill is enough, its harmless files need none
+                hit.update(root=str(root), relative=relative, path=str(root / relative))
+                found.append(hit)
     return found + _servers(root, tools)
 
 
@@ -77,6 +118,8 @@ def _acts_as(relative, text):
         keys = {line.partition(':')[0].strip().lower() for line in header[1].split('\n') if ':' in line}
         if {'name', 'description'} <= keys:
             return 'skills/' + (re.sub(r'\W', '-', Path(relative).stem) or 'skill') + '/SKILL.md'
+    if copied := _COPIED.fullmatch(relative.rpartition('/')[2]):
+        return copied[1].upper() + '.md'
     if end == '.json':
         try:
             config = json.loads(text)

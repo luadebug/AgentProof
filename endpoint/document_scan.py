@@ -138,6 +138,17 @@ def plain(data):
                      for paragraph in ElementTree.fromstring(content).iter(_W + 'p'))
 
 
+def macros(data):
+    """Whether an Office document carries a program."""
+    if data.startswith(b'\xd0\xcf\x11\xe0'):  # before Office 2007
+        return '_VBA_PROJECT'.encode('utf-16-le') in data
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return any(name.lower().endswith('vbaproject.bin') for name in archive.namelist())
+    except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError):
+        return False
+
+
 def _on(element):
     return element.get(_W + 'val', 'true') not in ('false', '0', 'off')
 
