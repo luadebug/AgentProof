@@ -107,8 +107,10 @@ bool write_exact(int fd, std::vector<iovec>& parts) {
 }
 // The FUSE protocol carries errno values; the host is Darwin while the mounted client is the Linux
 // guest kernel, whose errno numbers differ above the first few values.
-// The guest kernel speaks Linux open(2) flags; libfuse passes them through untouched.
+// The guest kernel speaks Linux open(2) flags; libfuse passes them through untouched. O_DIRECTORY and
+// O_NOFOLLOW have other numbers on arm64, where 0x10000 is O_DIRECT and 0x20000 is O_LARGEFILE.
 int host_flags(int flags) {
+    static const int directory = apple_silicon() ? 0x4000 : 0x10000, nofollow = apple_silicon() ? 0x8000 : 0x20000;
     int result = flags & O_ACCMODE;
     if (flags & 0x40) result |= O_CREAT;
     if (flags & 0x80) result |= O_EXCL;
@@ -118,8 +120,8 @@ int host_flags(int flags) {
     if (flags & 0x800) result |= O_NONBLOCK;
     if (flags & 0x1000) result |= O_DSYNC;
     if (flags & 0x100000) result |= O_SYNC;
-    if (flags & 0x10000) result |= O_DIRECTORY;
-    if (flags & 0x20000) result |= O_NOFOLLOW;
+    if (flags & directory) result |= O_DIRECTORY;
+    if (flags & nofollow) result |= O_NOFOLLOW;
     if (flags & 0x80000) result |= O_CLOEXEC;
     return result;
 }

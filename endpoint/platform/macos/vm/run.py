@@ -40,11 +40,23 @@ JOB_PORTS = ('ctl',)
 FUSE_PORTS = {'work': 5000, 'home': 5001}
 # The supervisor serves each workspace over a FUSE session listening on a short /tmp socket.
 FUSE_SOCKETS = {'work': 'mnt', 'home': 'home-mnt'}
-VZ = 'agentproof-vz'
 KERNEL = 'vmlinuz'
 INITRD = 'initrd'
 GUARD = 'guard'
 BUILD_FIX = 'Rebuild AgentProof: xmake build agentproof-vm-image'
+
+
+def apple_silicon():
+    """The processor of the Mac: under Rosetta an x86_64 Python sees 1 as well."""
+    value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    return ctypes.CDLL(None).sysctlbyname(b'hw.optional.arm64', ctypes.byref(value), ctypes.byref(size),
+                                          None, ctypes.c_size_t(0)) == 0 and value.value == 1
+
+
+# Virtualization.framework runs only guests of the Mac's own processor, and only from a native helper.
+ARM = apple_silicon()
+IMAGE = HERE / 'arm64' if ARM else HERE
+VZ = 'agentproof-vz-arm64' if ARM else 'agentproof-vz'
 
 
 class Unavailable(Exception):
@@ -60,7 +72,7 @@ def unavailable(reason):
 
 def check():
     """--check: the guest image and the helper's own refusals (hardware, entitlement, kernel)."""
-    kernel, initrd = HERE / KERNEL, HERE / INITRD
+    kernel, initrd = IMAGE / KERNEL, IMAGE / INITRD
     if not kernel.is_file():
         raise Unavailable(f'the guest kernel {kernel} is missing', BUILD_FIX)
     if not initrd.is_file():
@@ -115,7 +127,7 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
     boot_dir.mkdir()
     bin_dir = HERE.parent
     shutil.copy(HERE / 'guest.py', boot_dir / 'guest.py')
-    shutil.copy(HERE / GUARD, boot_dir / 'guard')
+    shutil.copy(IMAGE / GUARD, boot_dir / 'guard')
     os.chmod(boot_dir / 'guard', 0o755)
     path = ':'.join([*tools['path'], '/usr/bin', '/bin'])
     if agent:
@@ -156,10 +168,10 @@ def boot(session, *, executable=None, agent=False, resumed=False, tasks=0, memor
     processors = max(1, min(os.cpu_count() or 1, math.ceil(cpu_percent / 100)))
     fuse = [{'port': FUSE_PORTS[name], 'socket': f'/tmp/agentproof-{session.name}-{FUSE_SOCKETS[name]}.sock'}
             for name in fuse_names]
-    # clearcpuid=250 hides IBPB: with it the guest kernel faults in its own code patching (__text_poke) and panics
-    # when the first FUSE mount switches a static call.
-    spec = {'kernel': str(HERE / KERNEL), 'initrd': str(HERE / INITRD),
-            'cmdline': 'quiet loglevel=0 panic=-1 rdinit=/init clearcpuid=250 agentproof-fuse=1',
+    # clearcpuid=250 hides IBPB on Intel: with it the guest kernel faults in its own code patching (__text_poke) and
+    # panics when the first FUSE mount switches a static call.
+    spec = {'kernel': str(IMAGE / KERNEL), 'initrd': str(IMAGE / INITRD),
+            'cmdline': 'quiet loglevel=0 panic=-1 rdinit=/init agentproof-fuse=1' + ('' if ARM else ' clearcpuid=250'),
             'cpus': processors, 'memory_mib': memory_mib, 'shares': shares, 'ports': child_fds, 'fuse': fuse}
     (vm / 'spec.json').write_text(json.dumps(spec))
     stdio = None

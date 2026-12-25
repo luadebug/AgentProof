@@ -3,6 +3,7 @@
 // on the host, shared into the guest over virtiofs, so interception and review match Linux.
 #include "isolation.hpp"
 #include "platform.hpp"
+#include "../posix/darwin.hpp"
 #include "tree.hpp"
 #include "workspace.hpp"
 #include <algorithm>
@@ -90,7 +91,7 @@ void spawn_process(pid_t& pid, Args args, const Args& env, const std::function<v
 }
 
 fs::path omp() {
-    const auto file = bin() / "vm/omp";
+    const auto file = bin() / (apple_silicon() ? "vm/arm64/omp" : "vm/omp");
     if (!platform::executable_file(file))
         throw Unavailable("Disposable VM unavailable: omp for the guest is missing",
                           "Rebuild AgentProof: xmake build agentproof-vm-image");

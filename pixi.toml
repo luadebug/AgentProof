@@ -160,6 +160,8 @@ configure = { cmd = 'xmake f -y -c -o build/xmake -m release --cc="$GCC" --cxx="
 configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --cc="$GCC" --cxx="$GXX" --ld="$GXX" --sh="$GXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS -I$PWD/build/xmake/uapi" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --bwrap="$CONDA_PREFIX/bin/bwrap" --zstd="$CONDA_PREFIX/bin/zstd"', depends-on = ["deps", { task = "headers", environment = "headers" }, { task = "skill-scanner", environment = "skills" }], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # FUSE-T and the macOS SDK come from the host; the compiler and its C++ library from conda-forge.
+# There is no osx-arm64: on Apple silicon pixi takes osx-64 and Rosetta runs it. Only the helper and the guest of the
+# session's virtual machine must be native there, and xmake.lua builds both kinds on every Mac.
 [target.osx-64.dependencies]
 clangxx_osx-64 = "19.*"
 # ld.lld links the Linux guest binaries (the guard and init) cross-compiled from the Alpine sysroot.
@@ -169,8 +171,8 @@ alacritty = "0.17.*"
 
 [target.osx-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/osx-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
-configure = { cmd = 'xmake f -y -c -o build/xmake -m release --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
-configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure = { cmd = 'xmake f -y -c -o build/xmake -m release -p macosx -a x86_64 --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+configure-dev = { cmd = 'xmake f -y -c -o build/xmake -m debug -p macosx -a x86_64 --toolchain=clang --cc="$CC" --cxx="$CXX" --ld="$CXX" --sh="$CXX" --mm="$CC" --mxx="$CXX" --cflags="$CFLAGS" --cxxflags="$CXXFLAGS" --ldflags="$LDFLAGS" --shflags="$LDFLAGS" --alacritty="$CONDA_PREFIX/bin/alacritty"', depends-on = ["deps", { task = "skill-scanner", environment = "skills-macos" }], env = { SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET = "12.0", XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 
 # The terminal a session opens in. Alacritty needs an OpenGL 3.3 driver, which Windows has only with a vendor's
 # graphics driver; Windows Terminal draws through Direct3D, in software when it must.

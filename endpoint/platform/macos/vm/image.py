@@ -1,6 +1,9 @@
 """Assemble the Alpine guest image for macOS Virtualization.framework sessions.
 
-Usage: image.py --output DIR [--cache DIR] [--clang PATH] [--lld PATH]
+Usage: image.py --output DIR [--arch x86_64|arm64] [--cache DIR] [--clang PATH] [--lld PATH]
+
+Virtualization.framework runs only guests of the Mac's own processor: x86_64 (the default) is the image
+for Intel, arm64 the one for Apple silicon.
 
 Everything that goes into the guest is a pinned upstream binary: the Alpine minirootfs, its
 packages (kernel with virtiofs and fuse modules, Python, bash, git), omp and the conda-forge clang
@@ -19,25 +22,28 @@ from pathlib import Path
 import shutil
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.request
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-LOCK = json.loads((HERE / 'image.lock.json').read_text())
-SOURCES = [HERE / 'image.lock.json', HERE / 'image.py', ROOT / 'endpoint/platform/linux/guard.cpp',
+LOCKS = {'x86_64': HERE / 'image.lock.json', 'arm64': HERE / 'image.arm64.lock.json'}
+TARGETS = {'x86_64': 'x86_64-alpine-linux-musl', 'arm64': 'aarch64-alpine-linux-musl'}
+SOURCES = [HERE / 'image.py', ROOT / 'endpoint/platform/linux/guard.cpp',
            ROOT / 'endpoint/platform/linux/vm/init.c', ROOT / 'endpoint/platform/linux/vm/guest.py']
 LINKS = {'guard': '/boot/guard', 'agent': '/boot/agent', 'launch.py': '/boot/launch.py',
          'bridge.py': '/boot/bridge.py', 'system.md': '/boot/system.md', 'launch.json': '/boot/launch.json',
          'usr/bin/true': '/bin/true', 'usr/bin/false': '/bin/false'}
 
 
-def stamp():
+def stamp(arch):
     h = hashlib.sha256()
-    for path in SOURCES:
+    for path in [LOCKS[arch], *SOURCES]:
         h.update(path.read_bytes())
     return h.hexdigest()
 
@@ -90,14 +96,27 @@ def unpack(archive, dest):
                     '--exclude=.post-install'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def complete(archives, rootfs):
+def plain_kernel(data):
+    """The kernel as VZLinuxBootLoader takes it: on arm64 the bare Image, which Alpine wraps in a compressed EFI file."""
+    if data[4:8] != b'zimg':
+        return data
+    start, _size, kind = struct.unpack('<II8x32s', data[8:56])
+    if kind.rstrip(b'\0') != b'gzip':
+        raise SystemExit(f'agentproof-vm-image: unknown kernel compression {kind!r}')
+    image = zlib.decompressobj(zlib.MAX_WBITS | 16).decompress(data[start:])
+    if image[0x38:0x3c] != b'ARM\x64':
+        raise SystemExit('agentproof-vm-image: the arm64 kernel holds no Image')
+    return image
+
+
+def complete(archives, rootfs, lock):
     """Every library a package asks for must be in the image: a missing one breaks its programs only when they run."""
     for archive in archives:
         info = subprocess.run(['tar', 'xzOf', str(archive), '.PKGINFO'], check=True, capture_output=True, text=True)
         for line in info.stdout.splitlines():
             name = line.removeprefix('depend = so:')
             if name != line and not any((rootfs / folder / name).exists() for folder in ('lib', 'usr/lib')):
-                raise SystemExit(f'agentproof-vm-image: {archive.name} needs {name}; add its package to image.lock.json')
+                raise SystemExit(f'agentproof-vm-image: {archive.name} needs {name}; add its package to {lock.name}')
 
 
 def run(command, env=None):
@@ -140,24 +159,27 @@ def pack(rootfs, dest):
             stream.write(head)
 
 
-def build(output, cache, clang, clangxx, lld):
+def build(arch, output, cache, clang, clangxx, lld):
+    lock = json.loads(LOCKS[arch].read_text())
     work = cache / 'work'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    artifacts = fetch([LOCK['minirootfs'], LOCK['omp'], *LOCK['runtime'], *LOCK['build'], *LOCK['kernel']], cache)
+    # Both architectures have packages of the same name, so each has its own downloads.
+    artifacts = fetch([lock['minirootfs'], lock['omp'], *lock['runtime'], *lock['build'], *lock['kernel']],
+                      cache if arch == 'x86_64' else cache / arch)
     rootfs, sysroot, kv = work / 'rootfs', work / 'sysroot', work / 'kernel'
-    unpack(artifacts[Path(LOCK['minirootfs']['url']).name], rootfs)
-    runtime = [artifacts[f"{item['name']}-{item['version']}.apk"] for item in LOCK['runtime']]
+    unpack(artifacts[Path(lock['minirootfs']['url']).name], rootfs)
+    runtime = [artifacts[f"{item['name']}-{item['version']}.apk"] for item in lock['runtime']]
     for archive in runtime:
         unpack(archive, rootfs)
-    complete(runtime, rootfs)
+    complete(runtime, rootfs, LOCKS[arch])
     shutil.copytree(rootfs, sysroot, symlinks=True)
-    for item in LOCK['build']:
+    for item in lock['build']:
         unpack(artifacts[f"{item['name']}-{item['version']}.apk"], sysroot)
-    unpack(artifacts[f"{LOCK['kernel'][0]['name']}-{LOCK['kernel'][0]['version']}.apk"], kv)
+    unpack(artifacts[f"{lock['kernel'][0]['name']}-{lock['kernel'][0]['version']}.apk"], kv)
     # clang finds ld.lld on PATH; keep the rest of the toolchain environment intact.
     env = dict(os.environ, PATH=os.path.dirname(os.path.abspath(lld)) + os.pathsep + os.environ.get('PATH', ''))
-    target = ['--target=x86_64-alpine-linux-musl', '--sysroot=' + str(sysroot), '-fuse-ld=lld']
+    target = ['--target=' + TARGETS[arch], '--sysroot=' + str(sysroot), '-fuse-ld=lld']
     output.mkdir(parents=True, exist_ok=True)
     init = output / 'init'
     guard = output / 'guard'
@@ -171,7 +193,7 @@ def build(output, cache, clang, clangxx, lld):
     kernel = next((kv / 'boot').glob('vmlinuz*'), None)
     if kernel is None:
         raise SystemExit('agentproof-vm-image: no kernel image in the linux-virt package')
-    shutil.copy(kernel, output / 'vmlinuz')
+    (output / 'vmlinuz').write_bytes(plain_kernel(kernel.read_bytes()))
     kernel_tree = next(kv.glob('lib/modules/*/kernel'))
     (rootfs / 'modules').mkdir(exist_ok=True)
     # virtiofs for the shared boot and tool directories; vsock carries the interception filesystem
@@ -191,7 +213,7 @@ def build(output, cache, clang, clangxx, lld):
         link.symlink_to(link_target)
     pack(rootfs, output / 'initrd')
     shutil.copy(ROOT / 'endpoint/platform/linux/vm/guest.py', output / 'guest.py')
-    shutil.copyfile(artifacts[Path(LOCK['omp']['url']).name], output / 'omp')
+    shutil.copyfile(artifacts[Path(lock['omp']['url']).name], output / 'omp')
     os.chmod(output / 'omp', 0o755)
     shutil.rmtree(work, ignore_errors=True)
 
@@ -200,17 +222,18 @@ def main():
     args = sys.argv[1:]
     options = {}
     while args:
-        if args[0] in ('--output', '--cache', '--clang', '--clangxx', '--lld') and len(args) >= 2:
+        if args[0] in ('--output', '--arch', '--cache', '--clang', '--clangxx', '--lld') and len(args) >= 2:
             options[args[0][2:]] = args[1]
             args = args[2:]
         else:
             raise SystemExit(__doc__)
-    if 'output' not in options:
+    arch = options.get('arch', 'x86_64')
+    if 'output' not in options or arch not in LOCKS:
         raise SystemExit(__doc__)
     output = Path(options['output']).resolve()
     cache = Path(options.get('cache', output.parent.parent / 'vm-image-cache')).resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    mark = stamp()
+    mark = stamp(arch)
     stamp_file = output / '.stamp'
     if stamp_file.is_file() and stamp_file.read_text().strip() == mark and \
             all((output / name).is_file() for name in ('vmlinuz', 'initrd', 'guard', 'guest.py', 'omp')):
@@ -219,7 +242,7 @@ def main():
     clangxx = options.get('clangxx') or find('clangxx', 'clang++', 'clang++-19')
     lld = options.get('lld') or find('lld', 'ld.lld', 'lld')
     started = time.monotonic()
-    build(output, cache, clang, clangxx, lld)
+    build(arch, output, cache, clang, clangxx, lld)
     stamp_file.write_text(mark + '\n')
     print(f'guest image: {output / "vmlinuz"} and {output / "initrd"} ({time.monotonic() - started:.1f}s)', flush=True)
 

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -19,6 +20,17 @@ inline constexpr int O_PATH = O_RDONLY | O_NONBLOCK;
 // Linux renameat2 flags, translated to renameatx_np below.
 inline constexpr unsigned RENAME_NOREPLACE = 1u << 0, RENAME_EXCHANGE = 1u << 1;
 inline constexpr unsigned MFD_CLOEXEC = 1u;
+
+// The processor of the Mac, not of this program: under Rosetta an x86_64 program sees 1 as well.
+// Virtualization.framework runs only guests of the Mac's own processor.
+inline bool apple_silicon() {
+    static const bool result = [] {
+        int value = 0;
+        std::size_t size = sizeof value;
+        return ::sysctlbyname("hw.optional.arm64", &value, &size, nullptr, 0) == 0 && value;
+    }();
+    return result;
+}
 
 inline int renameat2(int from_dir, const char* from, int to_dir, const char* to, unsigned flags) {
     return ::renameatx_np(from_dir, from, to_dir, to,

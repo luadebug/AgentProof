@@ -111,19 +111,30 @@ elseif is_plat("macosx") then
         after_build(function (target)
             -- Virtualization.framework refuses a guest unless the helper carries this entitlement.
             local entitlements = path.join(os.projectdir(), "endpoint/platform/macos/vm/vz.entitlements")
-            os.execv("codesign", {"--force", "--sign", "-", "--entitlements", entitlements, target:targetfile()})
+            -- Under Rosetta the framework has no virtual machines, so Apple silicon gets a native helper of its own.
+            local arm = target:targetfile() .. "-arm64"
+            os.vrunv("/usr/bin/xcrun", {"clang", "-arch", "arm64", "-mmacosx-version-min=12.0", "-Os", "-fobjc-arc",
+                                        "-Wall", "-Wextra", "-framework", "Virtualization", "-framework", "Foundation",
+                                        "-framework", "Security", "-o", arm,
+                                        path.join(os.projectdir(), "endpoint/platform/macos/vm/vz.m")})
+            for _, file in ipairs({target:targetfile(), arm}) do
+                os.execv("codesign", {"--force", "--sign", "-", "--entitlements", entitlements, file})
+            end
         end)
 
-    -- The Alpine guest image the vm tier boots: kernel, initramfs and the Linux guard for the guest.
+    -- The Alpine guest images the vm tier boots: kernel, initramfs and the Linux guard for the guest, for Intel in vm
+    -- and for Apple silicon in vm/arm64.
     target("agentproof-vm-image")
         set_kind("phony")
         on_build(function (target)
             local out = path.join(target:targetdir(), "vm")
             local cache = path.join(target:targetdir(), "..", "vm-image-cache")
-            os.mkdir(out)
             local python = import("agentproof.suite").helper_python()
-            os.vrunv(python, {path.join(os.projectdir(), "endpoint/platform/macos/vm/image.py"),
-                              "--output", out, "--cache", cache})
+            for arch, folder in pairs({x86_64 = out, arm64 = path.join(out, "arm64")}) do
+                os.mkdir(folder)
+                os.vrunv(python, {path.join(os.projectdir(), "endpoint/platform/macos/vm/image.py"),
+                                  "--arch", arch, "--output", folder, "--cache", cache})
+            end
         end)
 elseif is_plat("windows") then
     target("agentproof-prepare")

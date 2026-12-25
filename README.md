@@ -96,16 +96,17 @@ authorization type. A changed address never receives the old key.
 
 ## Step 3. Install AgentProof on the laptop
 
-Use an ordinary account on an x86-64 machine. Install [Pixi](https://pixi.sh) 0.85 or newer and what the
-system needs. On Linux and Windows, also install [omp](https://github.com/can1357/oh-my-pi) for that
-account; a ready-made package brings its own. On macOS, sessions run in a Linux machine, so the build
-downloads its own pinned Linux omp (374 MB) and the Mac needs none:
+Use an ordinary account on an x86-64 machine or a Mac with Apple silicon. Install
+[Pixi](https://pixi.sh) 0.85 or newer and what the system needs. On Linux and Windows, also install
+[omp](https://github.com/can1357/oh-my-pi) for that account; a ready-made package brings its own. On
+macOS, sessions run in a Linux machine, so the build downloads its own pinned Linux omp for Intel and for
+Apple silicon (374 and 357 MB) and the Mac needs none:
 
 | System | Install first |
 | --- | --- |
 | Linux | Landlock ABI 5 or newer (Linux 6.10), unprivileged user namespaces, FUSE 3 (`fusermount3`), X11 or XWayland |
 | Windows 11 | [WinFsp](https://winfsp.dev) with its developer files, Python 3.13 or newer in `C:\Program Files\Python314`, and Visual Studio Build Tools with the C++ workload |
-| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework |
+| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework; on Apple silicon also Rosetta |
 
 Pixi provides the rest as prebuilt packages: the toolchain, the libraries and the terminal that sessions
 open in (a VTE window on Linux, Windows Terminal on Windows, Alacritty on macOS):
@@ -134,10 +135,16 @@ registers a task that grants it again after each start of the computer.
 | Project copy | FUSE | WinFsp, on a drive letter of its own while the program runs | FUSE-T, shared into the machine |
 | CPU, memory and process limits | systemd scope (cgroup v2) | job object | size of the machine, cgroup v2 and `RLIMIT_NPROC` inside it |
 | Policy `"backend": "vm"` | QEMU/KVM | refused | every session already runs this way |
-| omp | `omp` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | `omp.exe` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | the Linux build pinned in `endpoint/platform/macos/vm/image.lock.json` |
+| omp | `omp` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | `omp.exe` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | the Linux build pinned in `image.lock.json` (Intel) or `image.arm64.lock.json` (Apple silicon) in `endpoint/platform/macos/vm` |
 | Agent's shell and tools | the laptop's `/usr` | the laptop's Windows and `C:\Program Files` | Alpine Linux in the machine, not the Mac's own tools |
 
 The review, the policy, the interventions and the event log are the same everywhere.
+
+On a Mac with Apple silicon, Pixi builds the Intel program and Rosetta runs it (`softwareupdate
+--install-rosetta`). Rosetta cannot run an Intel virtual machine there, so the build also makes the native
+machine helper, `agentproof-vz-arm64`, and an arm64 guest in `vm/arm64`; the program picks the pair for the
+processor. The arm64 guest passed the real-omp tests in an emulator; nothing was tested on a real Mac with
+Apple silicon.
 
 ### Files and directories
 
