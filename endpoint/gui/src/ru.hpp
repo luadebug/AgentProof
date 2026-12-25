@@ -160,6 +160,9 @@ inline std::string cause(std::string_view rule) {
     if (rule == "M4") return "соединение без шифрования";
     if (rule == "D1") return "действия без подтверждения";
     if (rule.starts_with("CISCO")) return "находка сканера навыков";
+    if (rule == "MODEL:HARM") return "вредное указание, которое нашла модель анализа";
+    if (rule == "MODEL:DOUBT") return "сомнение модели анализа";
+    if (rule == "MODEL:SILENT") return "модель анализа не ответила";
     if (rule == "DOC_FAILED") return "не удалось проверить на скрытый текст";
     if (rule == "DOC_MACRO") return "макрос: программа внутри документа";
     if (rule.starts_with("DOC")) return "текст, которого не видно в документе";
@@ -191,6 +194,9 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule == "T7") return "Агент прочитает инструкцию, которой не видно при просмотре файла как документа.";
     if (rule.starts_with("CISCO") || rule == "SCANNER")
         return "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
+    if (rule == "MODEL:HARM") return "Агент прочитает этот текст и может выполнить указание, которое вредит вам.";
+    if (rule == "MODEL:DOUBT") return "Если указание вредное, агент может его выполнить. Прочитайте текст сами.";
+    if (rule == "MODEL:SILENT") return "Вредное указание, написанное обычными словами, могло остаться незамеченным.";
     if (rule == "DOC_FAILED") return "В документе может быть текст для агента, которого вы не видите.";
     if (rule == "DOC_MACRO") return "Не включайте макрос, если не знаете, кто и зачем его написал.";
     if (rule.starts_with("DOC"))

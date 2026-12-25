@@ -379,6 +379,14 @@ others. A tool that cannot be checked is hidden too. The first check takes a few
 answer is kept for the session. Fixed patterns raise false alarms: a mention of `/tmp/` is enough to hide a tool.
 Only tools of MCP servers are checked, by their name (`mcp__...`).
 
+A company can add a model of its own that reads skills, instruction files, subagents, memory files and the
+MCP tools in files added to a session, and says whether the text orders the agent to do something harmful.
+It runs on one computer ([analyzer-server/README.md](analyzer-server/README.md)); the others name it in
+`analyzer.json` beside the administrator's `policy.json` or in the state directory: `{"url": "http://10.0.0.5:18480"}`.
+Without that file nothing is sent. Its findings are named `MODEL:` and only add to the others: a clear one
+makes the file **Опасно**, a doubt is shown with the file. If the server is not there or takes too
+long, a remark says so and the check goes on. Scripts of a skill and databases of memories are not sent.
+
 Symlinks, special files, binary data and files over 1 MiB count as findings, since they cannot be
 checked safely. A finding is **Опасно** if a rule matched and **Не проверено** otherwise.
 

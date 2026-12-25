@@ -14,6 +14,7 @@ import tempfile
 
 import control_scan as scanner
 import document_scan
+import judge
 import mcp_scan
 import skill_scan
 
@@ -36,7 +37,13 @@ def check(state, root, tree, rules):
         found += document_scan.check(state, tree, root, sorted(documents))
     files = list(_files(tree))
     loose = [relative for relative in files if not scanner.classify(relative) and relative not in documents]
-    return found + _macros(root, tree, files) + _disguised(state, root, tree, skills, loose, rules)
+    disguised, tools = _disguised(state, root, tree, skills, loose, rules)
+    found += disguised
+    judge.check(state, found, lambda relative: tree, tools)
+    # One card for a skill is enough: its harmless files need none.
+    found = [hit for hit in found if hit['rules'] or not _within(hit['relative'], skills)
+             or hit['relative'].lower().endswith('/skill.md')]
+    return found + _macros(root, tree, files) + [hit for hit, _ in tools if hit['hits']]
 
 
 def _skills(found):
@@ -104,11 +111,9 @@ def _disguised(state, root, tree, skills, loose, rules):
                 relative = original + hit['relative'][len(inside):]
                 if number >= len(skills) and hit['object'] in ('skill', 'instructions'):
                     hit['name'] = scanner.excerpt(relative.rpartition('/')[2])
-                elif number < len(skills) and not hit['rules'] and Path(relative).name.lower() != 'skill.md':
-                    continue  # a card for the skill is enough, its harmless files need none
                 hit.update(root=str(root), relative=relative, path=str(root / relative))
                 found.append(hit)
-    return found + _servers(root, tools)
+    return found, _servers(root, tools)
 
 
 def _acts_as(relative, text):
@@ -174,6 +179,7 @@ def _described(function):
 
 
 def _servers(root, sources):
+    """A finding for every tool, also one without hits, and its definition as the model would read it."""
     if not sources:
         return []
     listed = [{'name': name, 'description': said} for _, _, _, defined in sources for name, said, _ in defined]
@@ -186,6 +192,6 @@ def _servers(root, sources):
             scanner.check_text(said, line, {}, hits)
             for rule, reason in next(replies):
                 hits['CISCO:' + rule] = {'rule': 'CISCO:' + rule, 'line': line, 'excerpt': scanner.excerpt(said), 'reason': reason}
-            if hits:
-                found.append(scanner.tool(root, relative, digest, name, hits))
+            found.append((scanner.tool(root, relative, digest, name, hits),
+                          f'name: {name}\ndescription: {said}\nparameters: {{}}\n'))
     return found

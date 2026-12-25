@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arrival
 import control_scan as scanner
 import document_scan
+import judge
 import quarantine as storage
 import locations
 import samples
@@ -151,6 +152,7 @@ def examine(state, scope, root, source=None):
     skill_scan.check(state, found, lambda relative: source)
     if documents:
         found += document_scan.check(state, source, root, sorted(documents))
+    judge.check(state, found, lambda relative: source)
     return scope, root, source, approvals, found, watched
 
 

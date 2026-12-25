@@ -157,7 +157,7 @@ target("agentproof-endpoint")
     set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/outgoing.py", "endpoint/mcp_scan.py",
                "endpoint/mcp_worker.py", "endpoint/bridge.py", "endpoint/inventory.py",
                "endpoint/configs.py", "endpoint/arrival.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
-               "endpoint/document_scan.py", "endpoint/pdf_worker.py",
+               "endpoint/document_scan.py", "endpoint/pdf_worker.py", "endpoint/judge.py",
                "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
                "endpoint/samples.py", "endpoint/samples.zip",
                "endpoint/winipc.py", "endpoint/winfiles.py", "endpoint/winprocess.py", "endpoint/winquarantine.py",
@@ -338,6 +338,8 @@ target("agentproof")
     add_tests("document_scan", {program = "helper_python", runargs = {"-I", "endpoint/tests/document_scan.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("outgoing-text", {program = "helper_python", runargs = {"-I", "endpoint/tests/outgoing_text.py", "-v"},
+        run_timeout = 60000 * scale})
+    add_tests("analyzer-server", {program = "helper_python", runargs = {"-I", "analyzer-server/test_server.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "{bin}", "-v"},
         run_timeout = 240000 * scale})
