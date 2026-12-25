@@ -405,7 +405,9 @@ class Thresholds(unittest.TestCase):
             self.assertTrue(guard.check(sample(average=149.0, gpu=74.0), [cpu])[1])
             for values in ({'average': 150.0}, {'gpu': 75.0}):
                 self.assertFalse(guard.check(sample(**values), [cpu])[1])
-            cpu.write_text('76000\n')
+            cpu.write_text('84000\n')
+            self.assertTrue(guard.check(sample(), [cpu])[1])
+            cpu.write_text('85000\n')
             with self.assertRaises(guard.SafetyStop):
                 guard.check(sample(), [cpu])
         with mock.patch.object(guard.subprocess, 'Popen') as popen:

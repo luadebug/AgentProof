@@ -23,7 +23,8 @@ START_POWER = 150
 # Celsius. 83 is NVIDIA's target for the RTX 3090; the sustained 200 W load was measured at 74.
 GPU_TRIP = 83
 START_GPU = 75
-CPU_TRIP = 76
+# These Xeons report 79 as high and 99 as critical; other programs alone bring them to 75.
+CPU_TRIP = 85
 STALE = 2
 BURST = 300
 IDLE = 60

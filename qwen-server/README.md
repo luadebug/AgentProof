@@ -13,7 +13,7 @@ left to the board. The numbers are constants at the top of `guard.py`; do not ra
 
 - `nvidia-smi` is sampled every 250 ms. The model is killed when the enforced power limit is above 200 W,
   the average power is above 220 W, the instant power is above 280 W (spikes of 250 W are normal under a
-  200 W limit), the GPU reaches 83 C or the CPU package reaches 76 C.
+  200 W limit), the GPU reaches 83 C or the CPU package reaches 85 C.
 - The model only loads while the latest reading is below 150 W average and 75 C; otherwise the request
   gets 429 and nothing starts. The start limit is a gate, not a trip: right after an unload
   `power.draw.average` still includes the loaded second, and latching on that would stop a healthy service.
