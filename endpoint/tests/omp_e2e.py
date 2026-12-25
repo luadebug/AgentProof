@@ -93,7 +93,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 class OmpSession(unittest.TestCase):
     def setUp(self):
-        if sys.platform != 'darwin':
+        if sys.platform != 'darwin' and not (ENDPOINT.parent / 'omp').exists():
             self.assertTrue(shutil.which('omp'), 'omp is not installed')
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

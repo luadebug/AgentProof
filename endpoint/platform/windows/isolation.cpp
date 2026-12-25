@@ -326,7 +326,11 @@ void python_aliases(const fs::path& directory) {
     platform::save_file(directory / "runtime/pyvenv.cfg", "home = " + win::text(platform::python().parent_path()) + "\ninclude-system-site-packages = false\n");
 }
 }
-fs::path omp() { return platform::find_executable("omp"); }
+fs::path omp() {
+    // A ready-made package carries its own.
+    const auto own = bin() / "omp.exe";
+    return platform::executable_file(own) ? own : platform::find_executable("omp");
+}
 
 void preflight(const json& rules) {
     if (rules.at("backend") == "vm") throw Unavailable("Disposable VM unavailable: disposable VMs require Linux with KVM", "");

@@ -98,8 +98,8 @@ authorization type. A changed address never receives the old key.
 
 Use an ordinary account on an x86-64 machine. Install [Pixi](https://pixi.sh) 0.85 or newer and what the
 system needs. On Linux and Windows, also install [omp](https://github.com/can1357/oh-my-pi) for that
-account. On macOS, sessions run in a Linux machine, so the build downloads its own pinned Linux omp
-(374 MB) and the Mac needs none:
+account; a ready-made package brings its own. On macOS, sessions run in a Linux machine, so the build
+downloads its own pinned Linux omp (374 MB) and the Mac needs none:
 
 | System | Install first |
 | --- | --- |
@@ -134,7 +134,7 @@ registers a task that grants it again after each start of the computer.
 | Project copy | FUSE | WinFsp, on a drive letter of its own while the program runs | FUSE-T, shared into the machine |
 | CPU, memory and process limits | systemd scope (cgroup v2) | job object | size of the machine, cgroup v2 and `RLIMIT_NPROC` inside it |
 | Policy `"backend": "vm"` | QEMU/KVM | refused | every session already runs this way |
-| omp | the employee's own, from `PATH` | the employee's own, from `PATH` | the Linux build pinned in `endpoint/platform/macos/vm/image.lock.json` |
+| omp | `omp` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | `omp.exe` beside the program, as in the ready-made package; otherwise the employee's own, from `PATH` | the Linux build pinned in `endpoint/platform/macos/vm/image.lock.json` |
 | Agent's shell and tools | the laptop's `/usr` | the laptop's Windows and `C:\Program Files` | Alpine Linux in the machine, not the Mac's own tools |
 
 The review, the policy, the interventions and the event log are the same everywhere.
