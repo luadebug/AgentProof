@@ -147,12 +147,16 @@ def examine(state, scope, root, source=None):
         raise ValueError('Рабочая копия вне хранилища AgentProof.')
     rules, approvals = settings(state)
     watched = set()
-    documents = [] if scope == 'project' else None
-    found = list(scanner.scan(root, source, scope, rules, watched=watched, documents=documents))
+    others = [] if scope == 'project' else None
+    found = list(scanner.scan(root, source, scope, rules, watched=watched, others=others))
     skill_scan.check(state, found, lambda relative: source)
-    if documents:
-        found += document_scan.check(state, source, root, sorted(documents))
-    judge.check(state, found, lambda relative: source)
+    disguised, tools = [], []
+    if others is not None:
+        disguised, tools = arrival.in_project(state, root, source, found, others, rules)
+        if documents := sorted(filter(document_scan.readable, others)):
+            found += document_scan.check(state, source, root, documents)
+    judge.check(state, found + disguised, lambda relative: source, tools)
+    found += [hit for hit in [*disguised, *(hit for hit, _ in tools)] if hit['hits']]
     return scope, root, source, approvals, found, watched
 
 

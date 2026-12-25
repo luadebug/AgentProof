@@ -33,6 +33,10 @@ _W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 _PART = re.compile(r'word/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml')
 
 
+def readable(name):
+    return name.lower().endswith(('.docx', '.pdf'))
+
+
 def check(state, source, root, relatives):
     """Findings for the documents `relatives` of a project, in the form of control_scan."""
     found, pending = [], []

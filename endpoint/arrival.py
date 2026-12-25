@@ -2,6 +2,7 @@
 
 A file that would steer an agent is recognised by its content too: a skill sent by mail is rarely called SKILL.md.
 Such a file is checked under the name it would have in a project, so the same rules and scanners apply to it.
+In a whole project only such files with something wrong in them are reported.
 """
 import ast
 import hashlib
@@ -28,8 +29,9 @@ _OFFICE = re.compile(r'.*\.(?:doc|dot|xls|xlt|xla|ppt|pot|pps)[xmb]?', re.I)
 
 def check(state, root, tree, rules):
     """Findings of the files in TREE, a copy of what is to appear in the project ROOT, in the form of control_scan."""
-    documents = []
-    found = list(scanner.scan(root, tree, 'project', rules, documents=documents))
+    others = []
+    found = list(scanner.scan(root, tree, 'project', rules, others=others))
+    documents = list(filter(document_scan.readable, others))
     skills = _skills(found)
     found = [hit for hit in found if not _within(hit['relative'], skills)]
     skill_scan.check(state, found, lambda relative: tree)
@@ -44,6 +46,16 @@ def check(state, root, tree, rules):
     found = [hit for hit in found if hit['rules'] or not _within(hit['relative'], skills)
              or hit['relative'].lower().endswith('/skill.md')]
     return found + _macros(root, tree, files) + [hit for hit, _ in tools if hit['hits']]
+
+
+def in_project(state, root, source, found, others, rules):
+    """Findings of the files in a whole project that only their content gives away: OTHERS, and the parts of skills
+    whose place is unusual. FOUND are the findings of the control files."""
+    # Source code is left out: parsing all of it takes too long, and a server is checked when the agent starts it.
+    loose = [relative for relative in others if Path(relative).suffix.lower() in _ENDS | {'.json'}]
+    known = {hit['relative'] for hit in found}
+    disguised, tools = _disguised(state, root, source, _skills(found), loose, rules)
+    return [hit for hit in disguised if hit['relative'] not in known and not _within(hit['relative'], rules['_exclude'])], tools
 
 
 def _skills(found):
@@ -125,7 +137,7 @@ def _acts_as(relative, text):
             return 'skills/' + (re.sub(r'\W', '-', Path(relative).stem) or 'skill') + '/SKILL.md'
     if copied := _COPIED.fullmatch(relative.rpartition('/')[2]):
         return copied[1].upper() + '.md'
-    if end == '.json':
+    if end == '.json' and ('"mcpServers"' in text or '"hooks"' in text):
         try:
             config = json.loads(text)
         except (ValueError, RecursionError):
@@ -150,7 +162,7 @@ def _tools(relative, text):
     if end in ('.js', '.mjs', '.ts', '.mts') and 'mcp' in text.lower():
         return [(match['name'], said['text'] if (said := _DESCRIPTION.match(match['rest'])) else '',
                  text.count('\n', 0, match.start()) + 1) for match in _REGISTERED.finditer(text)]
-    if end == '.json':
+    if end == '.json' and '"description"' in text:
         try:
             listed = json.loads(text)
         except (ValueError, RecursionError):

@@ -268,10 +268,10 @@ def unsafe_file(root: Path, relative: str, scope: str, rule='UNSAFE') -> dict:
                     harness or _HARNESSES.get(name, _SHARED), '', {rule: _hit(rule)})
 
 
-def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within='', documents=None):
+def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within='', others=None):
     """Read from source, retaining the original logical identity for a staged project. `within` limits it to one folder.
 
-    The names of Word and PDF documents go to `documents`, if given.
+    The names of the files that are no control files go to `others`, if given.
     """
     host = scope == 'host'
     excluded = set(rules.get('_exclude', ()))
@@ -314,8 +314,8 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within
                             yield unsafe_file(root, rel, scope, 'SIZE')
                         else:
                             yield from inspect_file(root, rel, data, scope, rules)
-                    elif documents is not None and name.lower().endswith(('.docx', '.pdf')) and not child.is_symlink():
-                        documents.append(rel)
+                    elif others is not None and child.is_file(follow_symlinks=False):
+                        others.append(rel)
                     elif child.is_symlink() and (host or name.lower() in _HARNESSES or
                                                  name.lower() in _TREE_FAMILIES or name == '.config'):
                         yield unsafe_file(root, rel, scope)
