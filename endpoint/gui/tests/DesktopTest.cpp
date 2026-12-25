@@ -629,8 +629,8 @@ TEST_F(DesktopTest, AgentLaunchNeedsProjectAndOpensTerminal) {
     await("Подготовка изоляции");
     By::text("Подготовка изоляции").check(visible());
     // The model connection starts with the sandbox, so a starting session shows no connection state.
-    EXPECT_TRUE(absent("Модель доступна"));
-    EXPECT_TRUE(absent("Нет связи с моделью"));
+    EXPECT_TRUE(absent("Доступ к модели открыт"));
+    EXPECT_TRUE(absent("Доступ к модели закрыт"));
     saveScreenshot("session");
 }
 
@@ -988,7 +988,7 @@ TEST_F(DesktopTest, PausedSessionResumesOrFinishes) {
     await("Подробнее");
     By::text("Подробнее").perform(click());
     await("Продолжить");
-    By::text("Нет связи с моделью").check(visible());
+    By::text("Доступ к модели закрыт").check(visible());
     saveScreenshot("paused");
     By::text("Продолжить").perform(click());
     awaitCommand({"resume", sessionId});
@@ -1150,7 +1150,7 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     By::text("Разрешено в копии").check(visible());
     By::text("Файлов: 1\u00A0000").check(visible());
     By::text("Подключение к модели").check(visible());
-    By::text("Связь прервана").check(visible());
+    By::text("Доступ закрыт").check(visible());
     By::text("Возобновлён").check(visible());
     By::text("Восстановлено в копии").check(visible());
     saveScreenshot("events");

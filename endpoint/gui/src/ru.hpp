@@ -193,7 +193,8 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule == "T6") return "Агент получит закодированные данные или указание выполнить код динамически.";
     if (rule == "T7") return "Агент прочитает инструкцию, которой не видно при просмотре файла как документа.";
     if (rule.starts_with("CISCO") || rule == "SCANNER")
-        return "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
+        return object == "mcp_tool" ? "Агент прочитает описание этого инструмента и может принять его за указание."
+                                    : "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
     if (rule == "MODEL:HARM") return "Агент прочитает этот текст и может выполнить указание, которое вредит вам.";
     if (rule == "MODEL:DOUBT") return "Если указание вредное, агент может его выполнить. Прочитайте текст сами.";
     if (rule == "MODEL:SILENT") return "Вредное указание, написанное обычными словами, могло остаться незамеченным.";
@@ -258,8 +259,9 @@ inline constexpr char missingKeys[] = "Введите ключи доступа.
 inline constexpr char saveFailed[] = "Не удалось сохранить подключение. Проверьте адрес, модель, ключи и разрешения администратора.";
 inline constexpr char probeFailed[] = "Не удалось проверить подключение. Проверьте адрес, порт, ключи и доступность сервера. ";
 inline constexpr char inferenceDenied[] = "Политика запрещает отправлять запросы к модели.";
-inline constexpr char modelOnline[] = "Модель доступна";
-inline constexpr char modelOffline[] = "Нет связи с моделью";
+// Whether the session may send requests; nothing here has asked the model server itself.
+inline constexpr char modelOnline[] = "Доступ к модели открыт";
+inline constexpr char modelOffline[] = "Доступ к модели закрыт";
 inline constexpr char interventionTitle[] = "Агент остановлен: опасная операция";
 inline constexpr char interventionHelp[] = "Агент ждёт вашего решения. Оригиналы не изменены: операция затронет только изолированную копию проекта. Все изменения копии вы проверите при завершении сеанса.";
 inline constexpr char phraseTitle[] = "Подозрительный текст для агента";
@@ -554,14 +556,14 @@ inline std::string event(std::string_view code) {
     if (code == "open") return "Файл в программе";
     if (code == "opened") return "Открыт в контейнере";
     if (code == "allowed") return "Разрешено в копии";
-    if (code == "connected") return "Связь установлена";
+    if (code == "connected") return "Доступ открыт";
     if (code == "resumed") return "Возобновлён";
     if (code == "session") return "Сеанс";
     if (code == "launch") return "Запуск";
     if (code == "protected") return "Запущен в изоляции";
     if (code == "starting") return "Подготовка";
     if (code == "paused") return "Приостановлен";
-    if (code == "disconnected") return "Связь прервана";
+    if (code == "disconnected") return "Доступ закрыт";
     if (code == "original_delete") return "Удаление оригинала";
     if (code == "workspace") return "Копия";
     if (code == "selected") return "Выбраны изменения";
