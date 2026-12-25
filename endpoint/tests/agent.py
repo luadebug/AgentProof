@@ -10,6 +10,8 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -237,6 +239,81 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.project.iterdir()), ['main.py', 'sub'])
         self.cli('stop', session['id'])
         self.cli('files', session['id'], ok=False)
+
+    @staticmethod
+    def descendants(pid):
+        """The command line of every process PID started, directly or not."""
+        parents, found = {}, {}
+        for entry in Path('/proc').iterdir():
+            if entry.name.isdigit():
+                try:
+                    parents[int(entry.name)] = int((entry / 'stat').read_text().rpartition(')')[2].split()[1])
+                    found[int(entry.name)] = (entry / 'cmdline').read_bytes().split(b'\0')[0].decode()
+                except (OSError, ValueError):
+                    pass
+        inside = {pid}
+        while grown := {child for child, parent in parents.items() if parent in inside} - inside:
+            inside |= grown
+        return {child: found[child] for child in inside - {pid} if child in found}
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Programs with a window are opened on Linux')
+    def test_files_open_in_programs_kept_to_the_copy(self):
+        # oosplash starts soffice.bin, and again when a new profile makes it exit.
+        programs = {'main.py': '/usr/share/code/code', 'letter.docx': '/usr/lib/libreoffice/program/oosplash',
+                    'table.csv': '/usr/lib/libreoffice/program/oosplash', 'letter.pdf': '/usr/lib/firefox/firefox'}
+        programs = {name: program for name, program in programs.items() if Path(program).exists()}
+        if not programs:
+            self.skipTest('no program to open files in')
+        for name in programs:
+            (self.project / name).touch()
+        # A desktop that never answers: the programs start, connect and wait.
+        desktop = socket.socket(socket.AF_UNIX)
+        self.addCleanup(desktop.close)
+        desktop.bind(str(self.home / 'desktop'))
+        desktop.listen(16)
+        self.env['WAYLAND_DISPLAY'] = str(self.home / 'desktop')
+        session = self.create('sleep 60')
+        proc = self.attach(session)
+        self.wait_state(session, 'running')
+        known = set()
+        for name, program in programs.items():
+            with self.subTest(name=name):
+                self.cli('open', session['id'], name)
+                deadline = time.monotonic() + 20
+                while not (pids := [pid for pid, command in self.descendants(proc.pid).items()
+                                    if command == program and pid not in known]):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                known.update(pids)
+                process = Path('/proc', str(pids[0]))
+                self.assertNotEqual((process / 'ns/net').readlink(), Path('/proc/self/ns/net').readlink())
+                self.assertTrue((process / 'root/work' / name).exists())
+                self.assertFalse((process / f'root{self.outside}').exists())
+                # Firefox and VS Code need more than the 256 processes of an agent on a computer with many cores.
+                scope = Path('/sys/fs/cgroup' + (process / 'cgroup').read_text().strip().removeprefix('0::'))
+                self.assertEqual((scope / 'pids.max').read_text().strip(), '1024')
+        self.assertEqual(self.cli('show', session['id'])['state'], 'running')
+        self.cli('stop', session['id'])
+        proc.wait(timeout=20)
+        self.assertFalse([pid for pid in known if Path('/proc', str(pid)).exists()])
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('bwrap'), 'The guard of a window is a Linux program')
+    def test_editor_has_a_terminal_of_its_own(self):
+        shell = 'import pty, sys; sys.exit(pty.spawn(["/usr/bin/touch", "made"]))'
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            proc = subprocess.Popen(
+                [shutil.which('bwrap'), '--unshare-all', '--new-session', '--die-with-parent', '--ro-bind', '/usr', '/usr',
+                 '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
+                 '--tmpfs', '/tmp', '--tmpfs', '/home/agent', '--bind', self.project, '/work', '--chdir', '/work',
+                 '--ro-bind', BIN.parent / 'agentproof-guard', '/guard', '--',
+                 '/usr/bin/sh', '-c', f'exec /guard --app /usr/bin/python3 -I -c \'{shell}\' 3<&{theirs.fileno()}'],
+                pass_fds=[theirs.fileno()])
+            self.addCleanup(proc.kill)
+            self.assertEqual(ours.recv(1), b'R')
+            ours.send(b'G')
+            self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertTrue((self.project / 'made').exists())
 
     def test_company_policy_decides_who_lets_a_dangerous_file_in(self):
         evil = self.home / 'AGENTS.md'

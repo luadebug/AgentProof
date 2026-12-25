@@ -166,6 +166,9 @@ target("agentproof-endpoint")
         add_files("endpoint/platform/posix/platform.cpp", "endpoint/platform/posix/fuse.cpp",
                   "endpoint/platform/posix/tree.cpp", "endpoint/platform/linux/platform.cpp",
                   "endpoint/platform/linux/isolation.cpp", "endpoint/platform/linux/resources.cpp")
+        -- The settings of the programs that open files of a session.
+        add_values("agentproof.helpers", "endpoint/platform/linux/editor.json", "endpoint/platform/linux/office.xcu",
+                   "endpoint/platform/linux/browser.js")
         add_values("binaries", "fuse3")
         add_deps("agentproof-guard", "agentproof-terminal", "agentproof-vm-init")
         set_values("agentproof.vm", "endpoint/platform/linux/vm/run.py", "endpoint/platform/linux/vm/guest.py")

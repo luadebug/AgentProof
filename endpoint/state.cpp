@@ -263,7 +263,7 @@ void discard_data(const fs::path& dir) {
         fs::remove_all(dir / name);
     for (const char* name : {"seal.json", "baseline.json", "job.json", "launch.json", "profile.json", "passwd",
                              "decision", "finish", "api", "api.offline", "api.question", "api.answer", "api.events",
-                             "api.decisions", "cancel", "request", "reply", "editor.json"}) {
+                             "api.decisions", "cancel", "request", "reply"}) {
         fs::remove(dir / name);
         fs::remove(dir / (std::string(name) + ".new"));
     }

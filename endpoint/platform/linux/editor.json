@@ -1,0 +1,13 @@
+{
+    "update.mode": "none",
+    "extensions.autoCheckUpdates": false,
+    "telemetry.telemetryLevel": "off",
+    "chat.disableAIFeatures": true,
+    "security.workspace.trust.enabled": false,
+    "git.enabled": false,
+    "files.autoSave": "afterDelay",
+    "workbench.startupEditor": "none",
+    "workbench.secondarySideBar.defaultVisibility": "hidden",
+    "window.titleBarStyle": "native",
+    "window.title": "AgentProof${separator}${activeEditorShort}"
+}

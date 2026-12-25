@@ -626,7 +626,7 @@ session fails and no agent code runs. The table shows Linux; the limits and defa
 | --- | --- | --- | --- | --- |
 | CPU (`cpu_percent`) | 200% (two cores) | cgroup | cgroup | cgroup, and `ceil(cpu_percent / 100)` virtual CPUs |
 | Memory (`memory_mib`) | 4 GiB, no swap | cgroup | cgroup | cgroup; the guest gets `memory_mib - min(1024, memory_mib / 4)` MiB, the rest covers QEMU |
-| Processes (`tasks`) | 256 | cgroup | cgroup | cgroup for QEMU, `RLIMIT_NPROC` inside the guest |
+| Processes (`tasks`) | 256 | cgroup | cgroup; at least 1024 for a program you open files in | cgroup for QEMU, `RLIMIT_NPROC` inside the guest |
 | Writable space (`workspace_mib`) | 4 GiB | the run fails with "disk full" | quota shared by the project copy and the agent's home; the window offers more | the same quota, through virtiofs |
 | Project (`project_files`, `project_mib`) | 100,000 entries, 2 GiB | larger projects are refused | the same | the same |
 | Idle time (`idle_seconds`) | 10 min | - | no file or terminal activity: the session pauses | the same |

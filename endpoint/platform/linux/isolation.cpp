@@ -142,12 +142,12 @@ fs::path desktop() {
     return fs::is_socket(socket) ? socket : fs::path();
 }
 
-// A desktop program on the same private copy: no network, no terminal, no files of the employee, a home that is
-// forgotten. It shares nothing with the agent but the copy.
+// A desktop program on the same private copy: no network, no files of the employee, a home that is forgotten. It
+// shares nothing with the agent but the copy.
 std::vector<string> window(const Launch& launch) {
     std::vector<string> args{bwrap(), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/home/agent",
-        "--setenv", "USER", "agent", "--setenv", "LANG", "C.UTF-8", "--setenv", "XDG_RUNTIME_DIR", "/tmp",
+        "--setenv", "USER", "agent", "--setenv", "XDG_RUNTIME_DIR", "/tmp",
         "--setenv", "WAYLAND_DISPLAY", "/run/desktop", "--setenv", "XDG_SESSION_TYPE", "wayland",
         "--setenv", "GDK_BACKEND", "wayland", "--setenv", "SAL_USE_VCLPLUGIN", "gtk3", "--setenv", "MOZ_ENABLE_WAYLAND", "1",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
@@ -155,16 +155,19 @@ std::vector<string> window(const Launch& launch) {
         "--size", "268435456", "--tmpfs", "/tmp", "--size", "536870912", "--tmpfs", "/home/agent",
         "--ro-bind", desktop(), "/run/desktop", "--bind", launch.dir / "mnt", "/work", "--chdir", "/work",
         "--ro-bind", bin() / "agentproof-guard", "/guard"};
-    for (const char* shared : {"/lib64", "/etc/fonts", "/etc/libreoffice", "/etc/ld.so.cache"})
+    // Without the font cache every start spends seconds on building one.
+    for (const char* shared : {"/lib64", "/etc/fonts", "/etc/libreoffice", "/etc/ld.so.cache", "/var/cache/fontconfig"})
         if (fs::exists(shared)) args.insert(args.end(), {"--ro-bind", shared, shared});
-    // The editor asks no questions that make sense only on the employee's own desktop.
-    const auto settings = launch.dir / "editor.json";
-    state::save(settings, {{"update.mode", "none"}, {"telemetry.telemetryLevel", "off"},
-        {"chat.disableAIFeatures", true}, {"workbench.startupEditor", "none"}, {"extensions.autoCheckUpdates", false},
-        {"security.workspace.trust.enabled", false}, {"files.autoSave", "afterDelay"}, {"git.enabled", false},
-        {"window.titleBarStyle", "native"}, {"window.title", "AgentProof - ${activeEditorShort}"}});
-    args.insert(args.end(), {"--ro-bind", settings, "/home/agent/.config/Code/User/settings.json",
-                             "--", "/guard", "--app"});
+    // The language and number formats of the employee.
+    for (const char* name : {"LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY",
+                             "LC_PAPER", "LC_MEASUREMENT", "LC_MESSAGES", "LC_COLLATE"})
+        if (const char* value = getenv(name)) args.insert(args.end(), {"--setenv", name, value});
+    // The programs ask no questions that make sense only on the employee's own desktop.
+    for (const auto& [settings, place] : {std::pair{"editor.json", ".config/Code/User/settings.json"},
+                                          std::pair{"office.xcu", ".config/libreoffice/4/user/registrymodifications.xcu"},
+                                          std::pair{"browser.js", "browser/user.js"}})
+        args.insert(args.end(), {"--ro-bind", bin() / settings, fs::path("/home/agent") / place});
+    args.insert(args.end(), {"--", "/guard", "--app"});
     args.insert(args.end(), launch.app.begin(), launch.app.end());
     return args;
 }
@@ -312,12 +315,13 @@ std::vector<string> viewer(const nlohmann::json& rules, const fs::path& file) {
     std::transform(end.begin(), end.end(), end.begin(), [](unsigned char c) { return std::tolower(c); });
     const auto path = (fs::path("/work") / file).string();
     static constexpr const char* office[] = {".doc", ".docx", ".docm", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".ods",
-                                             ".ppt", ".pptx", ".pptm", ".odp"};
+                                             ".csv", ".ppt", ".pptx", ".pptm", ".odp"};
     std::vector<string> command;
     if (std::any_of(std::begin(office), std::end(office), [&](const char* known) { return end == known; }))
-        command = {"/usr/lib/libreoffice/program/soffice.bin", "--norestore", "--nologo", "--nofirststartwizard", path};
+        // Not soffice.bin: on a new profile it exits and expects its launcher to start it again.
+        command = {"/usr/lib/libreoffice/program/soffice", "--norestore", "--nologo", "--nofirststartwizard", path};
     else if (end == ".pdf")
-        command = {"/usr/lib/firefox/firefox", "--no-remote", "--new-instance", "--profile", "/tmp", path};
+        command = {"/usr/lib/firefox/firefox", "--no-remote", "--new-instance", "--profile", "/home/agent/browser", path};
     else
         command = {"/usr/share/code/code", "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu",
                    "--password-store=basic", "--skip-welcome", "--skip-release-notes", "/work", path};
@@ -353,6 +357,11 @@ struct Agent::Impl {
 
 Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
     impl->rules = launch.rules;
+    if (!launch.app.empty()) {
+        // Browsers and editors start threads for every processor in each of their processes, and crash without them.
+        auto& tasks = impl->rules["tasks"];
+        tasks = std::max<std::uint64_t>(tasks.get<std::uint64_t>(), 1024);
+    }
     {
         std::ofstream out(launch.dir / "passwd");
         out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -364,7 +373,7 @@ Agent::Agent(const Launch& launch) : impl(std::make_unique<Impl>()) {
         // The terminal stays on 0-2; descriptor 3 carries only the guard's handshake.
         impl->child = resources::spawn(!launch.app.empty() ? window(launch) :
                                        launch.rules.at("backend") == "vm" ? machine(launch) : sandbox(launch),
-                                       channel[1], 3, launch.rules);
+                                       channel[1], 3, impl->rules);
     } catch (...) {
         close(channel[0]);
         close(channel[1]);

@@ -63,6 +63,9 @@ void lock_filesystem(Mode mode) {
     if (mode == Mode::app) {
         allow("/home/agent", writes | local);
         allow("/dev/shm", writes);
+        // The terminal of an editor: these devices belong to the container.
+        for (const char* terminal : {"/dev/pts", "/dev/tty"})
+            allow(terminal, LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV);
     }
     if (mode == Mode::agent) {
         allow("/home/agent", writes);
