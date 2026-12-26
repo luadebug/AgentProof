@@ -257,7 +257,9 @@ inline constexpr char invalidKeys[] = "Введите оба ключа Cloudfla
 inline constexpr char invalidLocal[] = "Без ключей можно подключиться только к хосту 127.0.0.1.";
 inline constexpr char missingKeys[] = "Введите ключи доступа.";
 inline constexpr char saveFailed[] = "Не удалось сохранить подключение. Проверьте адрес, модель, ключи и разрешения администратора.";
-inline constexpr char probeFailed[] = "Не удалось проверить подключение. Проверьте адрес, порт, ключи и доступность сервера. ";
+inline constexpr char probeFailed[] = "Не удалось проверить подключение. ";
+// For the form with the keys: there the message of the endpoint itself is not shown.
+inline constexpr char probeFormFailed[] = "Не удалось проверить подключение. Проверьте адрес, порт, ключи и доступность сервера.";
 inline constexpr char inferenceDenied[] = "Политика запрещает отправлять запросы к модели.";
 // Whether the session may send requests; nothing here has asked the model server itself.
 inline constexpr char modelOnline[] = "Доступ к модели открыт";

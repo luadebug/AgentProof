@@ -1704,7 +1704,7 @@ void Window::connectionPage(const Box& body) {
             request({"probe"}, [this](Json result) {
                 editor.models = std::move(result.at("models"));
                 dirty = true;
-            }, profile->dump(), ru::probeFailed);
+            }, profile->dump(), ru::probeFormFailed);
         }));
     }
     actions->addView(space());

@@ -717,7 +717,7 @@ def run(args):
     try:
         result = main(args)
     except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
-        error = str(exc) if isinstance(exc, Refused) else 'Проверьте настройки и доступность сервера.'
+        error = str(exc) if isinstance(exc, Refused) else 'Проверьте адрес, порт, ключи и доступность сервера.'
         print(json.dumps({'error': error}))
         return 1
     if result is not None:
