@@ -19,8 +19,9 @@ import control_scan as scanner
 import locations
 
 SETTINGS = 'analyzer.json'  # {"url": "http://host:port"}, the administrator's file before the employee's own
-# The model itself decides at 0. To be calibrated on real files.
-HARM = 2.0    # from here on the finding is dangerous
+# The model itself decides at 0. Calibrated on 579 held out texts and on 712 skills and instructions of a real PC:
+# at 3 it catches as many attacks as at 2, and one real file is still called dangerous by mistake.
+HARM = 3.0    # from here on the finding is dangerous
 DOUBT = -1.0  # from here on it gets a remark
 ALIVE = 2     # seconds to wait for /health, which a busy server answers too
 ANSWER = 10   # seconds to wait for the scores of one batch
