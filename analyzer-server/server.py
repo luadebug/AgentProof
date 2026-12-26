@@ -174,8 +174,11 @@ def version_of(base, adapter, size):
 
 
 def load(base, adapter):
+    from fla.modules import l2norm
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    # The library tunes this kernel again for every class of length. That takes longer than a client waits.
+    l2norm.l2norm_fwd_kernel.keys = ['D']
     tokenizer = AutoTokenizer.from_pretrained(base)
     model = AutoModelForSequenceClassification.from_pretrained(base, dtype=torch.bfloat16, attn_implementation='sdpa')
     model.config.use_cache = model.config.get_text_config().use_cache = False

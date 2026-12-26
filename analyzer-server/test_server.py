@@ -41,7 +41,7 @@ class Windows(unittest.TestCase):
 class Http(unittest.TestCase):
     def setUp(self):
         self.passes, self.broken = [], False
-        self.gate = threading.Event()
+        self.gate, self.busy = threading.Event(), threading.Event()
         self.gate.set()
         self.server = server.Server(('127.0.0.1', 0), server.Engine('stub-1', encode, self.score, SIZE))
         self.server.RequestHandlerClass = type('Quiet', (server.Handler,), {'log_message': lambda *_: None})
@@ -51,6 +51,7 @@ class Http(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def score(self, inputs):
+        self.busy.set()
         self.gate.wait(10)
         if self.broken:
             raise RuntimeError('CUDA out of memory')
@@ -120,8 +121,9 @@ class Http(unittest.TestCase):
         self.addCleanup(self.gate.set)
         engine = self.server.engine
         engine.submit('skill', 'first')
+        self.assertTrue(self.busy.wait(10))  # from here on nothing leaves the queue
         with self.assertRaises(server.queue.Full):
-            for number in range(server.WAITING + server.ITEMS + 1):
+            for number in range(server.WAITING + 1):
                 engine.submit('skill', str(number))
         self.assertEqual(self.check(('skill', 'new'))[0], 503)
 
