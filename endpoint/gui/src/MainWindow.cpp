@@ -2233,7 +2233,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
             auto what = eventName(e);
             if (e.contains("path") && e.at("path") != ".") what += "  " + field(e, "path");
             if (e.contains("tool")) what += "  " + field(e, "tool");
-            if (countsFiles(e)) what += "  " + ru::count(e.at("count").get<std::size_t>());
+            if (countsFiles(e)) what += "  " + (ru::affected + ru::count(e.at("count").get<std::size_t>()));
             if (e.value("times", std::size_t{1}) > 1) what += ",  " + ru::times(e.at("times").get<std::size_t>());
             log->addView(tableRow({label(span(e), 12_dp, muted),
                                    detail(what), label(eventResult(e), 13_dp, notGiven(e) ? muted : outcome == "denied" ? red :
