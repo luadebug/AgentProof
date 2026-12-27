@@ -849,7 +849,7 @@ private:
         pageOffset = 0;
         failure.clear();
         notice();
-        dirty = navDirty = true;
+        resetScroll = dirty = navDirty = true;
         if (page == Page::events || page == Page::launch || page == Page::overview ||
             page == Page::sessions || page == Page::threats) refresh();
     }
@@ -955,8 +955,8 @@ private:
         // The panes of a review take the rest of the page.
         if (!panes) body->addView(space());
         body->setCustomStyle({Expanding{1, 1}, LayoutSpacing{16_dp}});
-        // The list of files and the tree of changes are drawn again while the employee reads them.
-        const bool stays = (page == Page::files || page == Page::session) && !resetScroll;
+        // These pages are drawn again while the employee reads them; an answer appears next to its button.
+        const bool stays = (page == Page::files || page == Page::session || page == Page::launch) && !resetScroll;
         const auto place = stays ? viewport->scroll() : glm::uvec2{0, 0};
         resetScroll = false;
         viewport->setContents(body);

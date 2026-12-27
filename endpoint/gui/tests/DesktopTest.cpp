@@ -845,7 +845,10 @@ TEST_F(DesktopTest, AnalysisModelGetsTheKeysOfAChosenConnection) {
     press("Проверить модель");
     awaitCommand({"analyzer", "check", "https://scanner.example.com", "gpu"});
     await("Модель отвечает: scanner-7");
-    reveal(By::text("Сохранить").one());
+    idle();
+    const auto answer = By::text("Модель отвечает: scanner-7").one();
+    EXPECT_GE(answer->getPositionInWindow().y, 0);
+    EXPECT_LE(answer->getPositionInWindow().y + answer->getHeight(), answer->getWindow()->getHeight());
     saveScreenshot("analyzer");
 
     press("Сохранить");
