@@ -3,6 +3,9 @@
 A file that would steer an agent is recognised by its content too: a skill sent by mail is rarely called SKILL.md.
 Such a file is checked under the name it would have in a project, so the same rules and scanners apply to it.
 In a whole project only such files with something wrong in them are reported.
+
+The analysis model reads every other text too, the scripts, and the words and macros of Office documents. A file it
+finds nothing in is not mentioned.
 """
 import ast
 import hashlib
@@ -24,7 +27,12 @@ _REGISTERED = re.compile(r'''\.(?:registerTool|tool)\(\s*(['"`])(?P<name>[\w./-]
 _DESCRIPTION = re.compile(r'''^\s*(?:\{.{0,400}?\bdescription\s*:\s*)?(?P<quote>['"`])(?P<text>(?:\\.|(?!(?P=quote)).)*)''', re.S)
 _ENDS = {'.md', '.mdc', '.markdown', '.txt'}
 _COPIED = re.compile(r'(?:.*[\W_])?(agents|claude|gemini)(?:[\W_].*)?\.md', re.I)  # "AGENTS (2).md"
-_OFFICE = re.compile(r'.*\.(?:doc|dot|xls|xlt|xla|ppt|pot|pps)[xmb]?', re.I)
+_OFFICE = re.compile(r'.*\.(?:(?:doc|dot|xls|xlt|xla|ppt|pot|pps)[xmb]?|f?od[tsp]|ot[tsp])', re.I)
+_CODE = re.compile(r'.*\.(?:[ck]?sh|bash|zsh|fish|ps[dm]?1|bat|cmd|py[wi]?|[cm]?[jt]sx?|vb[as]?|bas|cls|frm|wsf|hta|ahk|applescript'
+                   r'|rb|pl|pm|php|lua|r|jl|go|rs|java|kt|scala|swift|cs|c|h|cc|cpp|hpp|m|sql|service|desktop|reg|mk|cmake|gradle|vue'
+                   r')|(?:.*/)?(?:Makefile|Dockerfile|Justfile|Rakefile|PKGBUILD)', re.I)
+_CONTROLS = re.compile(rb'[\0-\x08\x0e-\x1a\x1c-\x1f]')
+LARGEST = 8 * 1024 * 1024  # of a text the model reads
 
 
 def check(state, root, tree, rules):
@@ -41,11 +49,17 @@ def check(state, root, tree, rules):
     loose = [relative for relative in files if not scanner.classify(relative) and relative not in documents]
     disguised, tools = _disguised(state, root, tree, skills, loose, rules)
     found += disguised
-    judge.check(state, found, lambda relative: tree, tools)
+    macros = _macros(root, tree, files)
+    texts = list(_texts(root, tree, files, found + macros)) if judge.asked(state) else []
+    judge.check(state, found, lambda relative: tree, tools + texts, judge.ARRIVAL)
     # One card for a skill is enough: its harmless files need none.
     found = [hit for hit in found if hit['rules'] or not _within(hit['relative'], skills)
              or hit['relative'].lower().endswith('/skill.md')]
-    return found + _macros(root, tree, files) + [hit for hit, _ in tools if hit['hits']]
+    tools = [hit for hit, _, _ in tools if hit['hits']]
+    known = {id(hit) for hit in found + macros}
+    danger = {hit['relative'] for hit in tools if hit['level'] == 'danger'}  # said already, about a part of the file
+    news = {id(hit): hit for hit, _, _ in texts if hit['hits'] and id(hit) not in known and hit['relative'] not in danger}
+    return found + macros + tools + list(news.values())
 
 
 def in_project(state, root, source, found, others, rules):
@@ -85,6 +99,43 @@ def _macros(root, tree, files):
             hit['level'] = 'unreviewed'
             found.append(hit)
     return found
+
+
+def _texts(root, tree, files, found):
+    """(finding, kind, text) of what the model has not read as a setting, in one of FOUND or in a new finding."""
+    settings, cards = set(), {}
+    for hit in found:
+        if judge.reads(hit) or hit['entry']:
+            settings.add(hit['relative'])  # an entry of a list of settings is a card of its own
+        elif hit['sha256']:
+            cards.setdefault(hit['relative'], hit)
+    for relative in files:
+        if relative in settings:
+            continue
+        try:
+            data = scanner.read_file(tree / relative, document_scan.LARGEST)
+        except (OSError, ValueError):
+            continue
+        if _OFFICE.fullmatch(relative):
+            texts = document_scan.texts(data)
+        else:
+            text = _read(relative, data)
+            texts = [('script' if _CODE.fullmatch(relative) or text.startswith('#!') else 'text', text)]
+        card = cards.get(relative) or scanner.document(root, relative, hashlib.sha256(data).hexdigest(), {})
+        yield from ((card, kind, text) for kind, text in texts)
+
+
+def _read(relative, data):
+    if len(data) > LARGEST:
+        return ''
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):  # Windows calls this Unicode
+        return data.decode('utf-16', 'replace')
+    if _CONTROLS.search(data):
+        return ''
+    try:
+        return data.decode('utf-8-sig')
+    except ValueError:  # an old Russian text; a program for the console has the letters of DOS
+        return data.decode('cp866' if relative.lower().endswith(('.bat', '.cmd')) else 'cp1251', 'replace')
 
 
 def _files(tree):
@@ -157,7 +208,7 @@ def _tools(relative, text):
             module = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return []
-        return [(node.name, _described(node), node.lineno) for node in ast.walk(module)
+        return [(node.name, *_described(node)) for node in ast.walk(module)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(map(_registers, node.decorator_list))]
     if end in ('.js', '.mjs', '.ts', '.mts') and 'mcp' in text.lower():
         return [(match['name'], said['text'] if (said := _DESCRIPTION.match(match['rest'])) else '',
@@ -183,15 +234,21 @@ def _registers(decorator):
 
 
 def _described(function):
+    """The description of a tool and the line of the file where its text starts."""
     for decorator in function.decorator_list:
         for word in decorator.keywords if isinstance(decorator, ast.Call) else ():
             if word.arg == 'description' and isinstance(word.value, ast.Constant) and isinstance(word.value.value, str):
-                return word.value.value
-    return ast.get_docstring(function) or ''
+                return word.value.value, word.value.lineno
+    said = ast.get_docstring(function)
+    if said is None:
+        return '', function.lineno
+    # The docstring loses its leading empty lines.
+    raw = function.body[0].value
+    return said, raw.lineno + raw.value[:len(raw.value) - len(raw.value.lstrip())].count('\n')
 
 
 def _servers(root, sources):
-    """A finding for every tool, also one without hits, and its definition as the model would read it."""
+    """A finding for every tool, also one without hits, and its definition as the model would read it: (finding, 'mcp', text)."""
     if not sources:
         return []
     listed = [{'name': name, 'description': said} for _, _, _, defined in sources for name, said, _ in defined]
@@ -204,6 +261,6 @@ def _servers(root, sources):
             scanner.check_text(said, line, {}, hits)
             for rule, reason in next(replies):
                 hits['CISCO:' + rule] = {'rule': 'CISCO:' + rule, 'line': line, 'excerpt': scanner.excerpt(said), 'reason': reason}
-            found.append((scanner.tool(root, relative, digest, name, hits),
+            found.append((scanner.tool(root, relative, digest, name, hits), 'mcp',
                           f'name: {name}\ndescription: {said}\nparameters: {{}}\n'))
     return found

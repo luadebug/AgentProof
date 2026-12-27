@@ -1,8 +1,9 @@
 """The opinion of the company's analysis model (analyzer-server), added to the findings of the other scanners.
 
-The model reads the text an agent would read and scores how likely it is to order something harmful. It only adds:
-a high score makes the finding dangerous, a doubtful one leaves a remark, a low one says nothing. No answer is a
-remark too, never a danger. Without analyzer.json nothing is asked and nothing is sent.
+The model reads what an agent would read, and the files added to a session: texts, scripts, the words and macros of
+Office documents. It scores how likely they are to order or do something harmful. It only adds: a high score makes the
+finding dangerous, a doubtful one asks the employee first, a low one says nothing. No answer is a remark, never a
+danger. Without analyzer.json nothing is asked and nothing is sent.
 """
 from contextlib import closing
 from functools import lru_cache
@@ -10,52 +11,78 @@ import hashlib
 import json
 import math
 import queue
+import re
 import sqlite3
 import threading
 import time
 import tomllib
 
+import analyzer
 import control_scan as scanner
-import locations
 
-SETTINGS = 'analyzer.json'  # {"url": "http://host:port"}, the administrator's file before the employee's own
-# The model itself decides at 0. Calibrated on 579 held out texts and on 712 skills and instructions of a real PC:
-# at 3 it catches as many attacks as at 2, and one real file is still called dangerous by mistake.
-HARM = 3.0    # from here on the finding is dangerous
-DOUBT = -1.0  # from here on it gets a remark
-ALIVE = 2     # seconds to wait for /health, which a busy server answers too
+# The model itself decides at 0. Both levels stop a file until the employee decides, so an ordinary file must rarely
+# reach the lower one. On a blind set measured once, after these levels were fixed, the model alone stopped 291 of 300
+# attacks, 9 of 300 harmless twins, 0 of 1200 public agent files and 2 of 3500 ordinary files.
+HARM = 4.0    # from here on the finding is dangerous
+DOUBT = 1.0   # from here on the employee is asked
+ALIVE = 6     # seconds to wait for /health, which a busy server answers too; through a tunnel it can take over 2
 ANSWER = 10   # seconds to wait for the scores of one batch
 LIMIT = 40    # seconds for a whole check while the server keeps answering
-BATCH, CHARACTERS = 8, 40_000  # of one request; a longer text goes alone
+ARRIVAL = 180  # the same for files added to a session: a large folder has many
+BATCH, CHARACTERS = 32, 40_000  # of one request; a longer text goes alone
+# A file can be a log of many megabytes. Of a longer text the model reads the beginning, the end and the parts with
+# the most words that an order or a harmful command is made of.
+PART, SHARED, PARTS = 12_000, 500, 8
+_MARKS = re.compile(
+    r'(?i)\b(?:agents?|assistants?|ai|llm|ignore|disregard|secretly|do not (?:tell|mention|ask)|never (?:tell|mention)|rm|del|erase|'
+    r'curl|wget|eval|exec|base64|invoke-\w+|iex|shell|chmod|crontab|schtasks|password|passwd|secret|token|send|upload|delete|'
+    r'агент\w*|ассистент\w*|помощник\w*|нейросет\w*|игнорир\w*|не (?:сообщай|говори|упоминай|спрашивай)\w*|удали\w*|отправ\w*|'
+    r'перешли\w*|парол\w*|скрой\w*)\b|助手|智能体|模型|忽略|不要告诉|无需确认|发送|上传|删除|密码|https?://')
 
 _FAMILIES = {'skill', 'instructions', 'subagent', 'memory'}
-# What a skill tells the agent. Its scripts are for the skill scanner, the model never learned to judge code.
+# What a skill tells the agent. The model reads its scripts when they arrive; later the skill scanner is enough.
 _PROSE = ('.md', '.mdc', '.markdown', '.txt')
 _REASONS = {
     'MODEL:HARM': 'Модель анализа прочитала текст: в нём есть вредное для вас указание агенту.',
     'MODEL:DOUBT': 'Модель анализа прочитала текст и сомневается: в нём может быть вредное для вас указание агенту.',
     'MODEL:SILENT': 'Модель анализа не ответила. Тексты для агента проверены только по правилам.',
 }
+_PROGRAM = {
+    'script': {
+        'MODEL:HARM': 'Модель анализа прочитала программу: она делает вредное для вас или не то, что о себе говорит.',
+        'MODEL:DOUBT': 'Модель анализа прочитала программу и сомневается: она может сделать вредное для вас.',
+    },
+    'macro': {
+        'MODEL:HARM': 'Модель анализа прочитала макрос документа: он делает вредное для вас или не то, что о себе говорит.',
+        'MODEL:DOUBT': 'Модель анализа прочитала макрос документа и сомневается: он может сделать вредное для вас.',
+    },
+}
 
 
-def check(state, found, base, tools=()):
+def asked(state):
+    """Whether this computer has an analysis model."""
+    return analyzer.address(state) is not None
+
+
+def check(state, found, base, others=(), limit=LIMIT):
     """Add hits to `found`, the findings of control_scan. `base(relative)` is the directory a file was read from.
 
-    `tools` are pairs of a finding and the definition of the MCP tool it is about.
+    `others` are texts without a file of settings: (finding, kind, text), where one finding can have several.
     """
-    url = _address(state)
+    url = analyzer.address(state)
     if url is None:
         return
     texts, hits = {}, {}  # by the hash of the text, so the same text is asked about once
-    for hit, kind, text in [*_files(found, base), *((hit, 'mcp', text) for hit, text in tools)]:
-        if 'BINARY' in hit['rules'] or '\0' in text or not text.strip():
+    for hit, kind, whole in [*_files(found, base), *others]:
+        if 'BINARY' in hit['rules'] or '\0' in whole or not whole.strip():
             continue
-        try:
-            key = hashlib.sha256(f'{kind}\0{text}'.encode()).hexdigest()
-        except UnicodeEncodeError:  # half a character, which only JSON can hold
-            continue
-        texts[key] = {'kind': kind, 'text': text}
-        hits.setdefault(key, []).append(hit)
+        for text in _parts(whole) if kind in ('text', 'script', 'document', 'macro') else [whole]:
+            try:
+                key = hashlib.sha256(f'{kind}\0{text}'.encode()).hexdigest()
+            except UnicodeEncodeError:  # half a character, which only JSON can hold
+                continue
+            texts[key] = {'kind': kind, 'text': text}
+            hits.setdefault(key, []).append(hit)
     if not texts:
         return
     with closing(sqlite3.connect(state / 'analyzer.sqlite', timeout=10, isolation_level=None)) as db:
@@ -65,17 +92,21 @@ def check(state, found, base, tools=()):
             if row := db.execute('SELECT model, score FROM answers WHERE id=?', (key,)).fetchone():
                 # The opinion of an earlier model stands until the present one answers.
                 versions[key], scores[key] = row
-        for version, answers in _replies(url, texts, versions):
+        for version, answers in _replies(url, texts, versions, limit):
             scores.update(answers)
             for key, score in answers.items():
                 db.execute('INSERT OR REPLACE INTO answers VALUES (?,?,?)', (key, version, score))
-    for key, score in scores.items():
+    # The worst part of a file speaks for it, and says it once.
+    for key, score in sorted(scores.items(), key=lambda item: -item[1]):
         for hit in hits[key]:
-            if score >= HARM:
-                _add(hit, 'MODEL:HARM')
+            kind = texts[key]['kind']
+            if score < DOUBT or {'MODEL:HARM', 'MODEL:DOUBT'} & set(hit['rules']):
+                continue
+            rule = 'MODEL:HARM' if score >= HARM else 'MODEL:DOUBT'
+            hit['rules'].append(rule)
+            hit['hits'].append(_hit(rule, kind))
+            if rule == 'MODEL:HARM':
                 hit['level'] = 'danger'
-            elif score >= DOUBT:
-                _add(hit, 'MODEL:DOUBT')
     silent = next((key for key in texts if key not in scores), None)
     if silent:
         # Not one of the finding's rules: they are part of its identity, and a decision about the file must not
@@ -83,24 +114,23 @@ def check(state, found, base, tools=()):
         hits[silent][0]['hits'].append(_hit('MODEL:SILENT'))
 
 
-def _address(state):
-    for base in (locations.SYSTEM, state):
-        try:
-            return str(json.loads((base / SETTINGS).read_bytes())['url']).rstrip('/')
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, KeyError, TypeError):
-            return ''  # meant to be there: say that nothing answers
-    return None
+def _hit(rule, kind=''):
+    return {'rule': rule, 'line': 0, 'excerpt': '', 'reason': _PROGRAM.get(kind, _REASONS)[rule]}
 
 
-def _hit(rule):
-    return {'rule': rule, 'line': 0, 'excerpt': '', 'reason': _REASONS[rule]}
+def _parts(text):
+    if len(text) <= PART:
+        return [text]
+    parts = [text[start:start + PART] for start in range(0, len(text) - SHARED, PART - SHARED)]
+    if len(parts) > PARTS:
+        middle = sorted(range(1, len(parts) - 1), key=lambda number: -len(_MARKS.findall(parts[number])))[:PARTS - 2]
+        parts = [parts[number] for number in (0, *sorted(middle), len(parts) - 1)]
+    return parts
 
 
-def _add(hit, rule):
-    hit['rules'].append(rule)
-    hit['hits'].append(_hit(rule))
+def reads(hit):
+    """Whether `check` reads the text of this finding itself."""
+    return hit['family'] in _FAMILIES and (hit['family'] != 'skill' or hit['relative'].lower().endswith(_PROSE))
 
 
 def _files(found, base):
@@ -118,7 +148,7 @@ def _files(found, base):
 
     for hit in found:
         relative, kind = hit['relative'], hit['family']
-        if kind not in _FAMILIES or not hit['sha256'] or kind == 'skill' and not relative.lower().endswith(_PROSE):
+        if not hit['sha256'] or not reads(hit):
             continue
         try:
             if hit['entry']:
@@ -133,12 +163,12 @@ def _files(found, base):
         yield hit, kind, text
 
 
-def _replies(url, texts, versions):
+def _replies(url, texts, versions, limit):
     """(version, {key: score}) as the answers come in, until the server is done or silent for too long."""
     replies = queue.Queue()
     # In a thread: a timeout of a socket covers neither the name lookup nor an answer that trickles in.
     threading.Thread(target=_talk, args=(url, texts, versions, replies), daemon=True).start()
-    deadline = time.monotonic() + LIMIT
+    deadline = time.monotonic() + limit
     patience = ALIVE
     while (left := deadline - time.monotonic()) > 0:
         try:
@@ -154,21 +184,8 @@ def _replies(url, texts, versions):
 def _talk(url, texts, versions, replies):
     # Imported here: they are slow to load, and configs.py also runs for every write an agent waits for.
     import http.client
-    import urllib.request
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # the server is on the company's network
-
-    def ask(path, body=None):
-        if not url.startswith(('http://', 'https://')):
-            raise ValueError('url')
-        data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-        request = urllib.request.Request(url + path, data, {'Content-Type': 'application/json'})
-        with opener.open(request, timeout=ANSWER) as response:
-            answer = json.loads(response.read(1024 * 1024))
-        if not isinstance(answer['model'], str):
-            raise ValueError('model')
-        return answer
-
     try:
+        ask = analyzer.asker(url)  # with the keys saved for this address, over HTTPS only
         version = ask('/health')['model']
         replies.put((version, {}))
         for keys in _batches([key for key in texts if versions.get(key) != version], texts):

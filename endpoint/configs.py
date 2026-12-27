@@ -156,7 +156,7 @@ def examine(state, scope, root, source=None):
         if documents := sorted(filter(document_scan.readable, others)):
             found += document_scan.check(state, source, root, documents)
     judge.check(state, found + disguised, lambda relative: source, tools)
-    found += [hit for hit in [*disguised, *(hit for hit, _ in tools)] if hit['hits']]
+    found += [hit for hit in [*disguised, *(hit for hit, _, _ in tools)] if hit['hits']]
     return scope, root, source, approvals, found, watched
 
 
@@ -169,6 +169,12 @@ def arrive(state, tree, root):
     found = [hit for hit in arrival.check(state, root, tree, rules) if not approved(hit, approvals)]
     for hit in found:
         hit['id'] = identity(hit)
+    # A decision is tied to project, path, kind, entry, content hash and the exact set of findings.
+    # A stricter policy, a new finding or a new revision must ask again.
+    if found and employee_decides(state) and (state / 'configs.sqlite').is_file():
+        with closing(sqlite3.connect(state / 'configs.sqlite', timeout=10)) as db:
+            found = [hit for hit in found if not hit['sha256'] or db.execute(
+                'SELECT action FROM decisions WHERE id=?', (hit['id'],)).fetchone() != ('accept',)]
     return {'findings': found}
 
 
@@ -183,7 +189,7 @@ def contents(file):
             text = data[:scanner.MAX_BYTES].decode('utf-8-sig', errors='ignore' if len(data) > scanner.MAX_BYTES else 'strict')
     except (ValueError, KeyError, document_scan.zipfile.BadZipFile, document_scan.ElementTree.ParseError):
         return {'text': None}
-    return {'text': None if '\0' in text else visible(text)}
+    return {'text': None if '\0' in text else visible(text.replace('\r\n', '\n'))}
 
 
 class Decisions:
@@ -324,7 +330,7 @@ class Decisions:
         if command == 'admit' and len(args) == 1:
             # The employee let dangerous files into a session: the same bytes are not asked about when it resumes.
             for hit in read(Path(args[0]), {}).get('findings', []):
-                if hit['level'] == 'danger' and hit['sha256']:
+                if (hit['level'] == 'danger' or 'MODEL:DOUBT' in hit['rules']) and hit['sha256']:
                     self.decide('accept', hit)
             return {}
         if command in ('view', 'trust', 'accept', 'exclude', 'quarantine') and len(args) == 1:
@@ -347,7 +353,7 @@ class Decisions:
 
 
 def visible(text):
-    return ''.join(c if c.isprintable() or c in '\n\t' else f'⟦U+{ord(c):04X}⟧' for c in text)
+    return ''.join(c if c.isprintable() or c in '\n\t' else f'[U+{ord(c):04X}]' for c in text)
 
 
 def run(state, command, *args):

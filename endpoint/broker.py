@@ -1,5 +1,6 @@
 """Trusted, single-session inference boundary. Never mount this file or its config in the workspace."""
 import contextlib
+import functools
 import http.client
 import ipaddress
 import json
@@ -19,6 +20,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import analyzer
 import locations
 import outgoing
 if sys.platform == 'win32':
@@ -175,6 +177,8 @@ def validate(profile, discovery=False):
     require(isinstance(profile, dict) and profile.keys() == expected)
     require(all(isinstance(profile[k], str) for k in expected - {'port'}))
     require(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', profile['id']))
+    # Its keys file is the one the analysis model gets its copy of the keys in.
+    require(profile['id'] != analyzer.PROFILE, 'Идентификатор analyzer занят ключами модели анализа. Выберите другой.')
     require(0 < len(profile['name'].strip()) <= 128 and profile['name'].isprintable())
     if not discovery:
         require(MODEL.fullmatch(profile['model']), 'Проверьте название модели.')
@@ -425,6 +429,17 @@ def timed_out(*_):
     raise TimeoutError
 
 
+@functools.cache
+def tls():
+    context = ssl.create_default_context()
+    paths = ssl.get_default_verify_paths()
+    # Python from python.org on macOS ships OpenSSL without certificates until the user runs
+    # "Install Certificates.command"; the system bundle then verifies the same public CAs.
+    if sys.platform == 'darwin' and paths.cafile is None and paths.capath is None:
+        context.load_verify_locations('/etc/ssl/cert.pem')
+    return context
+
+
 @contextlib.contextmanager
 def upstream(profile, access, body=None, stream=False):
     timeout = PROBE_TIMEOUT if body is None else CHAT_TIMEOUT
@@ -436,7 +451,7 @@ def upstream(profile, access, body=None, stream=False):
     if profile['auth'] == 'local':
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
     else:
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=tls())
         if profile['auth'] == 'bearer':
             headers['Authorization'] = 'Bearer ' + access['token']
         else:

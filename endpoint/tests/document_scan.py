@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -114,6 +115,129 @@ class Word(unittest.TestCase):
         self.addCleanup(setattr, document_scan, 'UNPACKED', document_scan.UNPACKED)
         document_scan.UNPACKED = 100
         self.assertEqual(document_scan.word(good), [['DOC_FAILED', '']])
+
+
+OFFICE = ('xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+          'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+OPEN = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"')
+
+
+def package(parts):
+    target = io.BytesIO()
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, text in parts.items():
+            archive.writestr(name, text)
+    return target.getvalue()
+
+
+def compound(*streams):
+    """An OLE file with these streams, each a multiple of 512 bytes and at least 4096 of them."""
+    fat, starts = [0xfffffffd, 0xfffffffe], []
+    for stream in streams:
+        starts.append(len(fat))
+        fat += [*range(len(fat) + 1, len(fat) + len(stream) // 512), 0xfffffffe]
+    fat += [0xffffffff] * (128 - len(fat))
+
+    def entry(name, kind, child, start, size):
+        name = (name + '\0').encode('utf-16-le')
+        return (name.ljust(64, b'\0') + struct.pack('<HBBIII', len(name), kind, 1, 0xffffffff, 0xffffffff, child) +
+                b'\0' * 36 + struct.pack('<IQ', start, size))
+    folder = entry('Root Entry', 5, 1, 0xfffffffe, 0) + b''.join(
+        entry(f'S{start}', 2, 0xffffffff, start, len(stream)) for start, stream in zip(starts, streams))
+    header = (b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' + b'\0' * 16 + struct.pack('<HHHHH', 0x3e, 3, 0xfffe, 9, 6) + b'\0' * 6 +
+              struct.pack('<IIIIIIIII', 0, 1, 1, 0, 4096, 0xfffffffe, 0, 0xfffffffe, 0) +
+              struct.pack('<I', 0) + b'\xff' * 432)
+    return header + struct.pack('<128I', *fat) + folder.ljust(512, b'\0') + b''.join(streams)
+
+
+def packed(data):
+    """One chunk of literal characters."""
+    data = b''.join(b'\0' + data[n:n + 8] for n in range(0, len(data), 8))
+    return b'\1' + struct.pack('<H', 0xb000 | len(data) - 1) + data
+
+
+def project(source):
+    """A VBA project with its list of settings, here the code page, and one module: data of the editor and the source."""
+    source = b'Attribute VB_Name = "Module1"\r\n' + source.encode('cp1251')
+    return compound(packed(b'\3\0\2\0\0\0' + struct.pack('<H', 1251)).ljust(4096, b'\0'),
+                    (b'junk' + packed(source)).ljust(4096, b'\0'))
+
+
+class Texts(unittest.TestCase):
+    """What the analysis model is given to read."""
+    def test_words_of_a_document_with_the_hidden_ones_marked(self):
+        data = docx(paragraph(run('Счёт за март. '), run(SECRET, '<w:vanish/>')) + paragraph(run('Спасибо.')),
+                    extra={'word/comments.xml': f'<w:comments {W}><w:comment>{paragraph(run("Проверить сумму"))}</w:comment></w:comments>'})
+        self.assertEqual(document_scan.texts(data), [
+            ('document', f'Счёт за март. [HIDDEN TEXT] {SECRET}\nСпасибо.\n[COMMENT] Проверить сумму')])
+
+    def test_cells_comments_and_hidden_parts_of_a_workbook(self):
+        def text(words):
+            return f'<s:si><s:t>{words}</s:t></s:si>'
+        data = package({
+            'xl/workbook.xml': f'<s:workbook {OFFICE}><s:sheets><s:sheet name="Платежи" r:id="r1"/>'
+                               f'<s:sheet name="Служебный" state="veryHidden" r:id="r2"/></s:sheets></s:workbook>',
+            'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                                          '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
+                                          '<Relationship Id="r2" Target="/xl/worksheets/sheet2.xml"/></Relationships>',
+            'xl/sharedStrings.xml': f'<s:sst {OFFICE}>{text("Имя")}{text("Сумма")}{text("Иван")}</s:sst>',
+            'xl/worksheets/sheet1.xml': f'<s:worksheet {OFFICE}><s:cols><s:col min="2" max="2" hidden="1"/></s:cols><s:sheetData>'
+                                        '<s:row><s:c r="A1" t="s"><s:v>0</s:v></s:c><s:c r="B1" t="s"><s:v>1</s:v></s:c></s:row>'
+                                        '<s:row hidden="1"><s:c r="A2" t="s"><s:v>2</s:v></s:c><s:c r="C2"><s:v>7.5</s:v></s:c></s:row>'
+                                        '</s:sheetData></s:worksheet>',
+            'xl/worksheets/sheet2.xml': f'<s:worksheet {OFFICE}><s:sheetData><s:row><s:c t="inlineStr"><s:is><s:t>Код</s:t></s:is></s:c>'
+                                        '</s:row></s:sheetData></s:worksheet>',
+            'xl/comments1.xml': f'<s:comments {OFFICE}><s:commentList><s:comment><s:text><s:r><s:t>Сверить </s:t></s:r><s:r>'
+                                '<s:t>с банком</s:t></s:r></s:text></s:comment></s:commentList></s:comments>'})
+        self.assertEqual(document_scan.texts(data), [('document', '\n'.join([
+            '[SHEET Платежи]', 'Имя | [HIDDEN TEXT] Сумма', '[HIDDEN TEXT] Иван | 7.5', '[HIDDEN SHEET Служебный]', 'Код',
+            '[COMMENT] Сверить с банком']))])
+
+    def test_slides_and_notes(self):
+        def slide(words, look=''):
+            return f'<p:sld {OFFICE} {look}><a:p><a:r><a:t>{words}</a:t></a:r></a:p></p:sld>'
+        data = package({'ppt/slides/slide10.xml': slide('Итоги', 'show="0"'), 'ppt/slides/slide2.xml': slide('План'),
+                        'ppt/notesSlides/notesSlide1.xml': slide('Сказать о сроках')})
+        self.assertEqual(document_scan.texts(data), [
+            ('document', 'План\n[HIDDEN TEXT] Итоги\n[NOTES] Сказать о сроках')])
+
+    def test_open_document(self):
+        data = package({'content.xml': f'<office:document-content {OPEN}><office:automatic-styles><style:style style:name="T1">'
+                        '<style:text-properties text:display="none"/></style:style></office:automatic-styles><office:body>'
+                        '<text:h>Отчёт</text:h><text:p>Всё <text:span>готово</text:span>.<text:span text:style-name="T1">Код 5</text:span>'
+                        '<office:annotation><text:p>Уточнить</text:p></office:annotation></text:p>'
+                        '<table:table><table:table-row table:visibility="collapse"><table:table-cell><text:p>Склад</text:p></table:table-cell>'
+                        '</table:table-row></table:table><presentation:notes><text:p>Заметка</text:p></presentation:notes>'
+                        '</office:body></office:document-content>',
+                        'Basic/Standard/script-lb.xml': '<x/>',
+                        'Basic/Standard/Module1.xml': '<script:module xmlns:script="http://openoffice.org/2000/script">Sub Main\nBeep\nEnd Sub</script:module>'})
+        self.assertEqual(document_scan.texts(data), [
+            ('document', 'Отчёт\n[COMMENT] Уточнить\nВсё готово.[HIDDEN TEXT] Код 5\n[HIDDEN TEXT] Склад\n[NOTES] Заметка'),
+            ('macro', 'Sub Main\nBeep\nEnd Sub')])
+        self.assertTrue(document_scan.macros(data))
+
+    def test_source_of_macros(self):
+        source = "Sub Отчёт()\r\n    MsgBox 1 ' готово\r\nEnd Sub\r\n"
+        old = project(source)
+        for name, data in (('a.xls', old), ('a.xlsm', package({'xl/vbaProject.bin': old}))):
+            with self.subTest(name=name):
+                self.assertEqual(document_scan.texts(data), [('macro', source.replace('\r', '').strip())])
+        # The example of the specification, MS-OVBA 3.2.2, with references to earlier text.
+        self.assertEqual(document_scan.unpacked(bytes.fromhex(
+            '012fb000236161616263646582660070616768696a0138086'
+            '16b6c00306d6e6f70067102700410727374757610777879'
+            '7a003c')), b'#aaabcdefaaaaghijaaaaaklaaamnopqaaaaaaaaaaaarstuvwxyzaaa')
+
+    def test_damaged_files_have_no_text(self):
+        old = project('Sub A()\nEnd Sub')
+        for name, data in (('a.docx', b'PK broken'), ('a.xls', old[:700]), ('a.xlsm', package({'xl/vbaProject.bin': b'x'})),
+                           ('a.xls', old[:512] + b'\1' * 4096), ('a.pptx', package({'ppt/slides/slide1.xml': '<'})), ('a.ods', b'')):
+            with self.subTest(name=name, size=len(data)):
+                self.assertEqual(document_scan.texts(data), [])
 
 
 class Project(unittest.TestCase):

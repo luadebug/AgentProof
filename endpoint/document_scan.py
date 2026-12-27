@@ -5,6 +5,8 @@ session starts and is left out unless the employee allows this version of it. Th
 
 Word files are read here. A PDF is drawn by pdf_worker.py, in the interpreter of the Cisco scanners. A document that
 is damaged, protected with a password or larger than LARGEST is not checked: neither does the agent get text from it.
+
+`texts` gives the words of an Office document and the source of its macros to the analysis model (judge.py).
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -15,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import tempfile
 import xml.etree.ElementTree as ElementTree
 import zipfile
@@ -28,9 +31,14 @@ UNPACKED = 64 * 1024 * 1024
 VERSION = '1'  # of the rules, for the remembered results
 WORKER = Path(__file__).resolve().with_name('pdf_worker.py')
 LETTERS = 8  # shorter runs are leftovers of formatting
+WORDS = 400_000  # characters of a document for the model
+SOURCE = 4 * 1024 * 1024  # bytes of a macro
+HIDDEN, COMMENT, NOTES = '[HIDDEN TEXT] ', '[COMMENT] ', '[NOTES] '  # the model learned these marks
 
 _W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 _PART = re.compile(r'word/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml')
+_DAMAGED = (zipfile.BadZipFile, ElementTree.ParseError, NotImplementedError, RuntimeError, EOFError, OSError, ValueError,
+            LookupError, RecursionError, struct.error, zipfile.zlib.error)
 
 
 def readable(name):
@@ -127,8 +135,7 @@ def word(data):
         for text in parts.values():
             _Reader(styles, found).read(ElementTree.fromstring(text))
         return found
-    except (zipfile.BadZipFile, ElementTree.ParseError, NotImplementedError, RuntimeError, EOFError, OSError, ValueError,
-            RecursionError, zipfile.zlib.error):
+    except _DAMAGED:
         return []
 
 
@@ -148,9 +155,267 @@ def macros(data):
         return '_VBA_PROJECT'.encode('utf-16-le') in data
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            return any(name.lower().endswith('vbaproject.bin') for name in archive.namelist())
+            return any(name.lower().endswith('vbaproject.bin') or _BASIC.fullmatch(name) for name in archive.namelist())
     except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError):
         return False
+
+
+_BASIC = re.compile(r'(?:Basic/.+/(?!script-l[bc]\.xml)[^/]+\.xml|Scripts/.+\.(?:py|js|bsh))')
+_S = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+_A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+_RELATION = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+
+
+def texts(data):
+    """('document', words) and ('macro', source) of an Office document, for the analysis model."""
+    found = []
+    for kind, read in (('document', _words), ('macro', _programs)):
+        try:
+            text = read(data).strip()
+        except _DAMAGED:
+            continue
+        if text:
+            found.append((kind, text))
+    return found
+
+
+class _Archive:
+    """The parts of a document, as long as all of them together are not larger than UNPACKED."""
+    def __init__(self, data):
+        self.zip, self.left = zipfile.ZipFile(io.BytesIO(data)), UNPACKED
+        self.names = self.zip.namelist()
+
+    def read(self, name):
+        with self.zip.open(name) as part:
+            data = part.read(self.left + 1)
+        self.left -= len(data)
+        if self.left < 0:
+            raise ValueError('large')
+        return data
+
+    def xml(self, name):
+        return ElementTree.fromstring(self.read(name)) if name in self.zip.NameToInfo else ElementTree.Element('none')
+
+    def like(self, pattern):
+        """Numbered parts in the order of their numbers."""
+        found = [(int(match[1] or 0), name) for name in self.names if (match := re.fullmatch(pattern, name))]
+        return [name for _, name in sorted(found)]
+
+
+def _words(data):
+    if data.startswith(b'\xd0\xcf\x11\xe0'):
+        return ''  # before Office 2007, or protected with a password
+    archive = _Archive(data)
+    read = (_open_document if 'content.xml' in archive.names else _sheets if 'xl/workbook.xml' in archive.names else
+            _slides if any(part.startswith('ppt/') for part in archive.names) else _letter)
+    lines, size = [], 0
+    for line in read(archive):
+        lines.append(line)
+        size += len(line)
+        if size > WORDS:
+            break
+    return '\n'.join(lines)[:WORDS]
+
+
+def _letter(archive):
+    styles = _Styles(archive.xml('word/styles.xml'))
+    for name in filter(_PART.fullmatch, archive.names):
+        root, hidden = archive.xml(name), []
+        _Reader(styles, hidden).read(root)
+        text = '\n'.join(_paragraphs(root, _W))
+        for _, words in hidden:
+            text = text.replace(words, HIDDEN + words, 1) if words in text else f'{text}\n{HIDDEN}{words}'
+        yield text
+    for line in _paragraphs(archive.xml('word/comments.xml'), _W):
+        yield COMMENT + line
+
+
+def _paragraphs(root, space):
+    """The text of each paragraph that has any."""
+    for paragraph in root.iter(space + 'p'):
+        if text := ''.join(' ' if part.tag != space + 't' else part.text or '' for part in paragraph.iter()
+                           if part.tag in (space + 't', space + 'tab', space + 'br')).strip():
+            yield text
+
+
+def _slides(archive):
+    for name in archive.like(r'ppt/slides/slide(\d+)\.xml'):
+        root = archive.xml(name)
+        mark = HIDDEN if root.get('show') in ('0', 'false') else ''
+        yield from (mark + line for line in _paragraphs(root, _A))
+    for name in archive.like(r'ppt/notesSlides/notesSlide(\d+)\.xml'):
+        yield from (NOTES + line for line in _paragraphs(archive.xml(name), _A))
+
+
+def _sheets(archive):
+    def words(element):
+        return ''.join(part.text or '' for part in element.iter(_S + 't'))
+    shared = [words(item) for item in archive.xml('xl/sharedStrings.xml').iter(_S + 'si')]
+    targets = {link.get('Id'): link.get('Target', '') for link in archive.xml('xl/_rels/workbook.xml.rels')}
+    for sheet in archive.xml('xl/workbook.xml').iter(_S + 'sheet'):
+        target = targets.get(sheet.get(_RELATION), '')
+        root = archive.xml(target[1:] if target.startswith('/') else 'xl/' + target)
+        secret = [range(int(column.get('min')), int(column.get('max')) + 1) for column in root.iter(_S + 'col')
+                  if column.get('hidden') in ('1', 'true')]
+        yield f'[{"SHEET" if sheet.get("state", "visible") == "visible" else "HIDDEN SHEET"} {sheet.get("name")}]'
+        for row in root.iter(_S + 'row'):
+            cells = []
+            for number, cell in enumerate(row.iter(_S + 'c'), 1):
+                value = cell.findtext(_S + 'v') or ''
+                text = shared[int(value)] if cell.get('t') == 's' and value else words(cell) or value
+                if letters := re.match('[A-Z]+', cell.get('r', '')):
+                    number = 0
+                    for letter in letters[0]:
+                        number = number * 26 + ord(letter) - 64
+                if text.strip():
+                    cells.append((HIDDEN if any(number in columns for columns in secret) else '') + text.strip())
+            if cells:
+                yield (HIDDEN if row.get('hidden') in ('1', 'true') else '') + ' | '.join(cells)
+    for name in archive.like(r'xl/comments/?(?:comment)?(\d*)\.xml'):
+        yield from (COMMENT + words(comment) for comment in archive.xml(name).iter(_S + 'comment'))
+
+
+def _open_document(archive):
+    """LibreOffice and other programs with the OpenDocument format."""
+    root = archive.xml('content.xml')
+
+    def name(element):
+        return element.tag.rpartition('}')[2] if isinstance(element.tag, str) else ''
+
+    def value(element, key):
+        return next((said for attribute, said in element.items() if attribute.rpartition('}')[2] == key), '')
+    unseen = {value(style, 'name') for style in root.iter() if name(style) == 'style' and any(
+        value(look, 'display') in ('none', 'false') for look in style)}
+
+    def hidden(element):
+        return (value(element, 'visibility') in ('collapse', 'filter') or value(element, 'style-name') in unseen or
+                name(element) in ('hidden-text', 'hidden-paragraph'))
+
+    def spoken(element, mark, aside):
+        """The words of a paragraph. Remarks in it have paragraphs of their own, and go to `aside`."""
+        yield element.text or value(element, 'string-value')
+        for child in element:
+            if name(child) == 'annotation':
+                aside += lines(child, COMMENT)
+            elif name(child) in ('tab', 's', 'line-break'):
+                yield ' '
+            else:
+                text = ''.join(spoken(child, mark, aside))
+                yield HIDDEN + text if text.strip() and not mark and hidden(child) else text
+            yield child.tail or ''
+
+    def lines(element, mark):
+        for child in element:
+            kind = name(child)
+            inside = COMMENT if kind == 'annotation' else NOTES if kind == 'notes' else mark or (HIDDEN if hidden(child) else '')
+            if kind in ('p', 'h'):
+                aside = []
+                text = ''.join(spoken(child, inside, aside)).strip()
+                yield from aside
+                if text:
+                    yield inside + text
+            else:
+                yield from lines(child, inside)
+    return lines(root, '')
+
+
+def _programs(data):
+    if data.startswith(b'\xd0\xcf\x11\xe0'):
+        return _visual_basic(data)
+    archive = _Archive(data)
+    found = []
+    for part in archive.names:
+        if part.lower().endswith('vbaproject.bin'):
+            found.append(_visual_basic(archive.read(part)))
+        elif _BASIC.fullmatch(part):
+            found.append(''.join(archive.xml(part).itertext()) if part.endswith('.xml') else archive.read(part).decode())
+    return '\n\n'.join(filter(None, map(str.strip, found)))
+
+
+def _visual_basic(data):
+    """The source of all modules in an OLE file. It starts with the same attribute in each of them."""
+    page, sources = 1252, []
+    for stream in _streams(data):
+        for start in re.finditer(rb'\x01..\x00Attribut', stream, re.S):
+            sources.append(unpacked(stream[start.start():]))
+        if stream[:1] == b'\1' and (said := re.search(rb'\x03\x00\x02\x00\x00\x00(..)', unpacked(stream), re.S)):
+            page = int.from_bytes(said[1], 'little')
+    lines = '\n'.join(source.decode(f'cp{page}', 'replace') for source in sources).splitlines()
+    return '\n'.join(line for line in lines if not line.startswith('Attribute VB_')).strip()
+
+
+def _streams(data):
+    """The streams of an OLE file, [MS-CFB]."""
+    shift, small = struct.unpack_from('<HH', data, 30)
+    if shift not in (9, 12) or small != 6:
+        raise ValueError('sectors')
+    size = 1 << shift
+    folder, _, least, tiny, _, more = struct.unpack_from('<IIIIII', data, 48)
+
+    def sector(number):
+        return data[(number + 1) * size:(number + 2) * size]
+
+    def numbers(content):
+        return struct.unpack(f'<{len(content) // 4}I', content[:len(content) // 4 * 4])
+
+    tables = list(struct.unpack_from('<109I', data, 76))
+    seen = set()
+    while more < 0xfffffffa and more not in seen:
+        seen.add(more)
+        *part, more = numbers(sector(more))
+        tables += part
+    table = numbers(b''.join(sector(number) for number in tables if number < 0xfffffffa))
+
+    def chain(number, table, read):
+        parts, seen = [], set()
+        while number < len(table) and number not in seen:
+            seen.add(number)
+            parts.append(read(number))
+            number = table[number]
+        return b''.join(parts)
+    folder = chain(folder, table, sector)
+    entries = [folder[start:start + 128] for start in range(0, len(folder) - 127, 128)]
+    tinies = numbers(chain(tiny, table, sector))
+    root = chain(struct.unpack_from('<I', entries[0], 116)[0], table, sector) if entries else b''
+    for entry in entries:
+        if entry[66] == 2:
+            start, length = struct.unpack_from('<II', entry, 116)
+            yield (chain(start, tinies, lambda number: root[number * 64:number * 64 + 64]) if length < least else
+                   chain(start, table, sector))[:length]
+
+
+def unpacked(data):
+    """The text of a compressed container, [MS-OVBA] 2.4.1. What follows it is ignored."""
+    done, at = bytearray(), 1
+    while at + 2 <= len(data) and len(done) < SOURCE:
+        header = int.from_bytes(data[at:at + 2], 'little')
+        if header >> 12 & 7 != 3:
+            break
+        chunk = data[at + 2:at + (header & 0xfff) + 3]
+        at += (header & 0xfff) + 3
+        if not header >> 15:
+            done += chunk
+            continue
+        start, here = len(done), 0
+        while here < len(chunk):
+            flags = chunk[here]
+            here += 1
+            for bit in range(8):
+                if here >= len(chunk):
+                    break
+                if not flags >> bit & 1:
+                    done.append(chunk[here])
+                    here += 1
+                    continue
+                token = int.from_bytes(chunk[here:here + 2], 'little')
+                here += 2
+                width = max((len(done) - start - 1).bit_length(), 4)
+                back = (token >> 16 - width) + 1
+                if back > len(done) - start:
+                    return bytes(done)  # damaged
+                for _ in range((token & 0xffff >> width) + 3):
+                    done.append(done[-back])
+    return bytes(done)
 
 
 def _on(element):

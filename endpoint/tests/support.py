@@ -3,6 +3,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import subprocess
 import textwrap
@@ -17,6 +18,40 @@ def isolated_env(home):
     if sys.platform == 'win32':
         return dict(os.environ, LOCALAPPDATA=str(home / 'state'), APPDATA=str(home / 'config'))
     return dict(os.environ, XDG_STATE_HOME=str(home / 'state'), XDG_CONFIG_HOME=str(home / 'config'))
+
+
+def make_ca(root, host):
+    """A temporary CA in ROOT and a server certificate for HOST and 127.0.0.1 signed by it, or None without the
+    openssl CLI. Returns the CA file a client trusts through SSL_CERT_FILE; server.pem and server.key sit beside it."""
+    # The PATH OpenSSL (the pixi environment's OpenSSL 3) comes first: macOS's /usr/bin/openssl is LibreSSL,
+    # which has no -addext. On Windows the PATH of the environment starts with an MSYS OpenSSL that rewrites /CN=
+    # arguments into file paths, so the native ones are named.
+    if sys.platform == 'win32':
+        candidates = [str(Path(os.environ[name]) / rest) for name, rest in
+                      (('CONDA_PREFIX', 'Library/bin/openssl.exe'), ('ProgramFiles', 'Git/mingw64/bin/openssl.exe'))
+                      if name in os.environ]
+    else:
+        candidates = [shutil.which('openssl'), shutil.which('openssl', path='/usr/bin:/bin')]
+    openssl = next((path for path in candidates if path and Path(path).is_file()), None)
+    if not openssl:
+        return None
+    env = dict(os.environ)
+    if sys.platform == 'win32' and not env.get('OPENSSL_CONF'):
+        # The conda Windows OpenSSL bakes an absolute default config path that does not exist on this guest.
+        env['OPENSSL_CONF'] = os.devnull
+
+    def run(*args):
+        subprocess.run([openssl, *args], cwd=root, check=True, capture_output=True, env=env)
+    run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2',
+        '-subj', '/CN=AgentProof Test CA', '-addext', 'basicConstraints=critical,CA:TRUE',
+        '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+    run('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=' + host)
+    (root / 'ext.cnf').write_text(f'subjectAltName=DNS:{host},IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n'
+                                  'keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n'
+                                  'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n')
+    run('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
+        '-out', 'server.pem', '-days', '2', '-extfile', 'ext.cnf')
+    return root / 'ca.pem'
 
 
 PYTHON = r'C:\Program Files\Python314\python.exe' if sys.platform == 'win32' else sys.executable

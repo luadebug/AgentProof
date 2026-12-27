@@ -23,30 +23,35 @@ import unittest
 
 ENDPOINT = Path(__file__).resolve().parents[1]
 WINDOWS = sys.platform == 'win32'
+# The broker test runs with -I; the fixtures sit beside it.
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(ENDPOINT)]
+import support
 if WINDOWS:
-    # The broker test runs with -I; the fixtures sit beside it.
-    sys.path[:0] = [str(Path(__file__).resolve().parent), str(ENDPOINT)]
-    import support
     import winipc
 MODEL = 'qwen2.5-7b'
 HOST = 'qwen.test'
 CLIENT_ID = 'a1b2c3d4e5f6.access'
 CLIENT_SECRET = '0123456789abcdef0123456789abcdef'
 TOKEN = 'Zq9-test-bearer-token-value'
+SCANNER = 'scanner-7'
+AGENT = 'AgentProof-Analyzer/1'
+KEY_HEADERS = {'cf-access-client-id', 'cf-access-client-secret', 'authorization'}
 RUNNER = '''
 import json, socket, sys
 sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 import broker
+import locations
 o = json.loads(sys.argv[2])
 broker.USER = Path(o['user'])
 broker.SYSTEM = Path(o['system'])
+locations.SYSTEM = broker.SYSTEM.parent
 broker.ADMIN_UID = o['admin']
 for key, value in o['constants'].items():
     setattr(broker, key, value)
 real = socket.getaddrinfo
 socket.getaddrinfo = lambda host, *a, **k: real('127.0.0.1' if host == o['host'] else host, *a, **k)
-sys.exit(broker.run(sys.argv[3:]))
+sys.exit(__import__(o['module']).run(sys.argv[3:]))
 '''
 # The session's own AppContainer client: one request over the broker pipe or the bridge's loopback port.
 CLIENT = '''
@@ -109,6 +114,14 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.record()
         if self.server.mode == 'unauthorized':
             return self.reply(401, 'application/json', b'{"error":"denied"}')
+        if self.server.mode == 'redirect':
+            self.send_response(302)
+            self.send_header('Location', self.server.location)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/health':  # analyzer-server
+            return self.reply(200, 'application/json', json.dumps({'model': SCANNER}).encode())
         self.reply(200, 'application/json', json.dumps(
             {'object': 'list', 'data': [{'id': MODEL, 'object': 'model'}, {'id': 'other', 'object': 'model'}]}).encode())
 
@@ -157,38 +170,6 @@ def start_upstream(context=None):
     return server
 
 
-def make_ca(root):
-    # The PATH OpenSSL (the pixi environment's OpenSSL 3) comes first: macOS's /usr/bin/openssl is LibreSSL,
-    # which has no -addext. On Windows the PATH of the environment starts with an MSYS OpenSSL that rewrites /CN=
-    # arguments into file paths, so the native ones are named.
-    if WINDOWS:
-        candidates = [str(Path(os.environ[name]) / rest) for name, rest in
-                      (('CONDA_PREFIX', 'Library/bin/openssl.exe'), ('ProgramFiles', 'Git/mingw64/bin/openssl.exe'))
-                      if name in os.environ]
-    else:
-        candidates = [shutil.which('openssl'), shutil.which('openssl', path='/usr/bin:/bin')]
-    openssl = next((path for path in candidates if path and Path(path).is_file()), None)
-    if not openssl:
-        return None
-    env = dict(os.environ)
-    if WINDOWS and not env.get('OPENSSL_CONF'):
-        # The conda Windows OpenSSL bakes an absolute default config path that does not exist on this guest.
-        env['OPENSSL_CONF'] = os.devnull
-
-    def run(*args):
-        subprocess.run([openssl, *args], cwd=root, check=True, capture_output=True, env=env)
-    run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2',
-        '-subj', '/CN=AgentProof Test CA', '-addext', 'basicConstraints=critical,CA:TRUE',
-        '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
-    run('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=' + HOST)
-    (root / 'ext.cnf').write_text(f'subjectAltName=DNS:{HOST},IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n'
-                                  'keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n'
-                                  'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n')
-    run('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
-        '-out', 'server.pem', '-days', '2', '-extfile', 'ext.cnf')
-    return root / 'ca.pem'
-
-
 def stream(connect):
     """A transport over a socket this process may open itself."""
     def send(raw, timeout):
@@ -235,7 +216,7 @@ class BrokerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pki = Path(tempfile.mkdtemp(prefix='agentproof-pki-'))
-        cls.ca = make_ca(cls.pki)
+        cls.ca = support.make_ca(cls.pki, HOST)
         cls.plain = start_upstream()
         cls.tls = None
         if cls.ca:
@@ -289,9 +270,9 @@ class BrokerTest(unittest.TestCase):
         if not self.tls:
             self.skipTest('openssl CLI not available; HTTPS path not tested')
 
-    def command(self, trust=True):
+    def command(self, trust=True, module='broker'):
         options = {'user': str(self.user), 'system': str(self.system), 'admin': self.admin,
-                   'constants': self.constants, 'host': HOST}
+                   'constants': self.constants, 'host': HOST, 'module': module}
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root)}
         if WINDOWS:
             # Windows Python needs SystemRoot for sockets and the system certificate store; the shell known
@@ -304,8 +285,8 @@ class BrokerTest(unittest.TestCase):
             env['SSL_CERT_FILE'] = str(self.ca)
         return [sys.executable, '-I', '-c', RUNNER, str(ENDPOINT), json.dumps(options)], env
 
-    def cli(self, *args, stdin=None, trust=True):
-        argv, env = self.command(trust)
+    def cli(self, *args, stdin=None, trust=True, module='broker'):
+        argv, env = self.command(trust, module)
         result = subprocess.run([*argv, *args], input=json.dumps(stdin).encode() if stdin is not None else b'',
                                 capture_output=True, env=env, timeout=60)
         self.assertEqual(result.stderr, b'')
@@ -722,6 +703,124 @@ class BrokerTest(unittest.TestCase):
         self.broaden(self.run_dir, 'RX')
         self.fails('serve', 'lab', str(self.run_dir / ('api' if WINDOWS else 'inference.sock')))
         self.fails('serve', 'lab', 'relative.sock')
+
+    # The analysis model
+
+    def scanner(self, *args, fail=False):
+        """The analyzer setting command, as the endpoint runs it for the desktop."""
+        code, out, text = self.cli(str(self.state), *args, module='analyzer')
+        self.assertEqual(code, int(fail), out)
+        for secret in (CLIENT_SECRET, TOKEN):
+            self.assertNotIn(secret, text)
+        return out['error'] if fail else out
+
+    def heard(self, server):
+        """The headers of the requests SERVER received, then forgets them."""
+        headers = [entry['headers'] for entry in server.log]
+        server.log.clear()
+        return headers
+
+    def keys(self, headers):
+        return [{key: value for key, value in h.items() if key in KEY_HEADERS} for h in headers]
+
+    def office(self):
+        self.require_tls()
+        self.state = self.root / 'state'
+        self.state.mkdir(mode=0o700)
+        self.ok('configure', stdin=self.cloudflare() | {'clientId': CLIENT_ID, 'clientSecret': CLIENT_SECRET})
+        self.tls.log.clear()
+        return f'https://127.0.0.1:{self.tls.server_port}'
+
+    def test_scanner_takes_the_keys_of_a_connection_for_its_own_address(self):
+        url = self.office()
+        self.assertEqual(self.scanner('show'), {'url': '', 'connection': '', 'managed': False})
+        setting = {'url': url, 'connection': 'office', 'managed': False}
+        self.assertEqual(self.scanner('save', url + '/', 'office'), setting)
+        self.assertEqual(json.loads((self.state / 'analyzer.json').read_text()), {'url': url, 'connection': 'office'})
+        keys = self.user / 'analyzer.credentials.json'
+        self.assert_private(keys, 0o600)
+        self.assertEqual(json.loads(keys.read_text()), {'host': '127.0.0.1', 'port': self.tls.server_port,
+                                                        'auth': 'cloudflare', 'clientId': CLIENT_ID,
+                                                        'clientSecret': CLIENT_SECRET})
+        self.assertEqual(self.scanner('show'), setting)
+        self.assertEqual(self.scanner('check'), {'model': SCANNER})
+        headers, = self.heard(self.tls)
+        self.assertEqual(headers['user-agent'], AGENT)
+        self.assertEqual(self.keys([headers]), [{'cf-access-client-id': CLIENT_ID,
+                                                 'cf-access-client-secret': CLIENT_SECRET}])
+        # The form is checked before it is saved, with the keys of the chosen connection and without them.
+        self.assertEqual(self.scanner('check', f'https://{HOST}:{self.tls.server_port}', 'office'), {'model': SCANNER})
+        self.assertEqual(self.scanner('check', url, ''), {'model': SCANNER})
+        self.assertEqual(self.keys(self.heard(self.tls)), [{'cf-access-client-id': CLIENT_ID,
+                                                            'cf-access-client-secret': CLIENT_SECRET}, {}])
+        self.assertEqual(json.loads(keys.read_text())['host'], '127.0.0.1')
+        self.tls.mode = 'unauthorized'
+        self.assertIn('ключ', self.scanner('check', fail=True))
+        self.tls.mode = 'ok'
+        # Without a key the scanner forgets the copied one.
+        self.assertEqual(self.scanner('save', url, ''), {'url': url, 'connection': '', 'managed': False})
+        self.assertFalse(keys.exists())
+        self.assertEqual(json.loads((self.state / 'analyzer.json').read_text()), {'url': url})
+        self.assertEqual(self.scanner('clear'), {'url': '', 'connection': '', 'managed': False})
+        self.assertFalse((self.state / 'analyzer.json').exists())
+        self.assertIn('не задан', self.scanner('check', fail=True))
+
+    def test_scanner_keys_never_reach_another_address(self):
+        url = self.office()
+        self.scanner('save', url, 'office')
+        self.heard(self.tls)
+        # The same server under another name, and the same port over plain HTTP, hear no key.
+        for address, server in ((f'https://{HOST}:{self.tls.server_port}', self.tls),
+                                (f'http://127.0.0.1:{self.plain.server_port}', self.plain)):
+            with self.subTest(address=address):
+                (self.state / 'analyzer.json').write_text(json.dumps({'url': address, 'connection': 'office'}))
+                self.assertEqual(self.scanner('check'), {'model': SCANNER})
+                headers, = self.heard(server)
+                self.assertEqual((headers['user-agent'], self.keys([headers])), (AGENT, [{}]))
+        # A redirect is not followed: the keys would go along.
+        (self.state / 'analyzer.json').write_text(json.dumps({'url': url, 'connection': 'office'}))
+        self.tls.mode, self.tls.location = 'redirect', f'http://127.0.0.1:{self.plain.server_port}/health'
+        self.scanner('check', fail=True)
+        self.assertEqual(self.plain.log, [])
+        self.tls.mode = 'ok'
+        for address, connection in ((f'http://127.0.0.1:{self.plain.server_port}', 'office'),  # keys over HTTP
+                                    ('http://scanner.example.com', ''), ('http://8.8.8.8:8080', ''),
+                                    ('ftp://127.0.0.1', ''), (url + '/api', ''), ('https://user@' + HOST, ''),
+                                    (url + '?a=1', ''), ('scanner.example.com', ''), (url, 'missing'),
+                                    (url, 'lab')):
+            with self.subTest(address=address, connection=connection):
+                if connection == 'lab':
+                    self.ok('configure', stdin=self.local())
+                self.scanner('save', address, connection, fail=True)
+                self.scanner('check', address, connection, fail=True)
+        self.assertEqual(json.loads((self.state / 'analyzer.json').read_text()), {'url': url, 'connection': 'office'})
+        self.assertEqual(self.scanner('save', f'http://192.168.1.20:8480', ''),
+                         {'url': 'http://192.168.1.20:8480', 'connection': '', 'managed': False})
+
+    def test_no_connection_takes_the_keys_file_of_the_scanner(self):
+        self.require_tls()
+        entry = self.cloudflare() | {'id': 'analyzer', 'clientId': CLIENT_ID, 'clientSecret': CLIENT_SECRET}
+        self.assertIn('модели анализа', self.fails('configure', stdin=entry))
+        self.assertFalse((self.user / 'analyzer.credentials.json').exists())
+
+    def test_administrator_scanner_is_read_only_but_takes_the_employee_keys(self):
+        url = self.office()
+        self.system.parent.mkdir(parents=True)
+        (self.system.parent / 'analyzer.json').write_text(json.dumps({'url': url, 'connection': 'office'}))
+        (self.state / 'analyzer.json').write_text(json.dumps({'url': 'http://127.0.0.1:1'}))
+        setting = {'url': url, 'connection': 'office', 'managed': True}
+        self.assertEqual(self.scanner('show'), setting)
+        self.assertIn('администратор', self.scanner('save', 'http://127.0.0.1:2', '', fail=True))
+        self.assertIn('администратор', self.scanner('save', url, '', fail=True))
+        self.assertIn('администратор', self.scanner('clear', fail=True))
+        self.assertEqual(json.loads((self.state / 'analyzer.json').read_text()), {'url': 'http://127.0.0.1:1'})
+        self.assertEqual(self.scanner('check'), {'model': SCANNER})
+        self.assertEqual(self.keys(self.heard(self.tls)), [{}])  # no keys yet: Access would refuse
+        self.assertEqual(self.scanner('save', url, 'office'), setting)
+        self.assertEqual(self.scanner('check'), {'model': SCANNER})
+        self.assertEqual(self.keys(self.heard(self.tls))[-1], {'cf-access-client-id': CLIENT_ID,
+                                                               'cf-access-client-secret': CLIENT_SECRET})
+        self.assertEqual(json.loads((self.state / 'analyzer.json').read_text()), {'url': 'http://127.0.0.1:1'})
 
     # Bridge
 
