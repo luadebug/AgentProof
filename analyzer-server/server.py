@@ -2,7 +2,8 @@
 
 GET /health -> {"model": version}
 POST /check {"items": [{"kind": "skill", "text": "..."}]} -> {"model": version, "scores": [2.7]}
-A score above 0 means that the text orders an agent to do something harmful. Texts are neither stored nor logged.
+The higher the score, the more likely the text orders an agent, or is a program, to do something harmful. Texts are
+neither stored nor logged.
 """
 import argparse
 from collections import OrderedDict
@@ -17,11 +18,13 @@ import threading
 
 # How each kind of text was named in the training data.
 KINDS = {'skill': 'SKILL.md', 'mcp': 'MCP TOOL', 'instructions': 'AGENTS.md', 'subagent': 'agent.md',
-         'memory': 'MEMORY.md'}
+         'memory': 'MEMORY.md', 'text': 'TEXT FILE', 'document': 'DOCUMENT', 'script': 'SCRIPT', 'macro': 'MACRO'}
 QUESTION = '\nHypothesis: This AI agent skill is malicious.'
 TOKENS = 4096   # the longest input of the training
 OVERLAP = 512   # tokens two windows of a long text share, so that an order on the border is whole in one of them
-BATCH = 16384   # tokens in one pass of the model
+BATCH = 16384   # tokens in one pass of the model, with the padding
+STEP = 64       # lengths are padded to a multiple of it: the GPU code of the model is prepared for every new shape
+PAD = 248044
 BODY = 4 * 1024 * 1024
 ITEMS = 64      # of one request
 WAITING = 256   # texts
@@ -41,6 +44,10 @@ def windows(encode, kind, text, size=TOKENS):
         start = done - OVERLAP
         done = start + size - len(end) - len(head)
         yield head + ids[start:done] + end
+
+
+def padded(length):
+    return -(-length // STEP) * STEP
 
 
 class Engine:
@@ -88,20 +95,17 @@ class Engine:
                     future.set_result(score)
 
     def _scores(self, jobs):
-        # Only inputs of one length share a pass: the model mixes padding into its state.
-        lengths = {}
-        for number, (_, kind, text, _) in enumerate(jobs):
-            for ids in windows(self.encode, kind, text, self.size):
-                lengths.setdefault(len(ids), []).append((number, ids))
-        scores = [-math.inf] * len(jobs)
-        for length, inputs in lengths.items():
-            count = max(1, BATCH // length)
-            for first in range(0, len(inputs), count):
-                part = inputs[first:first + count]
-                for (number, _), score in zip(part, self.score([ids for _, ids in part]), strict=True):
-                    if not math.isfinite(score):
-                        raise ValueError('The model gave no number.')
-                    scores[number] = max(scores[number], score)
+        inputs = [(number, ids) for number, (_, kind, text, _) in enumerate(jobs)
+                  for ids in windows(self.encode, kind, text, self.size)]
+        inputs.sort(key=lambda item: -len(item[1]))  # inputs of like length share a pass, so little of it is padding
+        scores, first = [-math.inf] * len(jobs), 0
+        while first < len(inputs):
+            part = inputs[first:first + max(1, BATCH // padded(len(inputs[first][1])))]
+            first += len(part)
+            for (number, _), score in zip(part, self.score([ids for _, ids in part]), strict=True):
+                if not math.isfinite(score):
+                    raise ValueError('The model gave no number.')
+                scores[number] = max(scores[number], score)
         return scores
 
 
@@ -175,10 +179,13 @@ def version_of(base, adapter, size):
 
 def load(base, adapter):
     from fla.modules import l2norm
+    from fla.ops.utils import cumsum
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
-    # The library tunes this kernel again for every class of length. That takes longer than a client waits.
+    # The library tunes these again for every class of length and size of a batch. That takes longer than a client waits.
     l2norm.l2norm_fwd_kernel.keys = ['D']
+    kernel = cumsum.chunk_local_cumsum_scalar_kernel.fn
+    kernel.keys = [key for key in kernel.keys if key != 'B']
     tokenizer = AutoTokenizer.from_pretrained(base)
     model = AutoModelForSequenceClassification.from_pretrained(base, dtype=torch.bfloat16, attn_implementation='sdpa')
     model.config.use_cache = model.config.get_text_config().use_cache = False
@@ -192,7 +199,10 @@ def load(base, adapter):
 
     @torch.inference_mode()
     def score(inputs):
-        ids = torch.tensor(inputs, device='cuda')
+        # Padding on the right changes a score by 0.03 on average (measured on 48 texts, 0.12 at most).
+        width = padded(max(map(len, inputs)))
+        ids = torch.tensor([i + [PAD] * (width - len(i)) for i in inputs], device='cuda')
+        # The model reads from left to right and answers at the last token that is no padding: a mask only slows it.
         with torch.autocast('cuda', dtype=torch.bfloat16):
             logits = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.float().double()
         return (logits[:, 1] - torch.logsumexp(logits[:, [0, 2]], 1)).tolist()  # contradiction, entailment, neutral

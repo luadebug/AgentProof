@@ -74,12 +74,12 @@ class Http(unittest.TestCase):
         self.assertEqual(self.check(('skill', 'x!'), ('mcp', long), ('memory', 'x')),
                          (200, {'model': 'stub-1', 'scores': [1.0, 3.0, 0.0]}))
 
-    def test_a_pass_holds_inputs_of_one_length_and_no_more_than_the_limit(self):
-        self.check(('skill', 'a' * 40000), ('skill', 'bb'), ('skill', 'cc'), ('skill', 'ddd'))
+    def test_texts_share_a_pass_which_holds_no_more_than_the_limit_with_the_padding(self):
+        self.check(('skill', 'a' * 40000), ('script', 'bb'), ('macro', 'cc'), ('text', 'dddd'), ('document', 'e'))
         for lengths in self.passes:
-            self.assertEqual(len(set(lengths)), 1)
-            self.assertLessEqual(sum(lengths), server.BATCH)
-        self.assertIn(2, map(len, self.passes))
+            self.assertLessEqual(server.padded(max(lengths)) * len(lengths), server.BATCH)
+        self.assertEqual(sum(map(len, self.passes)), len(list(server.windows(encode, 'skill', 'a' * 40000, SIZE))) + 4)
+        self.assertGreater(len(set(self.passes[-1])), 1)
 
     def test_a_known_text_is_not_scored_again_and_the_kind_matters(self):
         self.check(('skill', 'x'))
