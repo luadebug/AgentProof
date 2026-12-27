@@ -223,6 +223,10 @@ class Decisions:
         return [json.loads(item) for item, in self.db.execute('SELECT item FROM items ORDER BY rowid DESC')]
 
     def listing(self):
+        # A deleted project threatens nobody; if it comes back, its next launch checks it again.
+        for root, in self.db.execute("SELECT DISTINCT root FROM scans WHERE scope='project'").fetchall():
+            if not Path(root).is_dir():
+                self.db.execute("DELETE FROM scans WHERE scope='project' AND root=?", (root,))
         found = [json.loads(hit) for hit, in self.db.execute('SELECT finding FROM scans ORDER BY rowid DESC')]
         baseline = [json.loads(hit) for hit, in self.db.execute("SELECT finding FROM decisions WHERE action='baseline'")]
         return {'findings': found, 'quarantine': self.items(), 'baseline': baseline}
