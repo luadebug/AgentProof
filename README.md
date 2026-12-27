@@ -521,7 +521,9 @@ then appears under **Угрозы** > **Карантин**, where **Восста
 
 The same check runs before a real agent starts. Here a fresh project has a `.mcp.json` that pipes a
 download into a shell. **Открыть терминал** stops before omp starts, and **Отменить запуск** leaves no
-session behind. The recording uses `"danger": "admin"`, so the approval goes to the administrator:
+session behind. The Linux recording opens **Разрешить под мою ответственность…**, which explains the risk
+again, and answers **Не разрешать**. The Windows and macOS recordings use `"danger": "admin"`, so the
+approval goes to the administrator:
 
 ![a real omp launch is blocked by a malicious .mcp.json](docs/media/12-agent-launch-blocked.gif)
 

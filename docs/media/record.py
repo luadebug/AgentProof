@@ -960,7 +960,7 @@ def s07_selective_approval(r):
     r.answered()
     time.sleep(2)
     review(r)
-    r.click(239, 349, pause=1.5)        # src/calc.py, the first row of the expanded edit group
+    r.click(250, 383, pause=1.5)        # the check box of src/calc.py in the change tree
     press(r, 839, 922, 'Применить выбранные', pause=2.5)
     press(r, 843, 922, 'Перенести в оригинал', pause=1)
     r.session({'applied'}, 60, fast=False)
@@ -1127,7 +1127,9 @@ def s12_agent_launch_blocked(r):
     dialog = r.dialog()
     time.sleep(4)
     y, buttons = r.wait(lambda: r.buttons(22, 100, dialog), 30, what='the finding buttons')
-    r.click(buttons[-1][1] + 70, y, window=dialog, pause=4)  # Запросить разрешение, the link after the buttons
+    r.click(buttons[-1][1] + 70, y, window=dialog, pause=4)  # Разрешить под мою ответственность…, the link
+    size = dialog.get_geometry()
+    r.click(size.width - 75, size.height - 30, window=dialog, pause=2)  # Не разрешать
     r.click(510, footer(dialog), window=dialog, pause=1.5)  # Отменить запуск
     if r.sessions():
         raise SystemExit('The blocked launch started a session')
