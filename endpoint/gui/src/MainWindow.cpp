@@ -738,6 +738,15 @@ private:
             alert = nullptr;
             configOpen = false;
             configBody = configFooter = nullptr;
+            // The settings test was cancelled: its threats are gone with its project.
+            if (!demoProject.empty() && retryLaunch == configDemoCommand(demoProject)) {
+                retryLaunch.clear();
+                std::erase_if(findings.get_ref<Json::array_t&>(), [this](const Json& f) {
+                    return f.at("scope") == "project" && f.at("root") == configRoot;
+                });
+                removeDemo();
+                dirty = navDirty = true;
+            }
         }
         pollConfigs();
         if (review.untouched && page == Page::session && !operation.valid()) compareFirst();
@@ -1639,9 +1648,10 @@ void Window::renderConfigs() {
     auto footer = row({label(ru::configActions + ru::count(pendingConfigs.size()), 13_dp), space(), close});
     if (launch) {
         auto run = button(ru::continueLaunch, [this] {
+            const auto command = std::exchange(retryLaunch, {});
             alert->close();
-            if (retryLaunch.front() == "start") sessionCommand(retryLaunch);
-            else terminalCommand(retryLaunch);
+            if (command.front() == "start") sessionCommand(command);
+            else terminalCommand(command);
         }, Tone::primary);
         run->setEnabled(pendingConfigs.empty());
         footer->addView(run);
@@ -2618,7 +2628,12 @@ void Window::compare(std::size_t change) {
                 doc.at("changes").at(change)["previewed"] = true;
         }
         if (result.value("document", false))
-            for (const char* side : {"before", "after"}) result[side] = ru::documentText(field(result, side));
+            for (const char* side : {"before", "after"}) {
+                auto words = ru::documentText(field(result, side));
+                // The words of a document do not end with a line break; without one, adding a line also changes the line above.
+                if (!words.empty() && !words.ends_with('\n')) words += '\n';
+                result[side] = std::move(words);
+            }
         review.opened = change;
         review.previewPage = 0;
         review.preview = std::move(result);

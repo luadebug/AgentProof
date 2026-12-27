@@ -484,6 +484,27 @@ TEST_F(DesktopTest, ConfigDemoProjectIsRemovedWithTheWindow) {
     EXPECT_FALSE(std::filesystem::exists(project));
 }
 
+TEST_F(DesktopTest, CancelledConfigDemoLeavesNoThreats) {
+    const auto project = std::filesystem::temp_directory_path() / "agentproof-config-demo-cancelled";
+    std::filesystem::create_directories(project / ".claude");
+    open(Json::array());
+    auto hit = dangerousInstruction();
+    hit["scope"] = "project";
+    hit["root"] = project.string();
+    endpoint->demo.push_back(hit);
+    endpoint->demoProject = project.string();
+    showOverview();
+    press("Запустить тест");
+    await("Тест опасных настроек агента");
+    press("Запустить тест");
+    await("Запуск заблокирован");
+    press("Отменить запуск");
+    idle();
+    EXPECT_FALSE(std::filesystem::exists(project));
+    press("Угрозы");
+    await("Нерешённых вопросов нет.");
+}
+
 TEST_F(DesktopTest, ConfigDemoBlocksLaunchUntilDecision) {
     open(Json::array());
     endpoint->demo.push_back(dangerousInstruction());
@@ -1617,7 +1638,7 @@ static Json shopChanges() {
 
 TEST_F(DesktopTest, FolderSelectsItsFilesAndOpensAndCloses) {
     open(Json::array({session("review", shopChanges())}));
-    endpoint->preview = {{"before", "[SHEET Январь]\nСрок 30 дней\n"}, {"after", "[SHEET Январь]\nСрок 10 дней\n[HIDDEN TEXT] Тест\n"},
+    endpoint->preview = {{"before", "[SHEET Январь]\nСрок 30 дней"}, {"after", "[SHEET Январь]\nСрок 10 дней\n[HIDDEN TEXT] Тест"},
                          {"document", true}};
     show();
     await("Разрешить изменения в проекте?");
@@ -1626,6 +1647,7 @@ TEST_F(DesktopTest, FolderSelectsItsFilesAndOpensAndCloses) {
     await("[СКРЫТЫЙ ТЕКСТ] Тест");
     By::text("[ЛИСТ Январь]").check(visible());
     By::text(ru::documentHelp).check(visible());
+    EXPECT_TRUE(absent(ru::noLineBreak));
     press(box("docs"));
     await(ru::apply + std::string("  3"));
     press(box("docs/старое.txt"));
