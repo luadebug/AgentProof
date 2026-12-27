@@ -425,7 +425,10 @@ inline constexpr char proposed[] = "Изменения в копии: ";
 inline constexpr char committed[] = "Перенесено в оригинал: ";
 inline constexpr char pending[] = "Не перенесено: ";
 inline constexpr char unknownPath[] = "Результат неизвестен: ";
-inline constexpr char related[] = "Для новой папки отметьте саму папку и нужные файлы. При удалении папки отметьте всё её содержимое.";
+inline constexpr char declined[] = "Отклонено и не перенесено: ";
+inline constexpr char treeHelp[] = "Отметьте, что перенести в оригинал. Нажмите на файл, чтобы сравнить его с оригиналом.";
+inline constexpr char pickChange[] = "Выберите файл слева: здесь появится его текст до и после работы агента.";
+inline constexpr char documentHelp[] = "Показан только текст документа. Оформление и картинки не сравниваются.";
 inline constexpr char fileGoes[] = "Файл будет удалён";
 inline constexpr char fileComes[] = "Файл будет создан";
 inline constexpr char folderGoes[] = "Папка будет удалена";
@@ -445,11 +448,7 @@ inline constexpr char employee[] = "Сотрудник: UID ";
 inline constexpr char uncertain[] = "Перенос не завершён. Проверьте оригиналы и журнал. Ниже указаны только подтверждённые изменения.";
 inline constexpr char details[] = "Подробности: ";
 inline constexpr char hostFix[] = "Как исправить (нужны права администратора): ";
-inline constexpr char dirs[] = "Папки: ";
-inline constexpr char files[] = "Файлы: ";
-inline constexpr char compare[] = "Сравнить";
-inline constexpr char absent[] = "Нет файла";
-inline constexpr char directory[] = "Папка";
+inline constexpr char absent[] = "нет файла";
 inline constexpr char bytes[] = " Б";
 inline constexpr char reject[] = "Отклонить всё";
 inline constexpr char apply[] = "Применить выбранные";
@@ -457,8 +456,6 @@ inline constexpr char confirm[] = "Подтвердить решение";
 inline constexpr char confirmApply[] = "Перенести в оригинал";
 inline constexpr char confirmReject[] = "Отклонить все изменения? Исходные файлы не изменятся.";
 inline constexpr char rest[] = "Остальные изменения будут отклонены: ";
-inline constexpr char collapse[] = "Свернуть";
-inline constexpr char expand[] = "Показать";
 inline constexpr char noEvents[] = "В журнале пока нет событий.";
 inline constexpr char wholeProject[] = "Весь проект";
 inline constexpr char colTime[] = "ВРЕМЯ";
@@ -521,13 +518,27 @@ inline std::string state(std::string_view code) {
     return unknown + std::string(code);
 }
 
-inline std::string kind(std::string_view code) {
-    if (code == "delete") return "Удаление";
-    if (code == "edit") return "Правка";
-    if (code == "add") return "Создание";
-    if (code == "truncate") return "Очистка файла";
-    if (code == "replace") return "Замена";
+// What happened to a file or a folder. Empty for a kind that was not kept.
+inline std::string changed(std::string_view code, bool folder) {
+    if (code == "delete") return folder ? "удалена" : "удалён";
+    if (code == "edit") return folder ? "изменена" : "изменён";
+    if (code == "add") return folder ? "новая" : "новый";
+    if (code == "truncate") return "очищен";
+    if (code == "replace") return folder ? "заменена" : "заменён";
     return std::string(code);
+}
+
+inline std::string tally(std::string_view code) {
+    if (code == "delete") return "Удалено: ";
+    if (code == "edit") return "Изменено: ";
+    if (code == "add") return "Новых: ";
+    if (code == "truncate") return "Очищено: ";
+    if (code == "replace") return "Заменено: ";
+    return std::string(code) + ": ";
+}
+
+inline std::string chosen(std::size_t selected, std::size_t all) {
+    return "отмечено " + count(selected) + " из " + count(all);
 }
 
 inline std::string rule(std::string_view code) {
@@ -624,7 +635,11 @@ inline std::string event(std::string_view code) {
     if (code == "expired") return "Данные удалены по сроку хранения";
     if (code == "withheld") return "Скрыто от агента";
     if (code == "restored") return "Восстановлено в копии";
-    return kind(code);
+    if (code == "edit") return "Правка";
+    if (code == "add") return "Создание";
+    if (code == "truncate") return "Очистка файла";
+    if (code == "replace") return "Замена";
+    return std::string(code);
 }
 
 // The text between PREFIX and SUFFIX, when TEXT has both.
@@ -714,6 +729,18 @@ inline std::string preview(std::string_view text) {
     if (auto size = between(text, "[large file: ", " bytes]")) return "Большой файл, размер в байтах: " + *size;
     if (auto size = between(text, "[binary file: ", " bytes]")) return "Двоичный файл, размер в байтах: " + *size;
     return std::string(text);
+}
+
+// The endpoint marks the parts of a document that a person does not see on the page.
+inline std::string documentText(std::string text) {
+    constexpr std::pair<std::string_view, std::string_view> marks[] = {
+        {"[HIDDEN TEXT]", "[СКРЫТЫЙ ТЕКСТ]"}, {"[COMMENT]", "[ПРИМЕЧАНИЕ]"}, {"[NOTES]", "[ЗАМЕТКИ ДОКЛАДЧИКА]"},
+        {"[HIDDEN SHEET ", "[СКРЫТЫЙ ЛИСТ "}, {"[SHEET ", "[ЛИСТ "}, {"[MACRO]", "[МАКРОС]"},
+    };
+    for (const auto& [mark, russian] : marks)
+        for (auto at = text.find(mark); at != std::string::npos; at = text.find(mark, at + russian.size()))
+            text.replace(at, mark.size(), russian);
+    return text;
 }
 
 // The endpoint writes English session messages; known ones have a complete Russian sentence.

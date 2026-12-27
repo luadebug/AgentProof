@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -233,6 +234,15 @@ int detached(const fs::path& home, const fs::path& dir) {
     }
 }
 
+// Documents whose text document_scan.py reads.
+bool office(std::string_view path) {
+    constexpr std::string_view suffixes[] = {".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"};
+    return std::any_of(std::begin(suffixes), std::end(suffixes), [path](std::string_view suffix) {
+        return path.size() > suffix.size() && std::equal(suffix.rbegin(), suffix.rend(), path.rbegin(),
+            [](char a, unsigned char b) { return a == std::tolower(b); });
+    });
+}
+
 json review(const fs::path& dir, const Args& args) {
     require(load(dir / "session.json").at("state") == "review", "No review available");
     Lock session(dir / "lock", true);
@@ -258,6 +268,15 @@ json review(const fs::path& dir, const Args& args) {
         require(args.size() == 3, "Expected one change path");
         const auto& change = find_item(args[2]);
         auto result = tree::preview(root, dir / "staged", args[2]);
+        if (change.at("type") == "file" && office(args[2])) {
+            // Nobody can compare the bytes of a document, so its words are compared.
+            const auto words = agent::helper("document_scan.py", {root.string(), (dir / "staged").string(), args[2]});
+            for (const char* side : {"before", "after"}) {
+                if (words.at(side).is_null()) continue;
+                result[side] = words.at(side);
+                result["document"] = true;
+            }
+        }
         if (change.value("control", false)) {
             const auto seal = sealed();
             require(tree::snapshot(root, {}) == seal.at("original") &&
@@ -340,6 +359,15 @@ json review(const fs::path& dir, const Args& args) {
         }
     }
     // Retain the outcome and affected paths, not a second full tree of discarded changes.
+    if (const auto& committed = doc["committed"]; !committed.empty()) {
+        const std::set<string> done(committed.begin(), committed.end());
+        auto applied = json::array();
+        for (const auto& item : changes)
+            if (done.contains(item.at("path").get_ref<const string&>()))
+                applied.push_back({{"path", item.at("path")}, {"kind", item.at("kind")}, {"type", item.at("type")}});
+        doc["declined"] = changes.size() - selected.size();
+        doc["applied"] = std::move(applied);
+    }
     changes.clear();
     doc.erase("previews");
     event(doc, "session", doc["state"].get<string>(), "", true);

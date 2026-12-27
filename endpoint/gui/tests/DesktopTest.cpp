@@ -2,6 +2,7 @@
 #include "diff.hpp"
 #include "journal.hpp"
 #include "ru.hpp"
+#include "tree.hpp"
 
 #include <AUI/Thread/AThread.h>
 #include <AUI/UITest.h>
@@ -177,7 +178,7 @@ public:
     Json added = Json::array();
     Json contents;
     Json events = Json::array();
-    Json preview;
+    Json preview = {{"before", ""}, {"after", ""}};
     Json storage = {{"folder", "/home/user/.local/state/agentproof"}, {"available", true},
                     {"default", "/home/user/.local/state/agentproof"}, {"earlier", Json::array()},
                     {"space", {{"size_mib", 4096}, {"largest_mib", nullptr}, {"free_mib", 51200}}}};
@@ -255,6 +256,12 @@ protected:
         press(*views.begin());
     }
 
+    // The box of a file or a folder in the tree of changes.
+    static _<ACheckBox> box(const std::string& path) {
+        uitest::frame();
+        return _cast<ACheckBox>(By::name(AString("#tick:" + path)).one());
+    }
+
     static void press(const _<AView>& view) {
         reveal(view);
         By::value(view).perform(click());
@@ -311,6 +318,60 @@ TEST(RuleTextTest, EveryRuleIsExplainedInItsOwnWords) {
         EXPECT_NE(ru::cause(rule), ru::cause("UNKNOWN")) << rule;
         EXPECT_NE(ru::consequence(rule, "skill", "release"), ru::consequence("UNKNOWN", "skill", "release")) << rule;
     }
+}
+
+static std::string drawn(const tree::Rows& rows) {
+    std::string result;
+    for (const auto& row : rows) result += std::string(row.depth, ' ') + row.name + (row.folder ? "/" : "") + "\n";
+    return result;
+}
+
+TEST(ChangeTreeTest, FoldersComeFirstAndHoldTheirFiles) {
+    const std::vector<tree::Change> changes = {{"a.txt", "edit"}, {"src/b/c.txt", "add"}, {"src/z.txt", "delete"},
+                                               {"src-old", "delete", true}};
+    const auto rows = tree::rows("shop", changes);
+    EXPECT_EQ(drawn(rows), "shop/\n src/\n  b/\n   c.txt\n  z.txt\n src-old/\n a.txt\n");
+    EXPECT_EQ(rows[0].end, rows.size());
+    EXPECT_EQ(rows[1].end, 5u);
+    EXPECT_EQ(rows[1].change, tree::none);
+    EXPECT_EQ(rows[3].path, "src/b/c.txt");
+    EXPECT_EQ(rows[3].change, 1u);
+}
+
+// The endpoint takes a new file only with its new folders, and a deleted folder only with all it held.
+TEST(ChangeTreeTest, SelectionIsAlwaysOneTheEndpointAccepts) {
+    const std::vector<tree::Change> changes = {
+        {"new", "add", true}, {"new/in", "add", true}, {"new/in/a", "add"}, {"new/b", "add"},
+        {"old", "delete", true}, {"old/c", "delete"}, {"old/d", "delete"}};
+    const auto rows = tree::rows("shop", changes);
+    const auto at = [&](std::string_view path) {
+        return std::size_t(std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.path == path; }) - rows.begin());
+    };
+    std::set<std::string> selected;
+    const auto select = [&](std::string_view path, bool on) { tree::select(rows, changes, at(path), on, selected); };
+    using Paths = std::set<std::string>;
+    select("new/in/a", true);
+    EXPECT_EQ(selected, (Paths{"new", "new/in", "new/in/a"}));
+    select("new/in/a", false);
+    EXPECT_EQ(selected, (Paths{"new", "new/in"})) << "an empty new folder is a change of its own";
+    select("new", false);
+    EXPECT_TRUE(selected.empty());
+    select("old", true);
+    EXPECT_EQ(selected, (Paths{"old", "old/c", "old/d"}));
+    select("old/c", false);
+    EXPECT_EQ(selected, (Paths{"old/d"}));
+    select("", true);
+    EXPECT_EQ(selected.size(), changes.size());
+    EXPECT_EQ(tree::tally(rows, changes, 0, selected).open, changes.size());
+}
+
+TEST(ChangeTreeTest, FolderLeavesOutWhatTheEmployeeMayNotAllow) {
+    const std::vector<tree::Change> changes = {{"new", "add", true, false}, {"new/a", "add"}, {"old", "delete", true},
+                                               {"old/b", "delete"}, {"old/key", "delete", false, false}};
+    const auto rows = tree::rows("shop", changes);
+    std::set<std::string> selected;
+    tree::select(rows, changes, 0, true, selected);
+    EXPECT_EQ(selected, (std::set<std::string>{"old/b"}));
 }
 
 TEST_F(DesktopTest, OverviewShowsProtectionComponents) {
@@ -1033,14 +1094,15 @@ TEST_F(DesktopTest, DangerousChangeIsReleasedOnlyAfterTheRiskIsAccepted) {
     await("Разрешить изменения в проекте?");
     By::text("Разрешить…").perform(click());
     await(ru::apply + std::string("  0"));
-    if (!absent(ru::expand)) press(ru::expand);
-    EXPECT_FALSE(*By::type<ACheckBox>().one()->enabled());
+    idle();
+    // A file that steers agents is not opened before the employee asks for it.
+    EXPECT_FALSE(endpoint->receivedAny("preview"));
+    EXPECT_FALSE(*box(".claude/settings.json")->enabled());
     EXPECT_TRUE(absent(ru::acceptRisk));
-    press("Сравнить");
+    press("settings.json");
     await("Добавляется строк: 1");
-    press("Назад");
     await(ru::acceptRisk);
-    EXPECT_FALSE(*By::type<ACheckBox>().one()->enabled());
+    EXPECT_FALSE(*box(".claude/settings.json")->enabled());
     saveScreenshot("risk-review");
     press(ru::acceptRisk);
     await(ru::riskTitle);
@@ -1053,7 +1115,7 @@ TEST_F(DesktopTest, DangerousChangeIsReleasedOnlyAfterTheRiskIsAccepted) {
     By::text(ru::riskAllow).perform(click());
     awaitCommand({"accept", sessionId, "r1", ".claude/settings.json"});
     await(ru::riskAccepted);
-    EXPECT_TRUE(*By::type<ACheckBox>().one()->enabled());
+    EXPECT_TRUE(*box(".claude/settings.json")->enabled());
     saveScreenshot("risk-accepted");
 }
 
@@ -1449,9 +1511,7 @@ TEST_F(DesktopTest, ComparisonMarksLinesLikeGit) {
     show();
     await("Разрешить изменения в проекте?");
     By::text("Разрешить…").perform(click());
-    await(ru::apply + std::string("  0"));
-    if (!absent(ru::expand)) press(ru::expand);
-    press("Сравнить");
+    // The first change is compared without a press.
     await("Удаляется строк: 1");
     By::text("Добавляется строк: 1").check(visible());
     By::text("-").check(visible());
@@ -1470,9 +1530,6 @@ TEST_F(DesktopTest, ComparisonOfADeletedFileIsAllRed) {
     show();
     await("Разрешить изменения в проекте?");
     By::text("Разрешить…").perform(click());
-    await(ru::apply + std::string("  0"));
-    if (!absent(ru::expand)) press(ru::expand);
-    press("Сравнить");
     await("Файл будет удалён");
     By::text("Удаляется строк: 2").check(visible());
     EXPECT_TRUE(absent("+"));
@@ -1484,9 +1541,9 @@ TEST_F(DesktopTest, ProposalDialogDisallowsEverything) {
     show();
     await("Разрешить изменения в проекте?");
     By::text("Разрешить изменения в проекте?").check(visible());
-    // Paths are wrapped AText; the change groups are labels.
-    By::text("Удаление").check(visible());
-    By::text("Правка").check(visible());
+    By::text("\u2212 Удалено: 1").check(visible());
+    By::text("~ Изменено: 1").check(visible());
+    By::text("version.txt").check(visible());
     By::text("Разрешить…").check(visible());
     saveScreenshot("proposal");
     By::text("Запретить всё").perform(click());
@@ -1500,8 +1557,8 @@ TEST_F(DesktopTest, SelectingAChangeEnablesTheBlueApplyButton) {
     await("Разрешить изменения в проекте?");
     By::text("Разрешить…").perform(click());
     await(ru::apply + std::string("  0"));
-    if (!absent(ru::expand)) press(ru::expand);
-    press(By::type<ACheckBox>().one());
+    idle();
+    press(box("version.txt"));
     await(ru::apply + std::string("  1"));
     uitest::frame();
     saveScreenshot("apply-enabled");
@@ -1515,6 +1572,62 @@ TEST_F(DesktopTest, SelectingAChangeEnablesTheBlueApplyButton) {
     }
     ASSERT_TRUE(apply);
     By::value(apply).check(pixelColorAt({0.03f, 0.5f}, 0x2563eb_rgb, 0.01f));
+}
+
+static Json shopChanges() {
+    auto created = change("add", "docs/Акт.docx"), gone = change("delete", "docs/старое.txt");
+    created["before"] = nullptr, gone["after"] = nullptr;
+    return Json::array({change("edit", "docs/Договор.docx"), created, gone, change("edit", "src/app/calc.py"),
+                        change("edit", "README.md")});
+}
+
+TEST_F(DesktopTest, FolderSelectsItsFilesAndOpensAndCloses) {
+    open(Json::array({session("review", shopChanges())}));
+    endpoint->preview = {{"before", "[SHEET Январь]\nСрок 30 дней\n"}, {"after", "[SHEET Январь]\nСрок 10 дней\n[HIDDEN TEXT] Тест\n"},
+                         {"document", true}};
+    show();
+    await("Разрешить изменения в проекте?");
+    saveScreenshot("tree-notice");
+    By::text("Разрешить…").perform(click());
+    await("[СКРЫТЫЙ ТЕКСТ] Тест");
+    By::text("[ЛИСТ Январь]").check(visible());
+    By::text(ru::documentHelp).check(visible());
+    press(box("docs"));
+    await(ru::apply + std::string("  3"));
+    press(box("docs/старое.txt"));
+    await(ru::apply + std::string("  2"));
+    By::text("отмечено 2 из 3").check(visible());
+    EXPECT_FALSE(*box("docs")->checked());
+    saveScreenshot("tree");
+    press("src");
+    until([] { return absent("calc.py"); });
+    EXPECT_TRUE(absent("calc.py"));
+    press("src");
+    await("calc.py");
+    press("calc.py");
+    awaitCommand({"preview", sessionId, "src/app/calc.py"});
+    press(ru::apply + std::string("  2"));
+    await(ru::confirmApply + std::string(": 2"));
+    EXPECT_TRUE(absent("старое.txt"));
+    saveScreenshot("tree-confirm");
+}
+
+TEST_F(DesktopTest, AppliedChangesAreShownAsTheSameTree) {
+    auto applied = session("applied");
+    applied["committed"] = {"docs/Акт.docx", "docs/Договор.docx"};
+    applied["applied"] = Json::array({{{"path", "docs/Акт.docx"}, {"kind", "add"}, {"type", "file"}},
+                                      {{"path", "docs/Договор.docx"}, {"kind", "edit"}, {"type", "file"}}});
+    applied["declined"] = 1;
+    open(Json::array({applied}));
+    showOverview();
+    By::text("Сеансы").perform(click());
+    await("Подробнее");
+    press("Подробнее");
+    await("Перенесено в оригинал: 2");
+    By::text("Акт.docx").check(visible());
+    By::text("новый").check(visible());
+    By::text("Отклонено и не перенесено: 1").check(visible());
+    saveScreenshot("tree-applied");
 }
 
 TEST_F(DesktopTest, ProgramArgumentsAreReadable) {

@@ -1025,7 +1025,7 @@ print('done')
         self.assertIn('done', output)
         looked = self.history(doc, 'credential')
         self.assertEqual({(e['path'], e['outcome']) for e in looked}, {('~/.ssh/id_rsa', 'absent'), ('~/.gnupg', 'absent')})
-        self.assertEqual(doc['key_probes'], sorted({e['path'] for e in looked}))
+        self.assertCountEqual(doc['key_probes'], {e['path'] for e in looked})
 
     @unittest.skipIf(WINDOWS, 'the shell syntax is POSIX')
     def test_command_reaches_the_agent_unchanged(self):

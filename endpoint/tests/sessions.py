@@ -3,6 +3,7 @@ import ctypes
 import ctypes.util
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 import support
 
@@ -158,6 +160,20 @@ class SessionTests(unittest.TestCase):
         self.cli('decide', deletion['id'], deletion['revision'], 'AGENTS.md')
         self.assertFalse((self.project / 'AGENTS.md').exists())
 
+    def test_words_of_a_document_are_compared(self):
+        def letter(words):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as archive:
+                archive.writestr('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+                                 f'wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:body></w:document>')
+            return data.getvalue()
+        (self.project / 'Договор.docx').write_bytes(letter('30 days'))
+        (self.project / 'next.docx').write_bytes(letter('10 days'))
+        result = self.finish(self.workload('cat next.docx > Договор.docx',
+                                           "Path('Договор.docx').write_bytes(Path('next.docx').read_bytes())"))
+        self.assertEqual(self.cli('preview', result['id'], 'Договор.docx'),
+                         {'before': '30 days', 'after': '10 days', 'document': True})
+
     def test_company_policy_can_keep_danger_for_the_administrator(self):
         config = self.state / 'policy.json'
         config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -232,6 +248,8 @@ class SessionTests(unittest.TestCase):
         decision = self.cli('decide', r['id'], r['revision'], 'source.txt')
         self.assertEqual(decision['state'], 'applied')
         self.assertEqual(decision['committed'], ['source.txt'])
+        self.assertEqual(decision['applied'], [{'path': 'source.txt', 'kind': 'edit', 'type': 'file'}])
+        self.assertEqual(decision['declined'], 1)
         self.assertEqual(self.src.read_text(), 'updated')
         self.assertFalse((self.project / 'extra').exists())
         self.cli('decide', r['id'], r['revision'], 'source.txt', ok=False)

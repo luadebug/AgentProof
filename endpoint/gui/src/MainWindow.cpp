@@ -4,6 +4,7 @@
 #include "diff.hpp"
 #include "journal.hpp"
 #include "ru.hpp"
+#include "tree.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -56,8 +57,30 @@ string span(const Json& e) {
     return (from == to ? to : from + " - " + to) + " UTC";
 }
 
-// Review groups, in display order.
+// Kinds of changes in display order.
 constexpr std::array<const char*, 5> changeKinds{"edit", "add", "truncate", "replace", "delete"};
+
+string projectName(const Json& doc) {
+    if (!field(doc, "demo").empty()) return ru::fixture;
+    const auto& path = field(doc, "project");
+    return path.substr(path.find_last_of("/\\") + 1);
+}
+
+// The employee may select a change that needs no stronger decision; a file that steers agents is compared first.
+bool unread(const Json& change) { return change.value("control", false) && !change.value("previewed", false); }
+bool allowed(const Json& change) {
+    const auto& rule = field(change, "rule");
+    return rule == "employee" || (rule == "risk" && change.value("accepted", false));
+}
+
+std::vector<tree::Change> changesOf(const Json& changes) {
+    std::vector<tree::Change> result;
+    result.reserve(changes.size());
+    for (const auto& c : changes)
+        result.push_back({field(c, "path"), field(c, "kind"), c.at("type") == "directory",
+                          c.contains("rule") && allowed(c) && !unread(c)}); // an applied change has no rule any more
+    return result;
+}
 
 string statusText(const Json& doc) {
     if (doc.value("gitPushDenied", false) || doc.value("inferenceDenied", false)) return ru::policyBlock;
@@ -292,15 +315,101 @@ struct Review {
     string id;
     string revision;
     std::set<string> selected;
-    string expanded;
-    std::size_t offset = 0;
+    std::set<string> closed;            // folders of the tree
+    std::size_t offset = 0;             // of the tree
     bool rejecting = false;
-    std::size_t previewIndex = 0;
+    bool untouched = true;              // no change was compared yet
+    std::size_t opened = tree::none;    // the change that is compared
     std::size_t previewPage = 0;
     std::size_t committedOffset = 0;
     std::size_t pendingOffset = 0;
     Json preview;
     diff::Diff difference;
+};
+
+// The sign and the colour of a change, as in Git.
+struct Look { const char* sign; AColor color; };
+Look look(std::string_view kind) {
+    if (kind == "add") return {"+", green};
+    if (kind == "edit" || kind == "replace") return {"~", amber};
+    if (kind == "delete" || kind == "truncate") return {"\u2212", red};
+    return {"", green};
+}
+
+// «~ Изменено: 2   + Новых: 1».
+Box legend(const std::vector<tree::Change>& changes) {
+    auto box = row({}, 18_dp);
+    for (const auto* kind : changeKinds) {
+        const auto count = std::count_if(changes.begin(), changes.end(), [kind](const auto& c) { return c.kind == kind; });
+        if (!count) continue;
+        const auto [sign, color] = look(kind);
+        box->addView(label(string(sign) + " " + ru::tally(kind) + ru::count(count), 13_dp, color, true));
+    }
+    box->addView(space());
+    return box;
+}
+
+// The part of a tree row that reads the same everywhere: the place in the tree, the sign, the name and the word.
+Box treeRow(const tree::Row& entry, const tree::Change* change, Views lines, _<AView> arrow, const string& note, AColor noteColor) {
+    auto box = row({}, 7_dp);
+    // The arrow of a folder takes the place of one step.
+    if (const auto steps = entry.depth - (arrow ? 1 : 0)) {
+        auto indent = container<AStackedLayout>({});
+        indent->setCustomStyle({FixedSize{18_dp * float(steps), 1_dp}, Margin{0}});
+        box->addView(indent);
+    }
+    if (arrow) box->addView(middle(arrow));
+    box->addView(middle(icon(entry.folder ? "folder.svg" : "file.svg", 16_dp)));
+    if (change && *look(change->kind).sign) {
+        auto sign = label(look(change->kind).sign, 14_dp, look(change->kind).color, true);
+        sign->setCustomStyle({font(true), TextColor{look(change->kind).color}, FontSize{14_dp}, FixedSize{11_dp, {}},
+                              ATextAlign::CENTER, Margin{0}, Padding{0}});
+        box->addView(middle(sign));
+    }
+    // A long name wraps, and the words after the names stand in one column.
+    auto name = middle(column(std::move(lines), 2_dp));
+    name->setCustomStyle({Expanding{1, 0}});
+    box->addView(name);
+    if (!note.empty()) box->addView(middle(label(note, 12_dp, noteColor)));
+    return box;
+}
+
+string changeWord(const tree::Change& change) { return ru::changed(change.kind, change.folder); }
+
+// A tree to read: in the notice, before the decision and after it.
+Box readTree(const string& project, const std::vector<tree::Change>& changes, std::size_t offset, std::size_t limit,
+             bool applied = false) {
+    const auto rows = tree::rows(project, changes);
+    auto box = column({}, 7_dp);
+    for (auto i = offset; i < std::min(rows.size(), offset + limit); ++i) {
+        const auto* change = rows[i].change == tree::none ? nullptr : &changes[rows[i].change];
+        const auto color = change ? applied ? green : look(change->kind).color : ink;
+        box->addView(treeRow(rows[i], change, {detail(rows[i].name, color, !i)}, nullptr,
+                             change ? changeWord(*change) : string{}, applied ? muted : color));
+    }
+    return box;
+}
+
+// Contents of a pane start at its top.
+Box filled(const Box& contents) {
+    auto box = column({contents, space()}, 0);
+    box->setCustomStyle({Expanding{1, 1}, LayoutSpacing{0}});
+    return box;
+}
+
+// A scrolling part of a page. It asks for a modest height and takes what the window leaves, whatever it holds.
+class Pane final : public AScrollArea {
+public:
+    explicit Pane(float share) {
+        setCustomStyle({Expanding{share, 1}, BackgroundSolid{canvas}, Border{1_dp, line}, BorderRadius{3_dp}, Padding{1_dp},
+                        ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
+    }
+    glm::ivec2 onIntrinsicMeasure(AConstraints constraints) override {
+        const int height = std::max<int>(constraints.minBlock, 300_dp);
+        return {std::max(constraints.minInline, 0),
+                constraints.isUnlimitedBlock() ? height : std::min(height, constraints.maxBlock)};
+    }
+    AMinMaxAxis onComputeIntrinsicMinMaxAxis(int) override { return {.min = 0, .max = 0}; }
 };
 
 // Fields of the connection editor live across renders, so typed values survive a re-render of the page.
@@ -336,7 +445,7 @@ struct Files {
     bool over = false;        // a drag is above the window
 };
 
-enum class Page { overview, launch, connection, sessions, threats, events, session, files, preview, confirm };
+enum class Page { overview, launch, connection, sessions, threats, events, session, files, confirm };
 enum class Launch { agent, program, test };
 struct Section { Page page; const char* name; const char* icon; };
 constexpr Section sections[] = {
@@ -457,6 +566,8 @@ private:
     std::size_t pageOffset = 0;
     std::size_t pendingCount = 0;
     Review review;
+    _<Pane> treePane = _new<Pane>(4.f);
+    _<Pane> comparePane = _new<Pane>(5.f);
     Json sessions;
     Json events;
     Json policy;
@@ -627,6 +738,7 @@ private:
             configBody = configFooter = nullptr;
         }
         pollConfigs();
+        if (review.untouched && page == Page::session && !operation.valid()) compareFirst();
         if (navDirty) renderNav();
         if (dirty) render();
         if (checkAlerts && connected && !operation.valid() && !(alert && (alertIntervention || configOpen))) announce();
@@ -654,7 +766,7 @@ private:
             showIntervention(s);
             return;
         }
-        if (alert || files.over || page == Page::preview || page == Page::confirm) return;
+        if (alert || files.over || page == Page::confirm) return;
         for (const auto& s : sessions) for (const auto* found : warnings) {
             if (!s.contains(found) || !announced.insert(warningKey(s, found)).second) continue;
             if (found == string("key_probes")) showKeyProbes(s);
@@ -711,7 +823,7 @@ private:
             else if (doc && field(*doc, "state") != files.state) dirty = true;
             return;
         }
-        if (page == Page::session || page == Page::preview || page == Page::confirm) {
+        if (page == Page::session || page == Page::confirm) {
             const auto* doc = current();
             if (!connected || !doc || doc->at("state") != "review" || doc->at("revision") != review.revision) {
                 openSession(review.id);
@@ -736,19 +848,15 @@ private:
         review.id = std::move(id);
         if (const auto* s = current()) {
             review.revision = field(*s, "revision");
-            const auto& changes = s->at("changes");
-            // Small proposals open with their first group expanded.
-            if (!changes.empty() && changes.size() <= 8) {
-                for (const auto* kind : changeKinds) {
-                    if (std::any_of(changes.begin(), changes.end(), [kind](const auto& c) { return c.at("kind") == kind; })) {
-                        review.expanded = kind;
-                        break;
-                    }
-                }
-            }
+            // A large proposal opens with its folders closed.
+            if (s->at("changes").size() > treeSize)
+                for (const auto& entry : tree::rows({}, changesOf(s->at("changes"))))
+                    if (entry.folder && entry.depth) review.closed.insert(entry.path);
         }
+        treePane->setScroll({0, 0});
+        comparePane->setScroll({0, 0});
         page = Page::session;
-        dirty = navDirty = true;
+        resetScroll = dirty = navDirty = true;
         if (!operation.valid()) refresh();
     }
 
@@ -816,9 +924,9 @@ private:
         if (page == Page::connection) {
             pageTitle->setText(editor.managed ? ru::credentials : editor.existing ? ru::connection : ru::addConnection);
         }
+        panes = false;
         if (page == Page::session) pageTitle->setText(ru::session);
         if (page == Page::files) pageTitle->setText(ru::filesTitle);
-        if (page == Page::preview) pageTitle->setText(ru::compare);
         if (page == Page::confirm) pageTitle->setText(ru::confirm);
         if (page == Page::overview) overviewPage(body);
         else if (page == Page::connection) connectionPage(body);
@@ -829,15 +937,16 @@ private:
         else if (page == Page::sessions) sessionsPage(body);
         else if (const auto* session = current()) {
             if (page == Page::files) filesPage(body, *session);
-            else if (page == Page::preview) previewPage(body, *session);
             else if (page == Page::confirm) confirmPage(body, *session);
             else sessionPage(body, *session);
         } else if (review.id == launchedId) body->addView(text(ru::loading, muted));
         else body->addView(text(ru::lost, red));
-        body->addView(space());
+        // The panes of a review take the rest of the page.
+        if (!panes) body->addView(space());
         body->setCustomStyle({Expanding{1, 1}, LayoutSpacing{16_dp}});
-        // The list of files changes while the employee reads it.
-        const auto place = page == Page::files && !resetScroll ? viewport->scroll() : glm::uvec2{0, 0};
+        // The list of files and the tree of changes are drawn again while the employee reads them.
+        const bool stays = (page == Page::files || page == Page::session) && !resetScroll;
+        const auto place = stays ? viewport->scroll() : glm::uvec2{0, 0};
         resetScroll = false;
         viewport->setContents(body);
         viewport->setScroll(place);
@@ -845,15 +954,17 @@ private:
     }
 
     bool resetScroll = false;
+    bool panes = false; // the page ends with the panes of a review
     static constexpr std::size_t pageSize = 16;
-    void pager(const Box& body, std::size_t& offset, std::size_t count) {
+    static constexpr std::size_t treeSize = 100; // rows of a tree
+    void pager(const Box& body, std::size_t& offset, std::size_t count, std::size_t size = pageSize) {
         if (offset >= count) offset = 0;
-        if (count <= pageSize) return;
-        auto prev = button(ru::previous, [this, &offset] { offset -= pageSize; dirty = true; });
-        auto next = button(ru::next, [this, &offset] { offset += pageSize; dirty = true; });
+        if (count <= size) return;
+        auto prev = button(ru::previous, [this, &offset, size] { offset -= size; dirty = true; });
+        auto next = button(ru::next, [this, &offset, size] { offset += size; dirty = true; });
         prev->setEnabled(offset != 0);
-        next->setEnabled(offset + pageSize < count);
-        body->addView(row({prev, label(ru::count(offset + 1) + " - " + ru::count(std::min(count, offset + pageSize)) +
+        next->setEnabled(offset + size < count);
+        body->addView(row({prev, label(ru::count(offset + 1) + " - " + ru::count(std::min(count, offset + size)) +
                                          "  /  " + ru::count(count), 13_dp, muted), next, space()}));
     }
 
@@ -1184,9 +1295,11 @@ private:
     void dropZone(const Box& body);
     Box fileRow(const Json& entry);
     void sessionPage(const Box& body, const Json& session);
-    void previewPage(const Box& body, const Json& session);
     void confirmPage(const Box& body, const Json& session);
-    void changeGroup(const Box& body, const Json& changes, const string& kind, const _<AButton>& apply);
+    void compareFirst();
+    void compare(std::size_t change);
+    Box changeTree(const Json& session);
+    Box comparison(const Json& change);
     void pathList(const Box& body, const char* title, const Json& paths, std::size_t& offset);
 };
 
@@ -2229,24 +2342,15 @@ void Window::showAlert(const Json& s, bool proposal) {
     if (proposal) {
         if (s.at("denied")) info->addView(text(ru::denial, green));
         info->addView(heading(ru::detected, 15_dp));
-        for (const auto* kind : {"delete", "truncate", "replace", "edit", "add"}) {
-            size_t files = 0, dirs = 0;
-            string example;
-            for (const auto& c : changes) {
-                if (c.at("kind") != kind) continue;
-                if (example.empty() || (!files && c.at("type") == "file")) example = field(c, "path");
-                if (c.at("type") == "file") ++files;
-                else ++dirs;
-            }
-            if (files + dirs == 0) continue;
-            string totals;
-            if (files) totals += ru::files + ru::count(files);
-            if (dirs) totals += (files ? "     " : "") + string(ru::dirs) + ru::count(dirs);
-            if (files + dirs > 1) example += "  " + string(ru::more) + ru::count(files + dirs - 1);
-            const auto color = std::string_view(kind) == "add" || std::string_view(kind) == "edit" ? green : amber;
-            info->addView(column({row({heading(ru::kind(kind), 15_dp, color), space(), label(totals)}),
-                                  detail(example, muted)}, 3_dp));
-        }
+        const auto entries = changesOf(changes);
+        constexpr std::size_t most = 10; // rows that fit the notice
+        auto tree = readTree(projectName(s), entries, 0, most);
+        if (const auto rows = tree::rows({}, entries).size(); rows > most)
+            tree->addView(label(ru::more + ru::count(rows - most), 13_dp, muted));
+        tree->setCustomStyle({Expanding{1, 0}, LayoutSpacing{7_dp}, BackgroundSolid{canvas}, Border{1_dp, line},
+                              BorderRadius{3_dp}, Padding{10_dp, 12_dp}});
+        info->addView(legend(entries));
+        info->addView(tree);
         if (s.value("gitMetadataDenied", false)) info->addView(text(ru::gitLocked, red));
         if (restricted) info->addView(text(ru::restricted + ru::count(restricted), red));
         info->addView(text(canSelect ? ru::allowHelp : ru::prohibited, muted));
@@ -2270,7 +2374,7 @@ void Window::showAlert(const Json& s, bool proposal) {
             openSession(id);
         }, Tone::primary));
     }
-    // At most five change groups and three notes: the window grows to fit them.
+    // At most ten rows and three notes: the window grows to fit them.
     present(title, canSelect ? accent : red, info, actions);
 }
 
@@ -2358,7 +2462,18 @@ void Window::sessionPage(const Box& body, const Json& s) {
         }
     }
     if (state == "applied" || !s.at("committed").empty()) {
-        pathList(body, ru::committed, s.at("committed"), review.committedOffset);
+        const auto& committed = s.at("committed");
+        // Sessions of earlier versions kept only the paths.
+        std::vector<tree::Change> done;
+        if (s.contains("applied")) done = changesOf(s.at("applied"));
+        else for (const auto& path : committed) done.push_back({path.get<string>(), {}});
+        const auto count = tree::rows({}, done).size();
+        auto box = card({heading(ru::committed + ru::count(committed.size()), 16_dp, green)});
+        pager(box, review.committedOffset, count, treeSize);
+        box->addView(readTree(projectName(s), done, review.committedOffset, treeSize, true));
+        if (const auto declined = s.value("declined", std::size_t{}))
+            box->addView(text(ru::declined + ru::count(declined), muted));
+        body->addView(box);
     }
     if (state != "review") {
         auto log = section(ru::sessionEvents);
@@ -2386,6 +2501,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
     });
     summary->addView(text(deleted ? ru::deletion(deleted) :
                           ru::proposed + ru::count(changes.size()) + ". " + ru::untouched, deleted ? amber : green, 16_dp));
+    summary->addView(legend(changesOf(changes)));
     auto reject = button(ru::reject, [this] {
         review.rejecting = true;
         page = Page::confirm;
@@ -2398,100 +2514,126 @@ void Window::sessionPage(const Box& body, const Json& s) {
         dirty = true;
     }, Tone::primary);
     apply->setEnabled(!review.selected.empty());
-    summary->addView(row({reject, space(), apply}));
-    if (std::any_of(changes.begin(), changes.end(), [](const auto& c) { return c.at("type") == "directory"; })) {
-        summary->addView(text(ru::related, muted, 13_dp));
-    }
-    for (const auto* kind : changeKinds) changeGroup(body, changes, kind, apply);
+    summary->addView(row({reject, text(ru::treeHelp, muted), apply}, 14_dp));
+    if (changes.empty()) return;
+    const auto treePlace = treePane->scroll(), comparePlace = comparePane->scroll();
+    treePane->setContents(filled(changeTree(s)));
+    treePane->setScroll(treePlace);
+    comparePane->setContents(filled(comparison(review.opened == tree::none ? Json() : changes.at(review.opened))));
+    comparePane->setScroll(comparePlace);
+    auto both = row({treePane, comparePane}, 12_dp);
+    both->setCustomStyle({Expanding{1, 1}, LayoutSpacing{12_dp}});
+    body->addView(both);
+    panes = true;
 }
 
-void Window::changeGroup(const Box& body, const Json& changes, const string& kind, const _<AButton>& apply) {
-    std::size_t count = 0, files = 0;
-    for (const auto& c : changes) {
-        if (c.at("kind") != kind) continue;
-        ++count;
-        if (c.at("type") == "file") ++files;
+Box Window::changeTree(const Json& s) {
+    const auto& items = s.at("changes");
+    const auto changes = std::make_shared<const std::vector<tree::Change>>(changesOf(items));
+    const auto rows = std::make_shared<const tree::Rows>(tree::rows(projectName(s), *changes));
+    std::vector<std::size_t> shown;
+    for (std::size_t i = 0; i < rows->size();) {
+        shown.push_back(i);
+        i = review.closed.contains((*rows)[i].path) ? (*rows)[i].end : i + 1;
     }
-    if (!count) return;
-    const bool expanded = review.expanded == kind;
-    const auto color = kind == "edit" || kind == "add" ? green : amber;
-    auto toggle = button(expanded ? ru::collapse : ru::expand, [this, kind, expanded] {
-        review.expanded = expanded ? "" : kind;
-        review.offset = 0;
+    auto box = column({}, 0);
+    for (auto at = review.offset >= shown.size() ? 0 : review.offset; at < std::min(shown.size(), review.offset + treeSize); ++at) {
+        const auto index = shown[at];
+        const auto& entry = (*rows)[index];
+        const auto* change = entry.change == tree::none ? nullptr : &(*changes)[entry.change];
+        const auto [open, selected] = tree::tally(*rows, *changes, index, review.selected);
+        auto check = _new<ACheckBox>();
+        check->addAssName(AString("#tick:" + entry.path));
+        check->checked() = open && open == selected;
+        check->setEnabled(open);
+        connect(check->checked().changed, this, [this, rows, changes, index](bool) {
+            // A folder that is selected in part becomes selected in whole, and then clear.
+            const auto before = review.selected;
+            tree::select(*rows, *changes, index, true, review.selected);
+            if (review.selected == before) tree::select(*rows, *changes, index, false, review.selected);
+            dirty = true;
+        });
+
+        Views lines{detail(entry.name, change ? look(change->kind).color : ink, !index)};
+        if (change) {
+            const auto& item = items.at(entry.change);
+            if (!allowed(item)) lines << detail(ru::rule(field(item, "rule")), red, false, 12_dp);
+            else if (unread(item)) lines << detail(ru::configDiff, muted, false, 12_dp);
+            else if (item.value("control", false)) lines << detail(ru::configChange, amber, false, 12_dp);
+        }
+        const bool parent = entry.end > index + 1;
+        const bool closed = review.closed.contains(entry.path);
+        _<AView> arrow;
+        if (index && parent) arrow = icon(closed ? "closed.svg" : "open.svg", 11_dp);
+        else if (index) {
+            arrow = container<AStackedLayout>({});
+            arrow->setCustomStyle({FixedSize{11_dp}, Margin{0}});
+        }
+        auto info = treeRow(entry, change, std::move(lines), arrow,
+                            change ? changeWord(*change) : selected ? ru::chosen(selected, open) : string{},
+                            change ? look(change->kind).color : muted);
+        const bool shownHere = change && entry.change == review.opened;
+        info->setCustomStyle({Expanding{1, 0}, LayoutSpacing{7_dp}, Padding{5_dp, 8_dp, 5_dp, 4_dp}, BorderRadius{3_dp},
+                              BackgroundSolid{shownHere ? blueTint : canvas}});
+        if (index) {
+            info->setCursor(ACursor::POINTER);
+            connect(info->clicked, this, [this, path = entry.path, parent, closed, target = entry.change] {
+                if (parent) {
+                    if (closed) review.closed.erase(path);
+                    else review.closed.insert(path);
+                    dirty = true;
+                }
+                if (target != tree::none) compare(target);
+            });
+        }
+        box->addView(row({middle(check), info}, 4_dp));
+    }
+    pager(box, review.offset, shown.size(), treeSize);
+    box->setCustomStyle({Expanding{1, 0}, LayoutSpacing{0}, Padding{6_dp, 6_dp, 6_dp, 10_dp}});
+    return box;
+}
+
+// Opens the first change, so that the page never starts empty. A file that steers agents waits for the employee.
+void Window::compareFirst() {
+    const auto* s = current();
+    if (!connected || !s || s->at("state") != "review") return;
+    review.untouched = false;
+    const auto& items = s->at("changes");
+    for (const auto& entry : tree::rows({}, changesOf(items))) {
+        if (entry.change == tree::none || entry.folder || items.at(entry.change).value("control", false)) continue;
+        return compare(entry.change);
+    }
+}
+
+void Window::compare(std::size_t change) {
+    const auto* s = current();
+    if (!s || operation.valid()) return;
+    review.untouched = false;
+    request({"preview", review.id, field(s->at("changes").at(change), "path")}, [this, change, id = review.id](Json result) {
+        if (id != review.id) return;
+        for (auto& doc : sessions) {
+            if (doc.at("id") == review.id && doc.at("revision") == review.revision)
+                doc.at("changes").at(change)["previewed"] = true;
+        }
+        if (result.value("document", false))
+            for (const char* side : {"before", "after"}) result[side] = ru::documentText(field(result, side));
+        review.opened = change;
+        review.previewPage = 0;
+        review.preview = std::move(result);
+        auto contents = [this](const char* side) {
+            const auto& value = field(review.preview, side);
+            return ru::preview(value) == value ? std::string_view(value) : std::string_view();
+        };
+        review.difference = diff::compare(contents("before"), contents("after"));
+        diff::wrap(review.difference.lines);
+        comparePane->setScroll({0, 0});
         dirty = true;
     });
-    auto group = card({row({heading(ru::kind(kind), 16_dp, color), space(), label(ru::files + ru::count(files)),
-                            label(ru::dirs + ru::count(count - files)), toggle})});
-    body->addView(group);
-    if (!expanded) return;
-    pager(group, review.offset, count);
-    std::size_t shown = 0;
-    for (std::size_t index = 0; index < changes.size(); ++index) {
-        const auto& c = changes[index];
-        if (c.at("kind") != kind) continue;
-        if (shown++ < review.offset) continue;
-        if (shown > review.offset + pageSize) break;
-        const auto& path = field(c, "path");
-        const auto& rule = field(c, "rule");
-        auto check = _new<ACheckBox>();
-        check->checked() = review.selected.contains(path);
-        const bool unread = c.value("control", false) && !c.value("previewed", false);
-        const bool accepted = rule == "risk" && c.value("accepted", false);
-        const bool allowed = rule == "employee" || accepted;
-        check->setEnabled(allowed && !unread);
-        connect(check->checked().changed, this, [this, path, apply](bool value) {
-            if (value) review.selected.insert(path);
-            else review.selected.erase(path);
-            apply->setEnabled(!review.selected.empty());
-            apply->setText(AString(ru::apply + string("  ") + ru::count(review.selected.size())));
-        });
-        auto compare = button(ru::compare, [this, path, index] {
-            request({"preview", review.id, path}, [this, index](Json result) {
-                for (auto& doc : sessions) {
-                    if (doc.at("id") == review.id && doc.at("revision") == review.revision)
-                        doc.at("changes").at(index)["previewed"] = true;
-                }
-                review.previewIndex = index;
-                review.previewPage = 0;
-                review.preview = std::move(result);
-                auto contents = [this](const char* side) {
-                    const auto& value = field(review.preview, side);
-                    return ru::preview(value) == value ? std::string_view(value) : std::string_view();
-                };
-                review.difference = diff::compare(contents("before"), contents("after"));
-                diff::wrap(review.difference.lines);
-                page = Page::preview;
-                dirty = true;
-            });
-        });
-        auto info = column({detail(path)}, 3_dp);
-        if (c.value("control", false)) {
-            info->addView(label(ru::configChange, 13_dp, amber, true));
-            if (unread && (allowed || rule == "risk")) info->addView(label(ru::configDiff, 12_dp, muted));
-            if (c.contains("findings")) for (const auto& hit : c.at("findings"))
-                if (hit.at("level") == "danger") info->addView(evidence(hit));
-            if (accepted) info->addView(label(ru::riskAccepted, 13_dp, amber));
-            else if (rule == "risk" && !unread)
-                info->addView(row({button(ru::acceptRisk, [this, path, index] { showRisk(path, index); }, Tone::danger), space()}));
-        }
-        string metadata;
-        if (c.at("type") == "directory") metadata = ru::directory;
-        else {
-            auto size = [&c](const char* key) {
-                return c.at(key).is_null() ? string(ru::absent) : ru::count(c.at(key).get<std::size_t>()) + ru::bytes;
-            };
-            metadata = size("before") + "  /  " + size("after");
-        }
-        if (!allowed) metadata += "   /   " + ru::rule(rule);
-        info->addView(label(metadata, 12_dp, allowed ? muted : red));
-        auto side = container<AVerticalLayout>({compare, space()});
-        side->setExpanding({0, 1});
-        group->addView(row({check, info, side}));
-    }
 }
 
 // One line of the comparison: its numbers in the original and in the copy, the sign and the text.
-Box diffRow(const diff::Line& entry) {
+// `digits` is the width of the numbers; a new or a deleted file has one column of them.
+Box diffRow(const diff::Line& entry, AMetric digits, bool created, bool deleted) {
     using enum diff::Mark;
     if (entry.mark == skipped) {
         auto gap = row({label(ru::unchanged(entry.count), 12_dp, muted), space()});
@@ -2504,26 +2646,53 @@ Box diffRow(const diff::Line& entry) {
         view->setCustomStyle({mono(), TextColor{ink}, FontSize{13_dp}, FixedSize{width, {}}, ATextAlign::RIGHT, Margin{0}, Padding{0}});
         return view;
     };
-    auto number = [&](std::size_t n) { return gutter(n ? std::to_string(n) : string{}, muted, 44_dp); };
+    auto number = [&](std::size_t n) { return gutter(n ? std::to_string(n) : string{}, muted, digits); };
     const auto* sign = entry.mark == removed ? "-" : entry.mark == added ? "+" : " ";
     auto content = column({code(entry.text, color)}, 0);
     if (entry.endless) content->addView(label(ru::noLineBreak, 12_dp, amber));
-    auto box = row({number(entry.before), number(entry.after), gutter(sign, color, 12_dp), content}, 8_dp);
+    auto box = row({});
+    if (!created) box->addView(number(entry.before));
+    if (!deleted) box->addView(number(entry.after));
+    box->addView(gutter(sign, color, 12_dp));
+    box->addView(content);
     box->setCustomStyle({Expanding{1, 0}, LayoutSpacing{8_dp}, Padding{1_dp, 10_dp},
                          BackgroundSolid{entry.mark == removed ? redTint : entry.mark == added ? greenTint : canvas}});
     return box;
 }
 
-void Window::previewPage(const Box& body, const Json& s) {
-    const auto& change = s.at("changes").at(review.previewIndex);
-    auto back = button(ru::back, [this] { page = Page::session; dirty = true; });
-    body->addView(row({back, detail(ru::kind(field(change, "kind")) + "   /   " + field(change, "path"))}));
+Box Window::comparison(const Json& change) {
+    auto body = column({});
+    body->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}, Padding{12_dp, 14_dp}});
+    if (change.is_null()) {
+        body->addView(text(ru::pickChange, muted));
+        return body;
+    }
+    const auto& path = field(change, "path");
+    const auto& rule = field(change, "rule");
     const bool folder = change.at("type") == "directory";
     const bool created = change.at("before").is_null(), deleted = change.at("after").is_null();
+    const bool document = review.preview.value("document", false);
     const auto& [lines, removed, added] = review.difference;
+    body->addView(detail(path, ink, true, 14_dp));
     if (created || deleted) {
         const auto* fate = deleted ? folder ? ru::folderGoes : ru::fileGoes : folder ? ru::folderComes : ru::fileComes;
-        body->addView(heading(fate, 16_dp, deleted ? red : green));
+        body->addView(heading(fate, 14_dp, deleted ? red : green));
+    }
+    if (!folder) {
+        auto size = [&change](const char* side) {
+            return change.at(side).is_null() ? string(ru::absent) : ru::count(change.at(side).get<std::size_t>()) + ru::bytes;
+        };
+        body->addView(label(ru::was + size("before") + "    " + ru::becomes + size("after"), 12_dp, muted));
+    }
+    if (!allowed(change)) body->addView(text(ru::rule(rule), red));
+    if (change.value("control", false)) {
+        body->addView(label(ru::configChange, 13_dp, amber, true));
+        if (change.contains("findings")) for (const auto& hit : change.at("findings"))
+            if (hit.at("level") == "danger") body->addView(evidence(hit));
+        if (rule == "risk" && allowed(change)) body->addView(text(ru::riskAccepted, amber));
+        else if (rule == "risk")
+            body->addView(row({button(ru::acceptRisk, [this, path, index = review.opened] { showRisk(path, index); },
+                                      Tone::danger), space()}));
     }
     if (removed || added) {
         body->addView(row({label(ru::linesRemoved + ru::count(removed), 14_dp, removed ? red : muted),
@@ -2539,16 +2708,21 @@ void Window::previewPage(const Box& body, const Json& s) {
         described = true;
     }
     if (described) body->addView(text(ru::previewLimit, muted, 13_dp));
+    if (document) body->addView(text(ru::documentHelp, muted));
     if (lines.empty()) {
         if (!described && !folder) body->addView(text(created || deleted ? ru::noLines : ru::sameLines, muted));
-        return;
+        return body;
     }
-    body->addView(text(ru::diffHelp, muted, 13_dp));
     const auto pages = diff::pages(lines);
     const auto at = std::min(review.previewPage, pages.size() - 1);
     auto turn = [&] {
-        auto prev = button(ru::previous, [this] { --review.previewPage; dirty = true; });
-        auto next = button(ru::next, [this] { ++review.previewPage; dirty = true; });
+        auto to = [this](std::size_t target) {
+            review.previewPage = target;
+            comparePane->setScroll({0, 0});
+            dirty = true;
+        };
+        auto prev = button(ru::previous, [to, at] { to(at - 1); });
+        auto next = button(ru::next, [to, at] { to(at + 1); });
         prev->setEnabled(at != 0);
         next->setEnabled(at + 1 < pages.size());
         return row({prev, label(ru::count(at + 1) + " / " + ru::count(pages.size()), 13_dp, muted), next, space()});
@@ -2557,9 +2731,13 @@ void Window::previewPage(const Box& body, const Json& s) {
     auto table = column({}, 0);
     table->setCustomStyle({Expanding{1, 0}, LayoutSpacing{0}, BackgroundSolid{canvas}, Border{1_dp, line}, Padding{6_dp, 0}});
     const auto end = at + 1 < pages.size() ? pages[at + 1] : lines.size();
-    for (auto i = pages[at]; i < end; ++i) table->addView(diffRow(lines[i]));
+    std::size_t last = 0;
+    for (auto i = pages[at]; i < end; ++i) last = std::max({last, lines[i].before, lines[i].after});
+    const auto digits = 9_dp * float(std::max<std::size_t>(2, std::to_string(last).size()));
+    for (auto i = pages[at]; i < end; ++i) table->addView(diffRow(lines[i], digits, created, deleted));
     body->addView(table);
     if (pages.size() > 1) body->addView(turn());
+    return body;
 }
 
 void Window::confirmPage(const Box& body, const Json& s) {
@@ -2570,15 +2748,10 @@ void Window::confirmPage(const Box& body, const Json& s) {
     } else {
         box->addView(text(ru::confirmApply + string(": ") + ru::count(review.selected.size()), green, 16_dp));
         box->addView(text(ru::rest + ru::count(s.at("changes").size() - review.selected.size()), amber));
-        pager(box, review.committedOffset, review.selected.size());
-        std::size_t n = 0;
-        for (const auto& item : s.at("changes")) {
-            const auto& path = field(item, "path");
-            if (!review.selected.contains(path)) continue;
-            if (n++ < review.committedOffset) continue;
-            if (n > review.committedOffset + pageSize) break;
-            box->addView(detail(ru::kind(field(item, "kind")) + "   /   " + path));
-        }
+        auto chosen = changesOf(s.at("changes"));
+        std::erase_if(chosen, [this](const auto& c) { return !review.selected.contains(c.path); });
+        pager(box, review.committedOffset, tree::rows({}, chosen).size(), treeSize);
+        box->addView(readTree(projectName(s), chosen, review.committedOffset, treeSize));
     }
     auto back = button(ru::back, [this] { page = Page::session; dirty = true; });
     auto confirm = button(review.rejecting ? ru::reject : ru::confirmApply, [this] {
@@ -2586,7 +2759,9 @@ void Window::confirmPage(const Box& body, const Json& s) {
         if (!review.rejecting) command.insert(command.end(), review.selected.begin(), review.selected.end());
         sessionCommand(std::move(command));
     }, review.rejecting ? Tone::danger : Tone::primary);
-    box->addView(row({back, space(), confirm}));
+    auto answers = row({back, space(), confirm});
+    answers->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}, Padding{8_dp, 0, 0}});
+    box->addView(answers);
 }
 
 } // namespace

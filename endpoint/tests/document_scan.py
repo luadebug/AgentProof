@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -312,6 +313,20 @@ class Project(unittest.TestCase):
         result = self.scan()
         self.assertEqual((result['findings'], result['excluded']), ([], ['docs/Договор.DOCX']))
         self.assertTrue(contract.exists())
+
+    def test_program_prints_both_versions_for_the_employee(self):
+        for name, body in (('before', paragraph(run('Срок 30 дней'))),
+                           ('after', paragraph(run('Срок 10 дней')) + paragraph(run(SECRET, '<w:vanish/>')))):
+            (self.root / name).mkdir()
+            (self.root / name / 'Договор.docx').write_bytes(docx(body))
+        (self.root / 'after/new.docx').write_bytes(b'damaged')
+
+        def compared(relative):
+            return json.loads(subprocess.run([sys.executable, '-I', document_scan.__file__, self.root / 'before',
+                                              self.root / 'after', relative], capture_output=True, check=True).stdout)
+        self.assertEqual(compared('Договор.docx'),
+                         {'before': 'Срок 30 дней', 'after': 'Срок 10 дней\n' + document_scan.HIDDEN + SECRET})
+        self.assertEqual(compared('new.docx'), {'before': None, 'after': None})
 
     def test_pdf_without_the_engine_is_shown(self):
         skill_scan.SETTINGS = self.state / 'missing.json'

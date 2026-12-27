@@ -7,6 +7,8 @@ Word files are read here. A PDF is drawn by pdf_worker.py, in the interpreter of
 is damaged, protected with a password or larger than LARGEST is not checked: neither does the agent get text from it.
 
 `texts` gives the words of an Office document and the source of its macros to the analysis model (judge.py).
+
+Run as a program, it prints the text of a document in the original project and in the copy, for the employee to compare.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -18,10 +20,12 @@ from pathlib import Path
 import re
 import sqlite3
 import struct
+import sys
 import tempfile
 import xml.etree.ElementTree as ElementTree
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import control_scan as scanner
 import skill_scan
 
@@ -177,6 +181,15 @@ def texts(data):
         if text:
             found.append((kind, text))
     return found
+
+
+def shown(path):
+    """The text of a document as one string, or None if it cannot be read."""
+    try:
+        found = texts(scanner.read_file(path, LARGEST))
+    except (OSError, ValueError):
+        return None
+    return '\n\n'.join(f'[MACRO]\n{text}' if kind == 'macro' else text for kind, text in found) or None
 
 
 class _Archive:
@@ -553,3 +566,8 @@ class _Reader:
     def add(self, rule, text):
         if rule and sum(map(str.isalpha, text)) >= LETTERS and [rule, text.strip()] not in self.found:
             self.found.append([rule, text.strip()])
+
+
+if __name__ == '__main__':
+    original, copy, relative = sys.argv[1:]
+    print(json.dumps({'before': shown(Path(original, relative)), 'after': shown(Path(copy, relative))}))
