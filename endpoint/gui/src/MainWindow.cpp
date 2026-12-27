@@ -1980,7 +1980,10 @@ void Window::present(const char* title, AColor color, const Box& info, const Box
     });
     alert->setContents(content);
     alert->show();
-    alert->setPosition(getWindowPosition() + (getSize() - alert->getSize()) / 2);
+    // The window grows to its contents only when it is laid out. Placed by its initial height, a tall one would have
+    // its answers below the edge of the screen.
+    const auto size = glm::max(alert->getSize(), alert->getMinimumSize());
+    alert->setPosition(getWindowPosition() + glm::max((getSize() - size) / 2, glm::ivec2(0)));
 }
 
 void Window::showIntervention(const Json& s) {
