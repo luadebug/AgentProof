@@ -162,6 +162,11 @@ public:
         sessions = std::move(value);
     }
 
+    std::ptrdiff_t polls() {
+        std::lock_guard lock(mutex);
+        return std::count(commands.begin(), commands.end(), Command{"list"});
+    }
+
     bool receivedAny(const std::string& name) {
         std::lock_guard lock(mutex);
         return std::any_of(commands.begin(), commands.end(), [&](const Command& c) { return c[0] == name; });
@@ -232,6 +237,12 @@ protected:
 
     void await(const AString& caption) {
         until([&] { return !By::text(caption).toSet().empty(); });
+    }
+
+    // The window asks again only after it has shown the previous answer.
+    void update(Json sessions) {
+        endpoint->setSessions(std::move(sessions));
+        until([this, asked = endpoint->polls()] { return endpoint->polls() >= asked + 2; });
     }
 
     // The window is disabled while a command runs; wait until it shows the result.
@@ -962,6 +973,31 @@ TEST_F(DesktopTest, HiddenMcpToolIsExplainedOnce) {
     EXPECT_TRUE(absent("Опасный инструмент MCP скрыт от агента"));
 }
 
+TEST_F(DesktopTest, NoticeWaitsForItsReaderWhileTheAgentWorks) {
+    auto running = agentSession("running");
+    running["key_probes"] = {"~/.ssh"};
+    open(Json::array({running}));
+    show();
+    await(ru::keysTitle);
+    running["revision"] = "next";
+    update(Json::array({running}));
+    By::text(ru::keysTitle).check(visible());
+    auto stopped = running;
+    stopped["state"] = "intervention";
+    stopped["intervention"] = {{"kind", "delete"}, {"paths", {"README.md"}}, {"count", 1}, {"revision", "c0ffee"}};
+    update(Json::array({stopped}));
+    await("Запретить");
+    EXPECT_TRUE(absent(ru::keysTitle));
+    By::text("Запретить").perform(click());
+    awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
+    update(Json::array({running}));
+    await(ru::keysTitle);
+    By::text("Понятно").perform(click());
+    running["revision"] = "last";
+    update(Json::array({running}));
+    EXPECT_TRUE(absent(ru::keysTitle));
+}
+
 TEST_F(DesktopTest, LookingForKeysIsExplainedOnceAndStaysOnThePage) {
     auto running = agentSession("running");
     running["key_probes"] = {"~/.ssh"};
@@ -1074,6 +1110,10 @@ TEST_F(FilesTest, DroppedFilesAreCheckedAndDangerousOnesWait) {
     press("Разрешить под мою ответственность…");
     await("Этот файл похож на атаку");
     saveScreenshot("files-risk");
+    auto working = agentSession("running");
+    working["revision"] = "next";
+    update(Json::array({working}));
+    By::text("Этот файл похож на атаку").check(visible());
     press("Понимаю риск, разрешить");
     awaitCommand({"admit", sessionId, "00112233445566aa"});
     until([] { return absent("Агент его не видит"); });

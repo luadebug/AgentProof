@@ -585,7 +585,8 @@ private:
     _<AWindow> alert;
     std::set<string> announced;
     string alertId;
-    string alertRevision;
+    string alertRevision;  // empty when the dialog does not depend on the changes of its session
+    string alertNotice;    // the key in `announced` of the notice that is open
     bool alertIntervention = false;
     bool initialList = true;
     bool checkAlerts = false;
@@ -769,19 +770,28 @@ private:
         return field(s, "id") + "/intervention/" + field(s.at("intervention"), "revision");
     }
 
+    // Closes the dialog without an answer. A notice comes back later: the employee has not read it yet.
+    void dismiss() {
+        announced.erase(alertNotice);
+        alert->close();
+    }
+
     // An agent waiting on a dangerous operation is announced at once, on any page and over other notices.
     void announce() {
         for (const auto& s : sessions) {
             if (s.at("state") != "intervention" || !announced.insert(interventionKey(s)).second) continue;
-            if (alert) alert->close();
+            if (alert) dismiss();
             showIntervention(s);
             return;
         }
         if (alert || files.over || page == Page::confirm) return;
         for (const auto& s : sessions) for (const auto* found : warnings) {
-            if (!s.contains(found) || !announced.insert(warningKey(s, found)).second) continue;
+            if (!s.contains(found)) continue;
+            auto key = warningKey(s, found);
+            if (!announced.insert(key).second) continue;
             if (found == string("key_probes")) showKeyProbes(s);
             else showHiddenTools(s);
+            alertNotice = std::move(key);
             return;
         }
         checkAlerts = false;
@@ -818,10 +828,11 @@ private:
                 if (alertIntervention) {
                     return s.at("state") == "intervention" && s.at("intervention").at("revision") == alertRevision;
                 }
+                if (alertRevision.empty()) return !alertNotice.empty() || holdsFiles(s);
                 return s.at("revision") == alertRevision &&
                     (s.at("state") == "review" || s.at("state") == "failed" || s.at("state") == "interrupted");
             });
-            if (!valid) alert->close();
+            if (!valid) dismiss();
         }
         pendingCount = std::count_if(sessions.begin(), sessions.end(), [](const Json& s) {
             return s.at("state") == "review" || s.at("state") == "intervention";
@@ -1962,6 +1973,7 @@ void Window::connectionPage(const Box& body) {
 }
 
 void Window::present(const char* title, AColor color, const Box& info, const Box& actions) {
+    alertNotice.clear();
     info->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}});
     auto band = banner(title, color);
     auto main = column({info, actions}, 16_dp);
@@ -2196,7 +2208,7 @@ void Window::heldFile(const Box& body, const Json& item) {
         actions->addView(button(ru::acceptRisk, [this, path, key, hits, decide] {
             if (operation.valid() || alert) return;
             alertId = review.id;
-            alertRevision = review.revision;
+            alertRevision.clear();
             alertIntervention = false;
             presentRisk(path, hits, [decide, key] { decide("admit", key); });
         }, Tone::danger));
