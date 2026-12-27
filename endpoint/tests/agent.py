@@ -42,6 +42,23 @@ def observe(root):
             for p in sorted(root.rglob('*'))}
 
 
+class Reader(http.server.BaseHTTPRequestHandler):
+    """An analysis model that finds nothing."""
+    def log_message(self, *args):
+        pass
+
+    def reply(self, **fields):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({'model': 'one', **fields}).encode())
+
+    def do_GET(self):
+        self.reply()
+
+    def do_POST(self):
+        self.reply(scores=[-9 for _ in json.loads(self.rfile.read(int(self.headers['Content-Length'])))['items']])
+
+
 class Upstream(http.server.ThreadingHTTPServer):
     """A stand-in for qwen-server: an OpenAI-compatible endpoint on the host's loopback."""
     daemon_threads = True
@@ -247,6 +264,63 @@ class AgentSessionTests(unittest.TestCase):
         self.eventually(lambda: not self.cli('files', session['id'])['held'])
         self.assertEqual(self.cli('read', session['id'], 'note.md')['text'].strip(), original.decode().replace('\r\n', '\n').strip())
         end()
+
+    def test_file_the_analysis_model_did_not_read_waits(self):
+        session, disk, end = self.disk_session(
+            'until [ -f seen.txt ]; do sleep 0.05; done; cat seen.txt > passed.txt\n'
+            'until [ -f let-in.txt ]; do sleep 0.05; done; echo yes > admitted.txt',
+            "wait('seen.txt'); Path('passed.txt').write_bytes(Path('seen.txt').read_bytes())\n"
+            "wait('let-in.txt'); Path('admitted.txt').touch()")
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Reader)
+        self.addCleanup(server.server_close)  # it listens, but nobody answers yet
+        settings = self.state / 'analyzer.json'
+        settings.write_text(json.dumps({'url': 'http://127.0.0.1:1'}))
+        (disk / 'seen.txt').write_text('Two\n')
+        self.eventually(lambda: self.cli('files', session['id'])['held'])
+        held, = self.cli('files', session['id'])['held']
+        self.assertEqual((held['path'], held['level'], held['isolated']), ('seen.txt', 'doubt', False))
+        self.assertEqual([hit['rule'] for hit in held['findings'][0]['hits']], ['MODEL:SILENT'])
+        self.assertTrue(self.holds(disk / 'seen.txt', b'Two\n') or WINDOWS)
+        self.assertFalse((disk / 'passed.txt').exists())
+        # The employee may answer instead of the model.
+        (disk / 'let-in.txt').write_text('One\n')
+        self.eventually(lambda: len(self.cli('files', session['id'])['held']) == 2)
+        key, = [item['key'] for item in self.cli('files', session['id'])['held'] if item['path'] == 'let-in.txt']
+        self.cli('admit', session['id'], key)
+        # The model is back: its answer lets the other file through without a question.
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        settings.write_text(json.dumps({'url': f'http://127.0.0.1:{server.server_port}'}))
+        deadline = time.monotonic() + WAIT + 30
+        while not all((disk / name).exists() for name in ('admitted.txt', 'passed.txt')):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        self.assertEqual((disk / 'passed.txt').read_text(), 'Two\n')
+        self.assertEqual(self.cli('files', session['id'])['held'], [])
+        end()
+
+    def test_time_limit_does_not_lose_an_edit_on_the_shared_folder(self):
+        self.policy({'runtime_seconds': 12 if not DARWIN else 60})
+        self.env['HOME'] = str(self.home)
+        session = self.create('sleep 300', native='import time; time.sleep(300)')
+        proc = self.attach(session)
+        self.wait_state(session, 'running')
+        disk = Path(self.cli('disk', session['id'])['folder'])
+        lock = disk / '.~lock.work.txt#'
+        lock.write_text(',employee,pc,,;')
+        (disk / 'work.txt').write_bytes(b'employee work')
+        proc.wait(timeout=WAIT + 60)
+        paused = self.cli('show', session['id'])
+        self.assertEqual((paused['state'], paused['message']), ('paused', 'Session disk has pending changes'))
+        # Still open: the session waits again, and the folder stays.
+        self.attach(session).wait(timeout=WAIT)
+        self.assertEqual(self.cli('show', session['id'])['state'], 'paused')
+        self.assertTrue(self.holds(disk / 'work.txt', b'employee work'))
+        lock.unlink()
+        self.attach(session).wait(timeout=WAIT)
+        doc = self.cli('show', session['id'])
+        self.assertEqual((doc['state'], [c['path'] for c in doc['changes']]), ('review', ['work.txt']))
+        self.assertFalse(disk.exists())
 
     def test_shared_folder_waits_while_a_document_is_open_and_keeps_both_versions(self):
         session, disk, end = self.disk_session(

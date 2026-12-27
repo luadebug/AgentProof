@@ -28,6 +28,7 @@ private:
     workspace::Filesystem& workspace;
     Entries employee, agent, common;
     std::map<std::string, std::string> pending;
+    std::map<std::string, std::chrono::steady_clock::time_point> retry; // files the analysis model did not answer about
     std::future<bool> task;
     std::chrono::steady_clock::time_point next{};
     bool initial = true;

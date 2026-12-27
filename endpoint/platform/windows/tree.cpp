@@ -237,7 +237,8 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
         if (old && next && directory(*old) != directory(*next))
             fail("Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof");
     }
-    current(snapshot(root, {}) == baseline && snapshot(staged, {}) == proposed);
+    unchanged(baseline, snapshot(root, {}), order);
+    current(snapshot(staged, {}) == proposed);
     auto project = win::root(root, GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
     auto sealed = win::root(staged, GENERIC_READ | READ_CONTROL);
     const auto& before = baseline.at("entries"); const auto& after = proposed.at("entries"); json directories = json::object();

@@ -575,14 +575,14 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
            const std::vector<std::string>& selected,
            const std::function<void(const std::string&, bool)>& progress) {
     const auto order = plan(baseline, proposed, selected);
-    require_current(snapshot(root, {}) == baseline);
+    unchanged(baseline, snapshot(root, {}), order);
     require_current(snapshot(staged, {}) == proposed);
     const auto sealed = open_root(staged);
     require_current(metadata(sealed.fd) == proposed.at("root"));
     const auto& before = baseline.at("entries");
     const auto& after = proposed.at("entries");
     const auto project = open_root(root);
-    require_current(metadata(project.fd) == baseline.at("root"));
+    require_current(metadata(project.fd).at("id") == baseline.at("root").at("id"));
     for (const auto& relative : order) {
         const auto* old = lookup(before, relative);
         if (!old || is_dir(*old) || !after.contains(relative)) continue;

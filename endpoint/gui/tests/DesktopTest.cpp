@@ -74,6 +74,7 @@ public:
             std::lock_guard lock(mutex);
             commands.push_back(command);
             const auto& name = command[0];
+            if (broken) throw std::runtime_error("no answer");
             if (!input.empty()) inputs[name] = Json::parse(input);
             if (name == "list") return sessions;
             if (name == "policy") return policy;
@@ -200,6 +201,7 @@ public:
     Json connections = {{"managed", false}, {"profiles", Json::array({gpu})}};
     Json analyzer = {{"url", ""}, {"connection", ""}, {"managed", false}};
     std::string analyzerFailure; // what `analyzer check` fails with, if set
+    std::atomic<bool> broken = false;
 
 private:
     std::mutex mutex;
@@ -906,6 +908,21 @@ TEST_F(DesktopTest, InterventionDialogAsksBeforeDangerousOperation) {
     awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
 }
 
+TEST_F(DesktopTest, QuestionComesBackAfterTheConnectionBreaks) {
+    auto stopped = agentSession("intervention");
+    stopped["intervention"] = {{"kind", "delete"}, {"paths", {"README.md"}}, {"count", 1}, {"revision", "c0ffee"}};
+    open(Json::array({stopped}));
+    show();
+    await("Запретить");
+    endpoint->broken = true;
+    until([this] { return absent("Запретить"); });
+    EXPECT_TRUE(absent("Запретить"));
+    endpoint->broken = false;
+    await("Запретить");
+    By::text("Запретить").perform(click());
+    awaitCommand({"intervene", sessionId, "c0ffee", "deny"});
+}
+
 TEST_F(DesktopTest, InterventionOnFirstFileShowsNoMisleadingCount) {
     // `rm -rf` deletes one file at a time and waits on the first, so the endpoint reports a count of one.
     auto stopped = agentSession("intervention");
@@ -1186,7 +1203,9 @@ static Json dangerousChange() {
 }
 
 TEST_F(DesktopTest, DangerousChangeIsReleasedOnlyAfterTheRiskIsAccepted) {
-    open(Json::array({session("review", Json::array({dangerousChange()}))}));
+    auto earlier = session("applied");
+    earlier["id"] = "0123456789abcdef";
+    open(Json::array({session("review", Json::array({dangerousChange()})), earlier}));
     endpoint->preview = {{"before", "{}\n"}, {"after", "{\"hooks\": {}}\n"}};
     show();
     await("Разрешить изменения в проекте?");

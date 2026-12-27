@@ -215,8 +215,14 @@ bool Mirror::sync(bool final) {
                 continue;
             }
             if (held.contains(name) && !fs::exists(held.at(name) / "decision")) {
-                complete = false;
-                continue;
+                const auto item = load(held.at(name) / "item.json");
+                const auto due = retry.find(name);
+                // The model may be back. Its answer lets the file through without the employee.
+                if (item.at("level") != "doubt" || !explorer::unanswered(item.at("findings")) ||
+                    (!final && due != retry.end() && std::chrono::steady_clock::now() < due->second)) {
+                    complete = false;
+                    continue;
+                }
             }
             const bool concurrent = a != b && a != c && b != c;
             // A deletion concurrent with an edit never wins over saved work.
@@ -275,7 +281,22 @@ bool Mirror::sync(bool final) {
             const bool exists = fs::exists(check / name);
             const auto candidate = exists ? tree::version(check, name) : json();
             const auto* after = exists ? &candidate : nullptr;
-            if (held.contains(name)) {
+            const bool withheld = level == "danger" || level == "doubt";
+            if (withheld) retry[name] = std::chrono::steady_clock::now() + 20s;
+            else retry.erase(name);
+            if (held.contains(name) && !fs::exists(held.at(name) / "decision")) {
+                if (withheld) {
+                    const auto file = held.at(name) / "item.json";
+                    auto item = load(file);
+                    if (item.at("findings") != hits) {
+                        item["findings"] = hits;
+                        item["level"] = level;
+                        save(file, item);
+                    }
+                    complete = false;
+                    continue;
+                }
+            } else if (held.contains(name)) {
                 const auto place = held.at(name);
                 if (load(place / "decision") == "discard") {
                     // Rejecting a transfer restores the last common version on the side that changed.
@@ -287,7 +308,7 @@ bool Mirror::sync(bool final) {
                 const auto item = load(place / "item.json");
                 require(policy(home).at("danger") == "employee" && item.at("checked") == hash(after),
                         "Operation requires a stronger policy decision");
-                if (item.at("findings") != hits && (level == "danger" || level == "doubt")) {
+                if (item.at("findings") != hits && withheld) {
                     auto updated = item;
                     updated["findings"] = hits;
                     updated["level"] = level;
@@ -297,11 +318,13 @@ bool Mirror::sync(bool final) {
                     continue;
                 }
                 configs::command(home, {"admit", (place / "item.json").string()});
-            } else if (level == "danger" || level == "doubt") {
+            } else if (withheld) {
                 const auto key = random_id();
                 const auto place = dir / "arrivals" / key;
                 stage_file(check, name, candidate, place / "tree");
-                const bool isolate = change.to_agent && !change.to_employee && change.conflict.empty() &&
+                // A file that only waits for the model stays with the employee.
+                const bool isolate = (level == "danger" || !explorer::unanswered(hits)) &&
+                                     change.to_agent && !change.to_employee && change.conflict.empty() &&
                                      hash(theirs) == hash(old) && mine && hash(mine) == hash(after);
                 if (isolate) {
                     // Restore the checked revision, or remove a new drop, only if the source still matches.

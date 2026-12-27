@@ -756,6 +756,10 @@ inline std::optional<std::string> known(std::string_view text) {
     if (text == "Session disk is unavailable" || text == "Session disk was replaced") return "Папка диска недоступна или заменена.";
     if (text == "File changed while copying" || text == "File is busy") return "Файл ещё меняется. Проверим его снова.";
     if (text == "File and folder conflict") return "У файла и папки одинаковое имя. Переименуйте один из них.";
+    if (text == "Original changed: .") return "Папка проекта изменилась после начала сеанса. Ничего не перенесено, работа агента сохранена.";
+    if (auto file = between(text, "Original changed: ", ""))
+        return "Исходный файл изменился после начала сеанса: " + *file +
+               ". Ничего не перенесено, работа агента сохранена. Снимите отметку с этого файла или закройте его и повторите.";
     if (text == "The session does not answer") return "Сеанс не отвечает. Повторите попытку.";
     if (text == "Start or resume the session to open files") return "Продолжите сеанс, чтобы открывать файлы в программах.";
     if (text == "Secret files are not given to the agent") return "Это файл с ключами или паролями, агенту его передавать нельзя.";

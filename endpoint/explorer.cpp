@@ -253,8 +253,16 @@ json add(const fs::path& home, const fs::path& dir, const json& doc, const strin
 }
 } // namespace
 
+bool unanswered(const json& findings) {
+    return std::any_of(findings.begin(), findings.end(), [](const json& hit) {
+        const auto& issues = hit.at("hits");
+        return std::any_of(issues.begin(), issues.end(), [](const json& issue) { return issue.at("rule") == "MODEL:SILENT"; });
+    });
+}
+
 string level(const json& findings) {
     if (configs::dangerous(findings)) return "danger";
+    if (unanswered(findings)) return "doubt";
     for (const auto& hit : findings) {
         const auto& rules = hit.at("rules");
         if (std::find(rules.begin(), rules.end(), "MODEL:DOUBT") != rules.end()) return "doubt";

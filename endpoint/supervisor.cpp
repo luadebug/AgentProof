@@ -167,17 +167,21 @@ json attach(const fs::path& home, const fs::path& dir) {
         fs::remove(dir / "disk-status");
         std::vector<std::unique_ptr<isolation::Agent>> windows; // programs the employee opened files with
         tools::Mounts kit;
-        if (outcome.empty()) try {
-            isolation::preflight(rules);
-            kit = tools::resolve(rules, doc.at("project").get<string>());
-            if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
+        // Without time left the agent does not start, but the employee's edits on the session disk still have to arrive.
+        const bool runs = outcome.empty();
+        if (runs || fs::exists(dir / "disk.json")) try {
+            if (runs) {
+                isolation::preflight(rules);
+                kit = tools::resolve(rules, doc.at("project").get<string>());
+                if (!doc.at("profile").get<string>().empty()) connection.emplace(doc.at("profile").get<string>(), dir);
+            }
             isolation::private_mounts();
             const auto baseline = load(dir / "baseline.json");
             filesystem.emplace(dir / "workspace", doc.at("project").get<string>(), baseline.at("entries"), dir / "mnt",
                                rules.at("delete") == "employee", rules, quota);
             fs::create_directory(dir / "home-mnt");
             private_home.emplace(dir / "home", dir / "home-mnt", quota);
-            sandbox.emplace(isolation::Launch{dir, doc, rules, resumed, kit});
+            if (runs) sandbox.emplace(isolation::Launch{dir, doc, rules, resumed, kit});
         } catch (const std::exception& error) {
             outcome = "paused";
             message = error.what();
@@ -323,6 +327,8 @@ json attach(const fs::path& home, const fs::path& dir) {
             windows.clear();
             sandbox.reset();
         }
+        if (!disk_view && outcome == "review" && fs::exists(dir / "disk.json"))
+            disk_view.emplace(dir, doc, rules, *filesystem);
         if (disk_view && outcome == "review" && !disk_view->finish()) {
             outcome = "paused";
             message = "Session disk has pending changes";

@@ -451,12 +451,43 @@ class SessionTests(unittest.TestCase):
         self.cli('decide', a['id'], b['revision'], 'source.txt', ok=False)
         self.cli('decide', a['id'], a['revision'], 'source.txt')
         outcome = self.cli('decide', b['id'], b['revision'], 'source.txt', ok=False)
-        self.assertEqual(outcome['state'], 'conflict')
+        self.assertEqual(outcome['error'], 'Original changed: source.txt')
         self.assertEqual(self.src.read_text(), 'first\n')
-        c = self.finish(self.workload('echo conflict >source.txt', r"Path('source.txt').write_bytes(b'conflict\n')"))
+        c = self.finish(self.workload('echo conflict >source.txt; echo new >other.txt', r'''
+            Path('source.txt').write_bytes(b'conflict\n')
+            Path('other.txt').write_bytes(b'new\n')
+        '''))
         self.src.write_text('editor change')
-        self.cli('decide', c['id'], c['revision'], 'source.txt', ok=False)
+        self.cli('decide', c['id'], c['revision'], 'source.txt', 'other.txt', ok=False)
         self.assertEqual(self.src.read_text(), 'editor change')
+        self.assertFalse((self.project / 'other.txt').exists())
+        # Nothing of the agent's work is lost: what has no conflict still goes over.
+        kept = self.cli('show', c['id'])
+        self.assertEqual((kept['state'], kept['revision'], len(kept['changes'])), ('review', c['revision'], 2))
+        done = self.cli('decide', c['id'], c['revision'], 'other.txt')
+        self.assertEqual((done['state'], done['committed']), ('applied', ['other.txt']))
+        self.assertEqual(self.src.read_text(), 'editor change')
+
+    def test_unrelated_file_in_the_original_does_not_stop_the_decision(self):
+        folder = self.project / 'folder'
+        folder.mkdir()
+        (folder / 'old').write_text('old')
+        r = self.finish(self.workload('echo agent >source.txt; rm -r folder', r'''
+            Path('source.txt').write_bytes(b'agent\n')
+            shutil.rmtree('folder')
+        '''))
+        lock = self.project / '.~lock.source.odt#'
+        lock.write_text(',employee,pc,,;')
+        fresh = folder / 'fresh'
+        fresh.write_text('never reviewed')
+        refused = self.cli('decide', r['id'], r['revision'], 'folder', 'folder/old', ok=False)
+        self.assertEqual(refused['error'], 'Original changed: folder/fresh')
+        self.assertEqual((folder / 'old').read_text(), 'old')
+        fresh.unlink()
+        self.cli('decide', r['id'], r['revision'], 'source.txt', 'folder', 'folder/old')
+        self.assertEqual(self.src.read_text(), 'agent\n')
+        self.assertFalse(folder.exists())
+        self.assertEqual(lock.read_text(), ',employee,pc,,;')
 
     def test_policy_and_link_substitution(self):
         r = self.finish(self.workload('echo unsafe >source.txt', r"Path('source.txt').write_bytes(b'unsafe\n')"))
@@ -491,9 +522,8 @@ class SessionTests(unittest.TestCase):
         if WINDOWS:
             # No Windows primitive swaps a file and a directory atomically, so publication refuses before any write.
             refused = self.cli('decide', r['id'], r['revision'], 'renamed', 'source.txt', 'source.txt/inside', ok=False)
-            self.assertEqual((refused['state'], refused['committed'], refused['message']),
-                             ('conflict', [], 'Windows cannot atomically change an entry between a file and a '
-                                              'directory. Change its type outside AgentProof'))
+            self.assertEqual(refused['error'], 'Windows cannot atomically change an entry between a file and a '
+                                               'directory. Change its type outside AgentProof')
             self.assertEqual(observe(self.project), {'source.txt': hashlib.sha256(b'private fixture').hexdigest()})
             folder = self.project / 'folder'
             folder.mkdir()

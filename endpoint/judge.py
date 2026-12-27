@@ -107,11 +107,12 @@ def check(state, found, base, others=(), limit=LIMIT):
             hit['hits'].append(_hit(rule, kind))
             if rule == 'MODEL:HARM':
                 hit['level'] = 'danger'
-    silent = next((key for key in texts if key not in scores), None)
-    if silent:
-        # Not one of the finding's rules: they are part of its identity, and a decision about the file must not
-        # come and go with the network.
-        hits[silent][0]['hits'].append(_hit('MODEL:SILENT'))
+    # Not one of the finding's rules: they are part of its identity, and a decision about the file must not come and
+    # go with the network. One remark is enough for settings. An added file waits for the model, so each one says it.
+    silent = [hit for key in texts if key not in scores for hit in hits[key]]
+    for hit in silent if limit == ARRIVAL else silent[:1]:
+        if hit['level'] != 'danger' and all(issue['rule'] != 'MODEL:SILENT' for issue in hit['hits']):
+            hit['hits'].append(_hit('MODEL:SILENT'))
 
 
 def _hit(rule, kind=''):

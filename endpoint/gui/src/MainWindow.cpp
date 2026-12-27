@@ -587,6 +587,7 @@ private:
     string alertId;
     string alertRevision;  // empty when the dialog does not depend on the changes of its session
     string alertNotice;    // the key in `announced` of the notice that is open
+    string alertKey;       // the same of any announced dialog
     bool alertIntervention = false;
     bool initialList = true;
     bool checkAlerts = false;
@@ -770,9 +771,10 @@ private:
         return field(s, "id") + "/intervention/" + field(s.at("intervention"), "revision");
     }
 
-    // Closes the dialog without an answer. A notice comes back later: the employee has not read it yet.
+    // Closes the dialog without an answer. It comes back later while it still matters: the employee has not seen it to
+    // the end.
     void dismiss() {
-        announced.erase(alertNotice);
+        announced.erase(alertKey);
         alert->close();
     }
 
@@ -782,6 +784,7 @@ private:
             if (s.at("state") != "intervention" || !announced.insert(interventionKey(s)).second) continue;
             if (alert) dismiss();
             showIntervention(s);
+            alertKey = interventionKey(s);
             return;
         }
         if (alert || files.over || page == Page::confirm) return;
@@ -791,7 +794,7 @@ private:
             if (!announced.insert(key).second) continue;
             if (found == string("key_probes")) showKeyProbes(s);
             else showHiddenTools(s);
-            alertNotice = std::move(key);
+            alertNotice = alertKey = std::move(key);
             return;
         }
         checkAlerts = false;
@@ -800,6 +803,7 @@ private:
             if (!proposal && s.at("state") != "failed" && s.at("state") != "interrupted") continue;
             if (!announced.insert(field(s, "id") + field(s, "state")).second) continue;
             showAlert(s, proposal);
+            alertKey = field(s, "id") + field(s, "state");
             checkAlerts = true;
             break;
         }
@@ -828,9 +832,9 @@ private:
                 if (alertIntervention) {
                     return s.at("state") == "intervention" && s.at("intervention").at("revision") == alertRevision;
                 }
-                if (alertRevision.empty()) return !alertNotice.empty() || holdsFiles(s);
-                return s.at("revision") == alertRevision &&
-                    (s.at("state") == "review" || s.at("state") == "failed" || s.at("state") == "interrupted");
+                const bool ended = s.at("state") == "failed" || s.at("state") == "interrupted";
+                if (alertRevision.empty()) return !alertNotice.empty() || holdsFiles(s) || ended;
+                return s.at("revision") == alertRevision && (s.at("state") == "review" || ended);
             });
             if (!valid) dismiss();
         }
@@ -847,7 +851,8 @@ private:
         }
         if (page == Page::session || page == Page::confirm) {
             const auto* doc = current();
-            if (!connected || !doc || doc->at("state") != "review" || doc->at("revision") != review.revision) {
+            // Without an answer the last known state stays, with the choices already made in it.
+            if (connected && (!doc || doc->at("state") != "review" || doc->at("revision") != review.revision)) {
                 openSession(review.id);
             }
         }
@@ -1974,6 +1979,7 @@ void Window::connectionPage(const Box& body) {
 
 void Window::present(const char* title, AColor color, const Box& info, const Box& actions) {
     alertNotice.clear();
+    alertKey.clear();
     info->setCustomStyle({Expanding{1, 0}, LayoutSpacing{10_dp}});
     auto band = banner(title, color);
     auto main = column({info, actions}, 16_dp);
@@ -2009,6 +2015,7 @@ void Window::showIntervention(const Json& s) {
     info->addView(text(asked.help, muted));
     const auto decide = [&](const string& caption, const char* decision, Tone tone) {
         return button(caption, [this, s, decision] {
+            if (operation.valid()) return; // the answer would be lost, and the agent would keep waiting
             alert->close();
             intervene(s, decision);
         }, tone);
@@ -2048,7 +2055,9 @@ void Window::showKeyProbes(const Json& s) {
 
 bool needsDecision(const Json& hit) {
     const auto& rules = hit.at("rules");
-    return hit.at("level") == "danger" || std::find(rules.begin(), rules.end(), "MODEL:DOUBT") != rules.end();
+    const auto& issues = hit.at("hits");
+    return hit.at("level") == "danger" || std::find(rules.begin(), rules.end(), "MODEL:DOUBT") != rules.end() ||
+           std::any_of(issues.begin(), issues.end(), [](const Json& issue) { return issue.at("rule") == "MODEL:SILENT"; });
 }
 
 // The employee decides alone about a dangerous file, so the window first says what was found and what it can do.
@@ -2060,7 +2069,11 @@ void Window::showRisk(const string& path, std::size_t index) {
     alertIntervention = false;
     presentRisk(path, s->at("changes").at(index).at("findings"), [this, path] {
         request({"accept", review.id, review.revision, path}, [this](Json result) {
-            for (auto& doc : sessions) if (doc.at("id") == result.at("id")) doc = std::move(result);
+            const auto id = field(result, "id");
+            for (auto& doc : sessions) if (doc.at("id") == id) {
+                doc = std::move(result);
+                break;
+            }
             dirty = true;
         });
     });
@@ -2702,7 +2715,8 @@ Box Window::comparison(const Json& change) {
     const auto& path = field(change, "path");
     const auto& rule = field(change, "rule");
     const bool folder = change.at("type") == "directory";
-    const bool created = change.at("before").is_null(), deleted = change.at("after").is_null();
+    const auto& kind = field(change, "kind");
+    const bool created = kind == "add", deleted = kind == "delete";
     const bool document = review.preview.value("document", false);
     const auto& [lines, removed, added] = review.difference;
     body->addView(detail(path, ink, true, 14_dp));

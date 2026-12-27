@@ -354,8 +354,16 @@ json review(const fs::path& dir, const Args& args) {
                 });
             doc["state"] = "applied";
         } catch (const std::exception& error) {
+            if (doc["committed"].empty() && doc["uncertain"] == "") {
+                // The original was not touched. The proposal waits for another selection or a refusal.
+                doc["pending"] = json::array();
+                doc["state"] = "review";
+                event(doc, "session", "conflict", "", true);
+                save(file, doc);
+                throw;
+            }
             doc["message"] = error.what();
-            doc["state"] = doc["committed"].empty() && doc["uncertain"] == "" ? "conflict" : "interrupted";
+            doc["state"] = "interrupted";
         }
     }
     // Retain the outcome and affected paths, not a second full tree of discarded changes.
@@ -494,7 +502,7 @@ int main(int argc, char** argv) {
             return detached(platform::state_root(), args[1]);
         auto result = dispatch(args);
         std::cout << result.dump() << '\n';
-        return result.is_object() && (result.value("state", "") == "conflict" || result.value("state", "") == "interrupted") &&
+        return result.is_object() && result.value("state", "") == "interrupted" &&
                !args.empty() && args[0] == "decide" ? 1 : 0;
     } catch (const configs::Blocked& blocked) {
         std::cout << blocked.report.dump() << '\n';

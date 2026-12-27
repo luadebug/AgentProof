@@ -1,5 +1,6 @@
 #include "tree.hpp"
 
+#include <set>
 #include <stdexcept>
 
 namespace tree {
@@ -43,5 +44,32 @@ json changes(const json& baseline, const json& proposed) {
         if (!removed) ++b;
     }
     return result;
+}
+
+void unchanged(const json& baseline, const json& current, const std::vector<std::string>& selected) {
+    const auto& before = baseline.at("entries").get_ref<const json::object_t&>();
+    const auto& now = current.at("entries").get_ref<const json::object_t&>();
+    auto same = [](json a, json b) {
+        // The times of a directory follow every file in it.
+        if (is_dir(a)) for (auto* entry : {&a, &b}) for (const char* time : {"mtime", "ctime"}) entry->erase(time);
+        return a == b;
+    };
+    std::set<std::string> checked;
+    auto check = [&](const std::string& name) {
+        if (!checked.insert(name).second) return;
+        const auto old = before.find(name), here = now.find(name);
+        if ((old == before.end()) != (here == now.end()) ||
+            (old != before.end() && !same(old->second, here->second)))
+            throw std::runtime_error("Original changed: " + name);
+    };
+    if (!same(baseline.at("root"), current.at("root"))) throw std::runtime_error("Original changed: .");
+    for (const auto& name : selected) {
+        check(name);
+        for (auto parent = path(name).parent_path(); !parent.empty(); parent = parent.parent_path())
+            check(parent.generic_string());
+        // An existing directory is selected only to go. A new file in it was never reviewed.
+        const auto prefix = name + "/";
+        for (auto it = now.lower_bound(prefix); it != now.end() && it->first.starts_with(prefix); ++it) check(it->first);
+    }
 }
 } // namespace tree
