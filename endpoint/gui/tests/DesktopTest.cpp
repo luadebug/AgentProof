@@ -12,11 +12,13 @@
 #include <AUI/View/ATextArea.h>
 #include <AUI/View/ATextField.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <thread>
 
 using namespace desktop;
 using namespace std::chrono_literals;
@@ -68,6 +70,7 @@ public:
 
     Backend backend() {
         return [this](Command command, std::string input) {
+            while (stalled) std::this_thread::sleep_for(1ms);
             std::lock_guard lock(mutex);
             commands.push_back(command);
             const auto& name = command[0];
@@ -174,6 +177,7 @@ public:
         return inputs[name];
     }
 
+    std::atomic<bool> stalled = false; // commands wait while it is set
     Json files = {{"path", ""}, {"entries", Json::array()}, {"more", false}, {"held", Json::array()}, {"danger", "employee"}};
     Json added = Json::array();
     Json contents;
@@ -306,6 +310,7 @@ protected:
     }
 
     void TearDown() override {
+        if (endpoint) endpoint->stalled = false;
         UITest::TearDown();
         endpoint.reset();
     }
@@ -1049,6 +1054,35 @@ TEST_F(FilesTest, DroppedFilesAreCheckedAndDangerousOnesWait) {
     awaitCommand({"admit", sessionId, "00112233445566aa"});
     until([] { return absent("Агент его не видит"); });
     EXPECT_TRUE(absent("Агент его не видит"));
+}
+
+TEST_F(FilesTest, NextPageStartsAtItsTopWhileACommandRuns) {
+    openFilesPage();
+    auto held = Json::array();
+    for (int i = 0; i < 12; ++i) held.push_back(item("helper.md", Json::array({bad()})));
+    endpoint->files["held"] = held;
+    until([] { return By::text("Агент его не видит").toSet().size() == 12; });
+    AScrollArea* page = nullptr;
+    for (auto parent = By::text("main.py").one()->getParent(); parent && !page; parent = parent->getParent())
+        page = dynamic_cast<AScrollArea*>(parent);
+    ASSERT_TRUE(page);
+    page->setScroll({0, 100000});
+    uitest::frame();
+    ASSERT_GT(page->scroll().y, 1000u);
+    endpoint->stalled = true;
+    // The timer of the window may draw the page before its next layout, so no frame comes after the click.
+    const auto section = By::text("Обзор").one();
+    By::value(section).perform(mousePress());
+    AInput::overrideStateForTesting(AInput::LBUTTON, false);
+    section->getWindow()->onPointerReleased({section->getPositionInWindow() + section->getSize() / 2, APointerIndex::button(AInput::LBUTTON)});
+    for (int i = 0; i < 100 && !absent("main.py"); ++i) {
+        AThread::sleep(10ms);
+        AThread::processMessages();
+    }
+    ASSERT_TRUE(absent("main.py"));
+    endpoint->stalled = false;
+    idle();
+    EXPECT_EQ(page->scroll().y, 0u);
 }
 
 TEST_F(FilesTest, CompanyMayForbidDangerousFiles) {

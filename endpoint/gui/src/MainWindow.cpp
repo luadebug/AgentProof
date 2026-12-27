@@ -632,6 +632,8 @@ private:
         onResult = std::move(receive);
         busy->setText(ru::wait);
         viewport->setEnabled(false);
+        // A disabled view sends no signals, but the viewport must follow its scroll bar when a page is drawn meanwhile.
+        viewport->verticalScrollbar()->setSignalsEnabled(true);
         navigation->setEnabled(false);
     }
 
