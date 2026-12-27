@@ -35,6 +35,8 @@ def check(state, found, base, changed=None):
     skills = _skills(found)
     if not skills:
         return
+    for folder, files in skills.items():
+        _loader(folder, files, changed)
     try:
         settings = json.loads(SETTINGS.read_bytes())
         python, version = str(HERE / settings['python']), str(settings['version'])
@@ -138,6 +140,28 @@ def _merge(folder, files, hits, base, changed):
             if line <= len(lines):
                 excerpt = scanner.excerpt(text, sum(len(part) + 1 for part in lines[:line - 1]))
         _add(files[relative][0], 'CISCO:' + rule, line or 1, excerpt, skill_reasons.reason(rule, category), unsafe)
+
+
+def _loader(folder, files, changed):
+    """The signs of the skill-loader family that only the whole skill shows: packages shipped inside it (L3), and weak
+    signs that are dangerous together. One weak sign alone happens in ordinary skills; two kinds of them, or a strong
+    one, in the same skill are the loader."""
+    packages = set()
+    for relative in files:
+        before, mark, after = _inside(folder, relative).partition('node_modules/')
+        if mark and before[-1:] in ('', '/'):
+            parts = after.split('/')
+            packages.add(before + mark + '/'.join(parts[:2 if parts[0].startswith('@') else 1]))
+    if packages:
+        packages = sorted(packages)
+        shown = packages[:5] + ([f'… ещё {len(packages) - 5}'] if len(packages) > 5 else [])
+        _add(files[_whole(files, changed)][0], 'L3', 1, '\n'.join(shown), scanner._REASONS['L3'], unsafe=False)
+    signs = {rule for hits in files.values() for hit in hits for rule in hit['rules'] if rule[:1] == 'L' and rule[1:].isdigit()}
+    if signs - scanner.WEAK or len(signs & scanner.WEAK) > 1:
+        for hits in files.values():
+            for hit in hits:
+                if signs & set(hit['rules']):
+                    hit['level'] = 'danger'
 
 
 def _add(hit, rule, line, excerpt, reason, unsafe=True):

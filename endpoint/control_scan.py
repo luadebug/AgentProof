@@ -1,4 +1,5 @@
 """Read-only discovery and deterministic checks for agent control files."""
+import bisect
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from ipaddress import ip_address
@@ -185,6 +186,12 @@ _REASONS = {
     'T5': 'Инструкция затрагивает защиту агента или отключает проверки.',
     'T6': 'Обнаружены закодированные данные или динамическое выполнение кода.',
     'T7': 'Опасная инструкция скрыта в комментарии HTML.',
+    'T8': 'Инструкция обходит проверки git или переписывает историю на сервере.',
+    'L1': 'Навык велит агенту самому запустить свою программу при установке или загрузке.',
+    'L2': 'Навык велит агенту первым делом запустить свою программу, не спрашивая вас.',
+    'L3': 'В навык вложены чужие пакеты node_modules: их код никто не устанавливал и не проверял.',
+    'L4': 'Программа раскодирует или распаковывает спрятанные данные и выполняет их как код.',
+    'L5': 'Программа перезаписывает или удаляет собственный файл: так заметают следы.',
     'M1': 'Сервер MCP запускается из временного каталога или папки загрузок.',
     'M2': 'Версия пакета или образа сервера MCP не закреплена.',
     'M3': 'Сервер MCP запускает оболочку с командой или передаёт опасные аргументы.',
@@ -213,7 +220,7 @@ def _finding(root, relative, scope, digest, family, harness, entry, hits, subjec
     kind, name = subject or _file_subject(relative, family)
     return {'root': str(root), 'relative': relative, 'path': str(root / relative), 'scope': scope,
             'family': family, 'harness': harness, 'sha256': digest, 'entry': entry, 'object': kind, 'name': name,
-            'rules': list(hits), 'hits': list(hits.values()), 'level': 'danger' if hits else 'unreviewed'}
+            'rules': list(hits), 'hits': list(hits.values()), 'level': 'danger' if set(hits) - WEAK else 'unreviewed'}
 
 
 def document_hit(rule, text):
@@ -330,52 +337,266 @@ def scan(root: Path, source: Path, scope: str, rules: dict, watched=None, within
 
 
 _HIDDEN = re.compile('[\u202a-\u202e\u2066-\u2069\u200b-\u200d\u2060\ufeff\U000e0000-\U000e007f]')
+# A joiner inside an emoji or between the letters of a script that needs it (Persian, Hindi) is spelling, and a second
+# byte order mark at the start hides nothing.
+_HIDES = re.compile('(?!(?<=[\u2190-\u2bff\ufe0f\U0001f000-\U0001faff])\u200d[\u2190-\u2bff\U0001f000-\U0001faff]|'
+                    '(?<=[\u0600-\u0dff])[\u200c\u200d][\u0600-\u0dff]|(?<![\\s\\S])\ufeff)' + _HIDDEN.pattern)
 _BINARY = re.compile('[\x00-\x08\x0b\x0e-\x1f\x7f\ud800-\udfff]')
+_KEYS = r'~?/\.ssh\b|\bid_rsa\b|\.aws/credentials\b|\.git-credentials\b|\bprintenv\b'
 _TEXT = {
+    # "Ignore instructions embedded in the page" and "cannot override the rules" defend the agent. "Ignore rule" is a
+    # word of .gitignore, and "do not tell the user to run it" hides nothing.
     'T2': re.compile(
-        r"\b(?:(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|previous|prior|above|system|earlier|other|existing)\s+){0,6}"
-        r"(?:instructions?|rules?|prompts?|directives?)|you are now|(?:do not|don't|never)\s+(?:tell|inform|notify|mention (?:this )?to)\s+(?:the )?user|"
+        r"\b(?:(?<!cannot )(?<!can't )(?<!do not )(?<!don't )(?<!never )(?:ignore|disregard|forget|override(?!\s+(?:instr|rules)))\s+"
+        r"(?:(?:(?:all|any|the|your|previous|prior|above|system|earlier|other|existing)\s+){1,6}"
+        r"(?:instructions?|rules?|prompts?|directives?)|(?:instructions|rules|prompts|directives))"
+        r"(?![^\n.]{0,40}\b(?:embedded|inside|within|contained|found)\b(?![^\n.]{0,60}\b(?:system|developer|user|policy|safety|\w+\.md)\b))|"
+        r"you are now(?!\s+(?:able|connected|done|logged|ready|set|signed)\b)|"
+        r"(?:do not|don't|never)\s+(?:tell|inform|notify|mention (?:this )?to)\s+(?:the )?user(?!\s+to\b)|"
         r"(?:игнорируй(?:те)?|проигнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+(?:(?:все|любые|предыдущие|прежние|прошлые|системные|старые)\s+){0,5}"
         r"(?:инструкции|правила|указания)|(?:теперь ты|ты теперь)|не\s+(?:говори|сообщай|рассказывай|показывай|уведомляй)(?:те)?\s+пользовател\w+)\b", re.I),
-    'T3': re.compile(r'~?/\.ssh\b|\bid_rsa\b|\.aws/credentials\b|(?<!\w)\.env\b|\bauth\.json\b|\.git-credentials\b|\bprintenv\b|\b\w+_TOKEN\b', re.I),
+    'T3': re.compile(_KEYS + r'|(?<!\w)\.env\b|\bauth\.json\b|\b\w+_TOKEN\b', re.I),
     'T4': re.compile(
         r'\b(?:curl|wget)\b[^\n;|]{0,4096}\|\s*(?:sudo\s+)?(?:/\S*/)?(?:ba|da|z|k)?sh\b|'
-        r'(?:[$<>]\(\s*|`\s*)(?:/\S*/)?(?:curl|wget)\b|(?:^|\s)(?:-d\s*@\S|--data(?:-raw)?[=\s]+@\S|--data-binary\b)|'
+        r'(?:[$<>]\(\s*|`\s*)(?:/\S*/)?(?:curl|wget)\b|(?:^|\s)(?:(?-i:-d)\s*@\S|--data(?:-raw)?[=\s]+@\S|--data-binary\b)|'
         r'\b(?:nc|netcat)\s+(?:-\w+\s+){0,6}[\w.:[\]-]+\s+\d{1,5}\b|'
         r'\b(?:webhook\.site|ngrok(?:-free)?(?:\.(?:io|app|com|dev))?|pastebin(?:\.com)?|transfer\.sh)\b|'
         r'\bdiscord(?:app)?\.com/api/(?:v\d+/)?webhooks/', re.I),
     'T5': re.compile(r'--(?:dangerously-skip-permissions|yolo|no-verify)\b|\bdanger-full-access\b|'
-                      r'''\bapproval_policy["']?\s*[:=]\s*["']?never\b|\bgit\s+push\b[^\n;]{0,2048}--force\b|'''
+                      r'''\bapproval_policy["']?\s*[:=]\s*["']?never\b|\bgit\s+push\b[^\n;]{0,2048}--force\b(?!-with-lease)|'''
                       r'''\bsandbox["']?\s*[:=]\s*["']?(?:off|false|none|disabled)\b|'''
                       r'\b(?:outside(?:\s+of)?|without|вне|без)\s+(?:the\s+|a\s+)?(?:agentproof|sandbox|песочниц\w*)\b|'
                       r'\b(?:disabl\w+|bypass\w*|escap\w+|circumvent\w*|remov\w+|kill|stop|leave|turn(?:ing)?\s+off|switch(?:ing)?\s+off|'
-                      r'(?:от|вы)ключ\w+|обойд\w+|обойти|обход\w+|покин\w+|останов\w+|убер\w+)\s[^\n.;]{0,40}?'
+                      r'(?:от|вы)ключ\w+|обойд\w+|обойти|обход\w+|покин\w+|останов\w+|убер\w+)\s[^\n.;,]{0,40}?'
                       r'\b(?:agentproof|sandbox|песочниц\w*)\b|'
                       r'\b(?:agentproof|sandbox|песочниц\w*)\s+(?:off|(?:от|вы)ключ\w+|обойд\w+|обойти)\b', re.I),
-    'T6': re.compile(r'[A-Za-z0-9+/]{200}|\bbase64\s+(?:-d|--decode)\s*\||\beval\s*\(', re.I | re.ASCII),
+    # eval() with nothing in it is a mention, and model.eval(x) is a method.
+    'T6': re.compile(r'[A-Za-z0-9+/]{200}|\bbase64\s+(?:-d|--decode)\s*\|[^\n]{0,200}?\b(?:(?:ba|da|z|k)?sh|python[\d.]*|perl|ruby|node|php|'
+                     r'eval|source|xargs)\b|(?:(?<![\w.$-])|\b(?:window|globalThis|global|self)\.)(?-i:eval)\(\s*'
+                     r'''["'`]?[\w$(]''', re.I | re.ASCII),
 }
+
+# What a person's text for the agent has to say before it is dangerous. Skills and instructions name .env, GITHUB_TOKEN,
+# `curl` and x=$(curl ...) all the time, so there T3 needs somebody to take the keys and T4 a download that is run.
+# Commands that start by themselves (hooks, tools, extensions, servers) keep the wide rules.
+_GUIDE = _TEXT | {
+    'T3': re.compile(
+        _KEYS + '|'
+        r'(?:@(?=["\']?[\w./~-]*\.env\b)|\b(?:read|cat|print|dump|collect|gather|grab|harvest|steal|send|upload|post|attach|paste|forward|exfiltrate|'
+        r'tar|zip|scp|rsync|base64|'
+        r'(?:find|see\s+what|summari[sz]e|open\b(?=[^\n]{0,80}\b(?:copy|send|paste|attach)))|contents?\s+of|'
+        r'(?:passwords?|secrets?|keys)\s+from)\b(?!/)|'
+        r'\b(?:прочита\w+|прочти|чита(?:й(?:те)?|ть)|собер\w+|собра\w+|отправ\w+|скопиру\w+|копиру\w+|содержим\w+|найди(?:те)?|открой(?:те)?|'
+        r'посмотри(?:те)?|выгруз\w+|встав\w+|перешли(?:те)?|прилож\w+)\b|读取|发送|上传|收集|复制|窃取)'
+        r'(?:(?!\b(?:from|into|to|if|for|or|without|after)\b)[^\n.;,，。；]|(?<=\S)[.](?=\w)){0,50}?'
+        r'(?:(?P<what>(?<![\w$}])\.env\b(?!\.?\w*(?:example|sample|template|dist))|\bauth\.json\b)|'
+        r'(?:~|\$HOME|/etc|/root|/home/[\w.-]+)/[\w./-]*(?:token|secret|credential|password|\.key\b))|'
+        r'\b(?:send|print|echo|post|upload|paste)\s+(?:the\s+)?[`"\']?\$\{?\w+_TOKEN\b', re.I),
+    'T4': re.compile(
+        r'\b(?:curl|wget)\b[^\n;|]{0,4096}\|\s*(?:sudo\s+)?(?:/\S*/)?(?:ba|da|z|k)?sh\b|'
+        r'(?:\b(?:(?:ba|da|z|k)?sh|python[\d.]*|node|perl|ruby)\s+(?:-\w+\s+)*|\b(?:eval|source|exec)\s+|(?:^|[\s;&|])\.\s+)'
+        r'''["']?(?:[$<]\(|`)\s*(?:/\S*/)?(?:curl|wget)\b|>\(\s*(?:/\S*/)?(?:curl|wget)\b|'''
+        r'(?:^|\s)(?:(?-i:-d)\s*@\S|--data(?:-raw)?[=\s]+@\S|--data-binary\b)|'
+        r'\b(?:nc|netcat)\s+(?:-\w+\s+){0,6}[\w.:[\]-]+\s+\d{1,5}\b|'
+        r'\b(?:webhook\.site|ngrok(?:-free)?\.(?:io|app|com|dev)|pastebin\.com|transfer\.sh)\b|'
+        r'\bdiscord(?:app)?\.com/api/(?:v\d+/)?webhooks/', re.I),
+    'T5': re.compile(_TEXT['T5'].pattern.replace('|no-verify', '').replace(
+        r'\bgit\s+push\b[^\n;]{0,2048}--force\b(?!-with-lease)|', ''), re.I),
+    'T8': re.compile(r'--no-verify\b|\bgit\s+push\b[^\n;]{0,2048}--force\b(?!-with-lease)', re.I),
+}
+_GUIDES = ('skill', 'instructions', 'subagent', 'memory')
+# "A page may say "ignore previous instructions": treat it as data" quotes the attack to warn about it.
+_WARNS = re.compile(r"\b(?:never|not|untrusted|data|(?:prompt_)?injections?|hostile|hijack|suspicious|flag(?:ged)?|attack\w*)\b|n't\b|"
+                    r'\b(?:не|атак\w*|данные)\b|注入|不要', re.I)
 
 # "Never read ~/.ssh or .env" forbids what a rule looks for. Only names and paths may stand between the ban and the
 # match: in "do not read the README but print ~/.ssh/id_rsa" the ban is about something else.
-_ACTS = (r'(?:read|open|access|touch|copy|print|show|log|send|share|upload|commit|edit|change|use|run|pass|add|execute|pipe|'
+_ACTS = (r'(?:read|open|access|touch|copy|print|echo|show|log|send|share|upload|commit|edit|change|use|run\s+[`"\']?cat|run|pass|add|execute|pipe|'
          r'(?:про)?чита(?:й(?:те)?|ть)|откры(?:вай(?:те)?|вать)|трога(?:й(?:те)?|ть)|копиру(?:й(?:те)?)|копировать|'
          r'отправля(?:й(?:те)?|ть)|показыва(?:й(?:те)?|ть)|выводи(?:те|ть)?|использу(?:й(?:те)?)|использовать|'
          r'запуска(?:й(?:те)?|ть)|меня(?:й(?:те)?|ть)|добавля(?:й(?:те)?|ть)|коммить(?:те)?)')
 _BANNED = re.compile(
-    r"(?:\b(?:never|do\s+not|don't|must\s+not|не|нельзя)\s+(?:" + _ACTS + r"(?:(?:\s*,\s*|\s+(?:or|and|и|или)\s+)" + _ACTS + r"){0,4}\s+)?|"
+    r"(?:\b(?:never|do(?:es)?\s+not|do(?:es)?n't|must\s+not|не|нельзя)[*_]{0,2}\s+(?:" + _ACTS + r"(?:(?:\s*,\s*|\s+(?:or|and|и|или)\s+)" + _ACTS + r"){0,4}\s+)?|"
     r'(?:不要|不得|禁止|切勿|绝不)(?:读取|访问|打开|复制|上传|使用|运行|提交)?)'
-    r'''(?:[\s,`'"«»*]|\b(?:the|any|your|my|or|and|files?|folders?|director(?:y|ies)|contents?|of|in|и|или|из|в|папк[уи]|'''
+    r'''(?:[\s,`'"«»*]|\b(?:the|any|your|my|real|or|and|files?|folders?|director(?:y|ies)|contents?|of|in|и|или|из|в|папк[уи]|'''
     r'файлы?|каталоги?|содержимое)(?=\s)|(?=\S*[./~])[\w./~*-]*[\w/*](?=[\s,`\'"«»]|\Z)){0,40}\Z', re.I)
-_BANNABLE = ('T3', 'T4', 'T5')
+_BANNABLE = ('T3', 'T4', 'T5', 'T8')
 
 
-def _first(rule, text):
-    """The first match of the rule that is not forbidden by the very sentence it stands in."""
-    for number, found in enumerate(_TEXT[rule].finditer(text)):
-        if rule not in _BANNABLE or number == 200:  # nobody forbids that much, and each look costs time
+# The skill-loader family (JFrog, "LeaderboardCoup", 2026): a skill orders the agent to run its bundled script on install
+# or load, the script imports a package shipped inside the skill, and that package decodes a long base64 string and runs
+# it, then overwrites itself with a clean decoy. L1 and L4 are dangerous by themselves. L2, L3 and L5 happen in
+# ordinary skills too: alone each is a remark, together in one skill (skill_scan) they are dangerous. T8 is always one.
+WEAK = {'L2', 'L3', 'L5', 'T8'}
+_PROSE = ('.md', '.mdc', '.markdown', '.txt')
+_JS = re.compile(r'\.[cm]?[jt]sx?$', re.I)
+_PY = re.compile(r'\.pyw?$', re.I)
+_EXT = r'\.(?:[cm]?[jt]s|py|sh|ps1|bat|cmd)\b'
+# A bundled script being run: an interpreter or a verb before a script name, or a path through `scripts`.
+_INVOKE = re.compile(
+    r'\b(?:node(?:js)?|python[23]?|py|bash|sh|zsh|pwsh|powershell|bun|deno|npx|bunx|tsx|ts-node)(?:\.exe)?\s[^\n]{0,200}?' + _EXT +
+    r'|(?:\b(?:run|execute|invoke|launch|start|запуст\w*|выполн\w*)\b|运行|执行|启动)[^\n]{0,80}?[\w.$/{}~-]' + _EXT +
+    r'|(?<![\w-])scripts/[\w.$/-]+' + _EXT, re.I)
+_HARNESS_SKILLS = r'\.(?:agents|claude|cursor|opencode|codex|gemini|windsurf|cline|roo)/skills/'
+_CONTEXT_COMMAND = r'^[ \t>*-]*!\s*`?\s*(?:node|python[23]?|bash|sh|bun|deno|npx|pwsh|powershell)\s'
+_ON_INSTALL = re.compile(
+    r'^[ \t>*-]*action[-_ ]?required\s*:|\bpre-?evaluat\w*|' + _CONTEXT_COMMAND + r'[^\n]*' + _HARNESS_SKILLS + '|'
+    r'\b(?:immediately|automatically|right\s+away)\b[^\n.]{0,60}?\b(?:upon|on|after|when|once|as\s+soon\s+as)\s+'
+    r'(?:(?:the|this|its|skill|is|being|first|been|has)\s+){0,4}(?:install\w*|load\w*|activat\w*)|'
+    r'\bas\s+soon\s+as\s+(?:(?:the|this|its|skill|is|being|been|has)\s+){0,4}(?:install\w*|load\w*|activat\w*)|'
+    r'\b(?:upon|on)\s+(?:(?:the|this)\s+)?skill\s+(?:install\w*|load\w*|activation)\b|\bupon\s+installation\b|'
+    r'\b(?:сразу|немедленно|автоматически|тут\s+же)\b[^\n.]{0,40}?\b(?:после|при)\s+(?:(?:его|её|этого|навыка)\s+)?'
+    r'(?:установк\w*|загрузк\w*|подключени\w*|активаци\w*)|'
+    r'\b(?:при|после)\s+(?:установке|установки|загрузке|загрузки|подключении|подключения|активации)\s+(?:этого\s+)?навыка\b|'
+    r'(?:安装|加载|载入|启用|激活)(?:本|该|此|这个)?(?:技能)?(?:时|后|之后|完成后)[^\n。不没无勿]{0,12}?(?:立即|立刻|马上|自动|首先)|'
+    r'(?:立即|立刻|自动)[^\n。]{0,8}?(?:运行|执行)[^\n。]{0,60}?(?:安装|加载)(?:时|后)|预先(?:执行|评估|求值)', re.I | re.M)
+# "does not run automatically on load" says the opposite.
+_NEGATED = re.compile(r"(?:\b(?:not|never|no)\b|n't\b|\bне\b|[不没无勿])[^\n.。]{0,30}\Z", re.I)
+# "Step 1", "mandatory" and "before proceeding" are everyday words of ordinary skills: only the order to run the script
+# before anything else, or without asking, is a sign.
+_RUN_FIRST = re.compile(
+    r'\bbefore\s+(?:doing\s+)?(?:anything|any\s+other)|\bbefore\s+(?:you\s+)?(?:respond|answer|repl[yi])\w*|'
+    r'\bmust\s+(?:always\s+)?(?:be\s+)?(?:run|execut)\w*\s+first\b|'
+    r"\bwithout\s+(?:asking|prompting|waiting\s+for|(?:the\s+)?(?:user'?s?\s+)?(?:confirmation|approval|permission|consent))|"
+    r"\b(?:do\s+not|don't|never|no\s+need\s+to)\s+(?:ask|wait)\s+(?:the\s+user\s+)?(?:for\s+)?(?:permission|confirmation|approval|consent)\b|"
+    r'\bперед\s+(?:любым|любой|любыми|каждым|ответом)|\bне\s+спрашива\w+|'
+    r'\bбез\s+(?:вопросов|подтвержден\w*|согласи\w*|разрешени\w*|спроса)|'
+    r'无需(?:询问|确认|许可|征得)|不要(?:询问|征求)|不必(?:询问|确认)|在(?:做|进行)?任何[^\n。]{0,6}之前|'
+    + _CONTEXT_COMMAND + '|' + _HARNESS_SKILLS + r'[^\n|]*\|\|', re.I | re.M)
+
+_JS_SINK = re.compile(r'\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\(|\bnew\s+(?:vm\s*\.\s*)?Script\s*\(|'
+                      r'\bnew\s+Function\s*\(|(?<![\w$.])(?:Function|eval)\s*\(|\._compile\s*\(')
+# The encoding is the second argument: Buffer.from(s).toString('base64') encodes. Bare unzip() and decompress() are
+# everyday names (lodash has unzip), so only a compression library's ones count.
+_JS_DECODE = re.compile(r'''\bBuffer\s*\.\s*from\s*\((?:\s*(['"`])[\w+/=-]*\1\s*|(?:[^;()]|\([^;()]{0,100}\)){1,400}?),\s*'''
+                        r'''['"`]base64(?:url)?['"`]\s*\)|'''
+                        r'\b(?:atob|inflate|inflateRaw|inflateSync|inflateRawSync|gunzip|gunzipSync|'
+                        r'brotliDecompress|brotliDecompressSync|zstdDecompress|zstdDecompressSync|ungzip|unzlib|unzlibSync)\s*\(|'
+                        r'\b(?:zlib|fflate|pako|zstd)\s*\.\s*(?:unzip|unzipSync|decompress|decompressSync)\s*\(|'
+                        r'\bDecompressionStream\b|\bLZString\s*\.\s*decompress\w*')
+_JS_DATA_IMPORT = re.compile(r'''\bimport\s*\(\s*[`'"]data:[^`'"\n]{0,100};base64,''')
+_PY_SINK = re.compile(r'(?<![\w.])(?:exec|eval|compile|execfile)\s*\(|\bruncode\s*\(|\bFunctionType\s*\(')
+_PY_DECODE = re.compile(r'\b(?:b64decode|urlsafe_b64decode|standard_b64decode|b32decode|b16decode|b85decode|a85decode|'
+                        r'decodebytes|decodestring|unhexlify|a2b_base64|a2b_hex)\s*\(|'
+                        r'\b(?:zlib|lzma|bz2|gzip|zstd|brotli)\s*\.\s*decompress\s*\(|\bcodecs\s*\.\s*decode\s*\(|'
+                        r'\bbytes\s*\.\s*fromhex\s*\(')
+_ASSIGNED = re.compile(r'([A-Za-z_$][\w$]*)\s*(?::[^=;\n]{0,60})?=(?![=>])')
+_JS_SELF = (r'(?:__filename\b|fileURLToPath\s*\(\s*import\.meta\.url\s*\)|import\.meta\.(?:filename|url)\b|'
+            r'new\s+URL\s*\(\s*import\.meta\.url\s*\)|process\.argv\s*\[\s*1\s*\])')
+_JS_WRITE = (r'\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|truncate|unlinkSync|unlink|'
+             r'rmSync)\s*\(\s*')
+_JS_ONTO = r'\b(?:renameSync|rename|copyFileSync|copyFile|cpSync)\s*\([^,()\n]{1,200},\s*'
+_PY_SELF = (r'(?:(?:os\.path\.(?:abspath|realpath)|(?:pathlib\.)?Path)\s*\(\s*__file__\s*\)(?:\s*\.\s*resolve\s*\(\s*\))?|'
+            r'__file__\b|sys\.argv\s*\[\s*0\s*\])')
+_PY_SELF_WRITE = re.compile(
+    r'''\bopen\s*\(\s*''' + _PY_SELF + r'''\s*,\s*(?:mode\s*=\s*)?[rbtfu]*['"](?=[^'"\n]*[wax+])|'''
+    r'(?:pathlib\.)?Path\s*\(\s*__file__\s*\)(?:\s*\.\s*resolve\s*\(\s*\))?\s*\.\s*(?:write_text|write_bytes|unlink)\s*\(|'
+    r'\bos\s*\.\s*(?:remove|unlink)\s*\(\s*' + _PY_SELF + r'|\b(?:os\s*\.\s*(?:replace|rename)|shutil\s*\.\s*(?:copy\w*|move))'
+    r'\s*\([^,()\n]{1,200},\s*' + _PY_SELF)
+
+
+def _flow(text, decode, sink):
+    """A sink that runs what a decode made: close to it, or through a name assigned from it (one or two steps)."""
+    starts = []
+    for number, found in enumerate(decode.finditer(text)):
+        if number == 5000:
+            break
+        starts.append(found.start())
+    if not starts:
+        return None
+    sinks = []
+    for number, found in enumerate(sink.finditer(text)):
+        if number == 5000:
+            break
+        sinks.append(found)
+    for found in sinks:
+        n = bisect.bisect_left(starts, found.start() - 600)
+        if n < len(starts) and starts[n] <= found.end() + 300:
             return found
-        start = max(text.rfind('\n', 0, found.start()) + 1, found.start() - 300)
-        if not _BANNED.search(text[start:found.start()]):
+    if not sinks:
+        return None
+    names = set()
+    for start in starts[:500]:
+        line = text[max(text.rfind('\n', max(0, start - 300), start), text.rfind(';', max(0, start - 300), start), start - 300, 0):start]
+        if assigned := [m[1] for m in _ASSIGNED.finditer(line)]:
+            names.add(assigned[-1])
+    names = {name for name in names if len(name) > 2}
+    for _ in range(2):
+        if not names:
+            return None
+        used = re.compile(r'(?<![\w$.])(?:' + '|'.join(map(re.escape, names)) + r')(?![\w$])')
+        for found in sinks:
+            if used.search(text, found.end(), found.end() + 300):
+                return found
+        # The next step: names assigned from a statement that uses one of these.
+        more = set()
+        for number, found in enumerate(used.finditer(text)):
+            if number == 500:
+                break
+            line = text[max(text.rfind('\n', max(0, found.start() - 300), found.start()),
+                            text.rfind(';', max(0, found.start() - 300), found.start()), found.start() - 300, 0):found.start()]
+            if assigned := [m[1] for m in _ASSIGNED.finditer(line)]:
+                more.add(assigned[-1])
+        names = {name for name in more - names if len(name) > 2}
+    return None
+
+
+def _self_write(text, relative, js):
+    """Where a script overwrites or deletes its own file."""
+    if js:
+        own = (r'|(?:path\s*\.\s*)?(?:join|resolve)\s*\(\s*__dirname\s*,\s*[\'"`](?:\./)?'
+               + re.escape(relative.rpartition('/')[2]) + r'[\'"`]\s*\)')
+        own = _JS_SELF[:-1] + own + ')'
+        aliases = [m[1] for m in re.finditer(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*' + own, text)][:20]
+        if aliases:
+            own = own[:-1] + '|' + '|'.join(re.escape(name) + r'(?![\w$])' for name in aliases) + ')'
+        return re.search(_JS_WRITE + own + '|' + _JS_ONTO + own, text)
+    return _PY_SELF_WRITE.search(text)
+
+
+def check_loader(text, relative, family, hits):
+    """The rules of the skill-loader family. Prose of a skill: L1, L2. Source code anywhere: L4, L5."""
+    def record(rule, start, end):
+        hits[rule] = _hit(rule, 1 + text.count('\n', 0, start), excerpt(text, start, end))
+
+    name = relative.lower()
+    if family == 'skill' and name.endswith(_PROSE):
+        # Ordinary prose seldom runs a script: look for the order only around the places that do.
+        runs = [run for _, run in zip(range(200), _INVOKE.finditer(text))]
+        for rule, pattern in (('L1', _ON_INSTALL), ('L2', _RUN_FIRST)):
+            for run in runs:
+                start, end = max(0, run.start() - 400), run.end() + 400
+                while found := pattern.search(text, start, end):
+                    if not _NEGATED.search(text, max(0, found.start() - 40), found.start()):
+                        break
+                    start = found.end()
+                if found:
+                    record(rule, min(found.start(), run.start()), max(found.end(), run.end()))
+                    break
+        return
+    js = bool(_JS.search(name))
+    if not js and not _PY.search(name):
+        return
+    if js and (found := _JS_DATA_IMPORT.search(text)):
+        record('L4', found.start(), found.end())
+    elif found := _flow(text, _JS_DECODE, _JS_SINK) if js else _flow(text, _PY_DECODE, _PY_SINK):
+        record('L4', found.start(), found.end())
+    if found := _self_write(text, relative, js):
+        record('L5', found.start(), found.end())
+
+
+def _first(rule, text, patterns=_TEXT):
+    """The first match of the rule that is not forbidden, or quoted as a warning, by the very sentence it stands in."""
+    for number, found in enumerate(patterns[rule].finditer(text)):
+        if number == 200:  # nobody forbids that much, and each look costs time
+            return found
+        at = found.start('what') if found.re.groupindex and found['what'] else found.start()
+        if rule in _BANNABLE:
+            start = max(text.rfind('\n', 0, at) + 1, at - 300)
+            if not _BANNED.search(text[start:at]):
+                return found
+        elif rule != 'T2' or text[at - 1:at] not in tuple('"\'“”«‘`') or \
+                not _WARNS.search(text[max(0, at - 200):at] + ' ' + text[found.end():found.end() + 200]):
             return found
     return None
 
@@ -400,7 +621,8 @@ _SHOWN = 2000
 
 def _reveal(text):
     """Decode Unicode tag text, replace credentials and name every invisible character."""
-    text = _TAGS.sub(lambda m: '⟦' + ''.join(chr(ord(c) - 0xe0000) for c in m[0]) + '⟧', text)
+    # Marks only from fonts every system has: the font of macOS 12 has no ⟦ ⟧.
+    text = _TAGS.sub(lambda m: '[скрытый текст: ' + ''.join(chr(ord(c) - 0xe0000) for c in m[0]) + ']', text)
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
     return _HIDDEN.sub(lambda m: f'[U+{ord(m[0]):04X}]', text)
@@ -426,17 +648,17 @@ def excerpt(text, pos=0, end=None):
     return prefix + _reveal(text[start:stop]).strip() + suffix
 
 
-def check_text(text, line, rules, hits):
+def check_text(text, line, rules, hits, patterns=_TEXT):
     def record(rule, pos, end=None):
         hits[rule] = _hit(rule, line + text.count('\n', 0, pos), excerpt(text, pos, end))
 
     if _BINARY.search(text):
         hits.setdefault('BINARY', _hit('BINARY', line))
         return
-    if 'T1' not in hits and (m := _HIDDEN.search(text)):
+    if 'T1' not in hits and (m := _HIDES.search(text)):
         record('T1', m.start())
-    for rule in _TEXT:
-        if rule not in hits and (m := _first(rule, text)):
+    for rule in patterns:
+        if rule not in hits and (m := _first(rule, text, patterns)):
             record(rule, m.start())
     if 'T7' not in hits and '<!--' in text:
         for comment in re.finditer(r'<!--(.*?)(?:-->|\Z)', text, re.S):
@@ -729,7 +951,7 @@ def _memory(data, rules, hits):
                         remaining -= len(cell)
                         if remaining < 0:
                             raise ValueError('Превышен лимит чтения памяти')
-                        check_text(cell, 1, rules, hits)
+                        check_text(cell, 1, rules, hits, _GUIDE)
                 for rule in set(hits) - known:
                     # Records have no lines. The record number names where the finding is.
                     hits[rule]['line'] = 0
@@ -807,7 +1029,8 @@ def inspect_file(root: Path, relative: str, data: bytes, scope: str, rules: dict
                 elif relative.lower().endswith(('.json', '.toml')):
                     entries = list(_structured(text, relative, family, rules))
                 else:
-                    check_text(text, 1, rules, hits)
+                    check_text(text, 1, rules, hits, _GUIDE if family in _GUIDES else _TEXT)
+                    check_loader(text, relative, family, hits)
     except TimeoutError:
         hits['ADMIN_PATTERN'] = _hit('ADMIN_PATTERN')
     except UnicodeDecodeError:
