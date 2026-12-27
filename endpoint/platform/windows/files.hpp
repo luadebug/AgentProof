@@ -42,7 +42,8 @@ inline Handle beneath(HANDLE root, const std::string& relative, ACCESS_MASK acce
         current = std::move(next); begin = end + 1;
     }
 }
-inline Handle root(const fs::path& path, ACCESS_MASK access = FILE_LIST_DIRECTORY | FILE_TRAVERSE, bool local = true) {
+inline Handle root(const fs::path& path, ACCESS_MASK access = FILE_LIST_DIRECTORY | FILE_TRAVERSE, bool local = true,
+                   bool pin = true) {
     if (!path.is_absolute() || path.native().find(L'\0') != std::wstring::npos)
         throw std::runtime_error("Expected an absolute project directory");
     if (local && (path.native().starts_with(L"\\\\") || GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED))
@@ -54,7 +55,9 @@ inline Handle root(const fs::path& path, ACCESS_MASK access = FILE_LIST_DIRECTOR
     const auto relative = path.relative_path();
     for (auto part = relative.begin(); part != relative.end(); ++part) {
         const auto wanted = std::next(part) == relative.end() ? access : FILE_TRAVERSE;
-        auto next = child(dir, part->native(), wanted, FILE_OPEN, FILE_DIRECTORY_FILE, 0, true);
+        // The agent may keep the workspace root open with DELETE access: a pinned open of it is refused.
+        auto next = child(dir, part->native(), wanted, FILE_OPEN, FILE_DIRECTORY_FILE, 0,
+                          pin || std::next(part) != relative.end());
         check(next.valid(), "Cannot open project entry safely"); dir = std::move(next);
     }
     if (local) {

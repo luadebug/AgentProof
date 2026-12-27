@@ -13,7 +13,7 @@ constexpr std::size_t preview_bytes = 65536;
 void current(bool ok) { if (!ok) fail("Project or proposal changed. A fresh review is required"); }
 bool directory(const json& info) { return info.at("type") == "directory"; }
 std::uint64_t ticks(const FILETIME& time) { return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime; }
-json metadata(HANDLE file) {
+json metadata(HANDLE file, bool disk = false) {
     BY_HANDLE_FILE_INFORMATION st{}; FILE_BASIC_INFO basic{};
     win::check(GetFileInformationByHandle(file, &st) && GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic), "Inspect project entry");
     if (st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) fail("Links and nested mounts are not supported");
@@ -30,7 +30,8 @@ json metadata(HANDLE file) {
     if (GetFileInformationByHandleEx(file, FileStreamInfo, streams.data(), static_cast<DWORD>(streams.size()))) {
         auto row = reinterpret_cast<const FILE_STREAM_INFO*>(streams.data());
         for (;;) {
-            if (std::wstring(row->StreamName, row->StreamNameLength / sizeof(wchar_t)) != L"::$DATA")
+            const std::wstring_view stream(row->StreamName, row->StreamNameLength / sizeof(wchar_t));
+            if (stream != L"::$DATA" && !(disk && stream == L":Zone.Identifier:$DATA"))
                 fail("Cannot safely replace a file with extended attributes");
             if (!row->NextEntryOffset) break;
             row = reinterpret_cast<const FILE_STREAM_INFO*>(reinterpret_cast<const unsigned char*>(row) + row->NextEntryOffset);
@@ -166,16 +167,39 @@ std::wstring full(HANDLE file) {
     win::check(n && n < name.size(), "Resolve pinned project directory"); return std::wstring(name.data(), n);
 }
 std::string scratch() { unsigned char bytes[16]; platform::random_bytes(bytes, sizeof bytes); return ".agentproof-" + hex(bytes, sizeof bytes); }
-void check_old(HANDLE file, const json& expected, bool moved) {
-    const auto now = metadata(file);
+void check_old(HANDLE file, const json& expected, bool moved, bool disk = false) {
+    const auto now = metadata(file, disk);
     current(now.at("id") == expected.at("id") && now.at("mode") == expected.at("mode") && directory(now) == directory(expected));
     if (directory(now)) { win::children(file, [](const auto&) { fail("Directory is no longer empty"); }); return; }
     current(now.at("size") == expected.at("size") && now.at("mtime") == expected.at("mtime"));
     if (!moved) current(now.at("ctime") == expected.at("ctime"));
     current(transfer(file, now.at("size")) == expected.at("sha256").get_ref<const std::string&>());
-    const auto after = metadata(file); current(after == now);
+    const auto after = metadata(file, disk); current(after == now);
 }
 }
+json version(const path& root, const std::string& name, const json* cached, const path& stage) {
+    relative(name);
+    auto dir = win::root(root, GENERIC_READ | READ_CONTROL, true, false);
+    auto file = open(dir, name);
+    auto info = metadata(file, true);
+    if (directory(info)) return info;
+    if (stage.empty() && cached && cached->contains("sha256")) {
+        info["sha256"] = cached->at("sha256");
+        if (info == *cached) return info;
+        info.erase("sha256");
+    }
+    win::Handle out;
+    if (!stage.empty()) {
+        auto target = win::root(stage, GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
+        out = win::beneath(target, name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, FILE_NON_DIRECTORY_FILE);
+        win::check(out.valid(), "Create staged file");
+    }
+    auto hash = transfer(file, info.at("size"), out.value);
+    current(metadata(file, true) == info);
+    info["sha256"] = std::move(hash);
+    return info;
+}
+
 json snapshot(const path& root, const path& destination, const json* policy) {
     auto source = win::root(root, GENERIC_READ | READ_CONTROL); auto info = metadata(source); win::Handle copy;
     if (!destination.empty()) {
@@ -193,6 +217,18 @@ json snapshot(const path& root, const path& destination, const json* policy) {
 json preview(const path& original, const path& proposed, const std::string& name) {
     relative(name); return {{"before", view(original, name)}, {"after", view(proposed, name)}};
 }
+static json commit_one(HANDLE target, HANDLE sealed, const std::string& rel, const json* old, const json* next,
+                       bool disk = false, bool from_agent = false);
+
+void publish(const path& root, const std::string& name, const json* before, const path& stage, const json* after,
+             bool from_agent) {
+    relative(name);
+    auto dir = win::root(root, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, true, false);
+    auto parent = open(dir, parent_name(name), GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
+    auto sealed = win::root(stage, GENERIC_READ | READ_CONTROL);
+    commit_one(parent, sealed, name, before, after, true, from_agent);
+}
+
 void apply(const path& root, const path& staged, const json& baseline, const json& proposed,
            const std::vector<std::string>& selected, const std::function<void(const std::string&, bool)>& progress) {
     const auto order = plan(baseline, proposed, selected);
@@ -206,10 +242,19 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
     auto sealed = win::root(staged, GENERIC_READ | READ_CONTROL);
     const auto& before = baseline.at("entries"); const auto& after = proposed.at("entries"); json directories = json::object();
     for (const auto& rel : order) {
-        progress(rel, false); const auto parent = parent_name(rel), leaf = leaf_name(rel);
+        progress(rel, false); const auto parent = parent_name(rel);
         auto target = parent.empty() ? win::duplicate(project) : open(project, parent, GENERIC_READ | GENERIC_WRITE | READ_CONTROL);
         current(metadata(target).at("id") == (parent.empty() ? baseline.at("root") : directories.contains(parent) ? directories.at(parent) : before.at(parent)).at("id"));
-        const auto old = lookup(before, rel), next = lookup(after, rel); const auto temp = scratch(), backup = scratch();
+        const auto next = lookup(after, rel);
+        auto created = commit_one(target, sealed, rel, lookup(before, rel), next);
+        if (next && directory(*next)) directories[rel] = std::move(created);
+        progress(rel, true);
+    }
+}
+
+static json commit_one(HANDLE target, HANDLE sealed, const std::string& rel, const json* old, const json* next,
+                       bool disk, bool from_agent) {
+        const auto leaf = leaf_name(rel), temp = scratch(), backup = scratch();
         win::Handle prepared, previous; json created; bool published = false, displaced = false;
         try {
             if (next) {
@@ -228,9 +273,18 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
                         win::check(SetFileInformationByHandle(prepared, FileBasicInfo, &attributes, sizeof attributes), "Preserve file attributes");
                     }
                 }
-                created = metadata(prepared);
+                // Attach the Internet zone to the private temporary file, before Explorer can see the final name.
+                if (!dir && from_agent) {
+                    const auto stream = full(prepared) + L":Zone.Identifier";
+                    win::Handle zone(CreateFileW(stream.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                        FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+                    win::check(zone.valid(), "Mark session file as untrusted");
+                    constexpr char mark[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+                    win::write(zone, mark, sizeof(mark) - 1);
+                }
+                created = metadata(prepared, disk);
             }
-            if (old) { previous = open(target, leaf, GENERIC_READ | DELETE | READ_CONTROL); check_old(previous, *old, false); }
+            if (old) { previous = open(target, leaf, GENERIC_READ | DELETE | READ_CONTROL); check_old(previous, *old, false, disk); }
             if (old && next && !directory(*old) && !directory(*next)) {
                 // ReplaceFile opens the replaced and replacement files itself, so close our handles (which request
                 // DELETE access) first, or its opens fail with a sharing violation.
@@ -243,21 +297,20 @@ void apply(const path& root, const path& staged, const json& baseline, const jso
                 if (old) { win::rename(previous, target, win::wide(backup), false); displaced = true; }
                 if (next) { win::rename(prepared, target, win::wide(leaf), false); published = true; }
             }
-            if (old) { auto saved = open(target, backup, GENERIC_READ | DELETE | READ_CONTROL); check_old(saved, *old, true); win::remove(saved); }
-            if (next && directory(*next)) directories[rel] = metadata(prepared);
+            if (old) { auto saved = open(target, backup, GENERIC_READ | DELETE | READ_CONTROL); check_old(saved, *old, true, disk); win::remove(saved); }
+            if (next && directory(*next)) created = metadata(prepared);
         } catch (...) {
             // Keep the old entry until its identity and bytes pass the post-publication check.
             if (displaced) {
                 auto saved = open(target, backup, GENERIC_READ | DELETE | READ_CONTROL, true);
                 if (saved) {
-                    if (published) { auto now = open(target, leaf, GENERIC_READ | DELETE | READ_CONTROL); current(metadata(now).at("id") == created.at("id")); win::remove(now); now.reset(); }
+                    if (published) { auto now = open(target, leaf, GENERIC_READ | DELETE | READ_CONTROL); current(metadata(now, disk).at("id") == created.at("id")); win::remove(now); now.reset(); }
                     win::rename(saved, target, win::wide(leaf), false);
                 }
             }
             if (prepared && !published) win::remove(prepared);
             throw;
         }
-        progress(rel, true);
-    }
+        return created;
 }
 }

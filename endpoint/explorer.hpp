@@ -7,6 +7,9 @@
 #include <functional>
 
 namespace explorer {
+// Only danger and model doubt require a decision; ordinary scanner notes do not.
+std::string level(const state::json& findings);
+
 // files ID [FOLDER], add ID FOLDER ABSOLUTE_PATH..., admit ID KEY, discard ID KEY, read ID PATH [KEY], open ID PATH
 state::json command(const state::fs::path& home, const state::fs::path& dir, const state::Args& args);
 

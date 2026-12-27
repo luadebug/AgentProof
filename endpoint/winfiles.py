@@ -13,6 +13,8 @@ A.GetSecurityInfo.argtypes = [W.HANDLE, ctypes.c_int, W.DWORD, ctypes.c_void_p, 
 A.GetAce.argtypes = [ctypes.c_void_p, W.DWORD, ctypes.POINTER(ctypes.c_void_p)]
 A.SetFileSecurityW.argtypes = [W.LPCWSTR, W.DWORD, ctypes.c_void_p]
 K.GetFileInformationByHandle.argtypes = [W.HANDLE, ctypes.c_void_p]
+K.GetFinalPathNameByHandleW.argtypes = [W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD]
+K.GetLongPathNameW.argtypes = [W.LPCWSTR, W.LPWSTR, W.DWORD]
 K.LockFileEx.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, W.DWORD, ctypes.c_void_p]
 K.UnlockFileEx.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, ctypes.c_void_p]
 
@@ -27,24 +29,39 @@ class Info(ctypes.Structure):
 def pinned(path, access=0x80000000, directory=False):
     path = Path(path).absolute()
     handles = []
-    try:
-        for ancestor in reversed(path.parents):
-            handle = K.CreateFileW(str(ancestor), 0x80, 3, None, 3, 0x02200000, None)
-            if handle == winipc.INVALID:
-                raise ctypes.WinError(ctypes.get_last_error())
-            handles.append(handle)
-            info = Info()
-            if not K.GetFileInformationByHandle(handle, ctypes.byref(info)) or info.attributes & 0x400:
-                raise OSError('Links and reparse points are not supported')
-        handle = K.CreateFileW(str(path), access | 0x20000 | 0x80, 3, None, 3, 0x02200000, None)
+    shared = False
+
+    def hold(entry, wanted):
+        nonlocal shared
+        handle = K.CreateFileW(str(entry), wanted, 3, None, 3, 0x02200000, None)
+        if handle == winipc.INVALID and ctypes.get_last_error() == 32:
+            # The running session keeps its workspace open with DELETE access: such an entry cannot be pinned.
+            handle = K.CreateFileW(str(entry), wanted, 7, None, 3, 0x02200000, None)
+            shared = True
         if handle == winipc.INVALID:
             raise ctypes.WinError(ctypes.get_last_error())
         handles.append(handle)
+        return handle
+
+    try:
+        for ancestor in reversed(path.parents):
+            handle = hold(ancestor, 0x80)
+            info = Info()
+            if not K.GetFileInformationByHandle(handle, ctypes.byref(info)) or info.attributes & 0x400:
+                raise OSError('Links and reparse points are not supported')
+        handle = hold(path, access | 0x20000 | 0x80)
         info = Info()
         if not K.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise ctypes.WinError(ctypes.get_last_error())
         if bool(info.attributes & 0x10) != directory or info.attributes & 0x400 or (not directory and info.links != 1):
             raise OSError('Only unlinked regular files and directories are supported')
+        if shared:  # An unpinned folder could have been swapped for a link: see where the handle really leads.
+            real, expected = (ctypes.create_unicode_buffer(32768) for _ in range(2))
+            if not K.GetFinalPathNameByHandleW(handle, real, 32768, 0) or \
+                    not K.GetLongPathNameW(str(path), expected, 32768):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if os.path.normcase(real.value.removeprefix('\\\\?\\')) != os.path.normcase(expected.value):
+                raise OSError('Links and reparse points are not supported')
         yield handle
     finally:
         for handle in reversed(handles):

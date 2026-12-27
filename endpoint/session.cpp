@@ -376,12 +376,18 @@ json dispatch(const Args& args) {
     require(!platform::privileged(), "Run as an ordinary user");
     require(!args.empty(), "Commands: start, run, demo, launch, create, attach, resume, finish, intervene, show, list, "
                            "preview, decide, stop, files, add, admit, discard, read, open, events, policy, connections, "
-                           "configure, probe, inventory, configs, storage");
+                           "configure, probe, analyzer, inventory, configs, storage");
     const auto& cmd = args.front();
     // Inference profiles and secrets belong to the broker; this process never sees credentials.
     if (cmd == "connections" || cmd == "configure" || cmd == "probe") return agent::broker(args);
     const auto home = platform::state_root();
     if (cmd == "policy") return policy(home);
+    // The analysis model: the keys it gets are copied there from a connection and never come back.
+    if (cmd == "analyzer") {
+        Args rest{home.string()};
+        rest.insert(rest.end(), args.begin() + 1, args.end());
+        return agent::helper("analyzer.py", rest);
+    }
     if (cmd == "storage") return store::command(home, args);
     if (cmd == "configs") return configs::command(home, Args(args.begin() + 1, args.end()));
     if (cmd == "inventory") return agent::inventory(home);
@@ -419,7 +425,7 @@ json dispatch(const Args& args) {
     const auto dir = store::session(home, args[1]);
     if (cmd == "preview" || cmd == "accept" || cmd == "decide") return review(dir, args);
     if (cmd == "show") return visible(observed(dir));
-    if (cmd == "files" || cmd == "add" || cmd == "admit" || cmd == "discard" || cmd == "read" || cmd == "open") {
+    if (cmd == "disk" || cmd == "files" || cmd == "add" || cmd == "admit" || cmd == "discard" || cmd == "read" || cmd == "open") {
         observed(dir);
         return explorer::command(home, dir, args);
     }

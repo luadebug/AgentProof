@@ -2,6 +2,7 @@
 #include "agent.hpp"
 #include "configs.hpp"
 #include "explorer.hpp"
+#include "disk.hpp"
 #include "isolation.hpp"
 #include "store.hpp"
 #include "tools.hpp"
@@ -57,6 +58,7 @@ void seal(const fs::path& dir, json& doc, json rules) {
     auto baseline = load(dir / "baseline.json");
     propose(dir, doc, std::move(baseline), std::move(proposal), rules);
     doc["connection"] = "disconnected";
+    disk::remove_folder(dir);
     for (const char* name : {"workspace", "home", "home-mnt", "mnt"}) fs::remove_all(dir / name);
 }
 
@@ -161,6 +163,8 @@ json attach(const fs::path& home, const fs::path& dir) {
         std::optional<agent::Connection> connection;
         std::optional<workspace::Filesystem> filesystem, private_home;
         std::optional<isolation::Agent> sandbox;
+        std::optional<disk::Mirror> disk_view;
+        fs::remove(dir / "disk-status");
         std::vector<std::unique_ptr<isolation::Agent>> windows; // programs the employee opened files with
         tools::Mounts kit;
         if (outcome.empty()) try {
@@ -255,6 +259,9 @@ json attach(const fs::path& home, const fs::path& dir) {
                 windows.push_back(std::make_unique<isolation::Agent>(
                     isolation::Launch{dir, doc, rules, resumed, kit, isolation::viewer(rules, path)}));
             });
+            if (started && !disk_view && fs::exists(dir / "disk.json"))
+                disk_view.emplace(dir, doc, rules, *filesystem);
+            if (disk_view) disk_view->poll();
             std::erase_if(windows, [](const auto& window) {
                 try {
                     window->started();
@@ -316,6 +323,11 @@ json attach(const fs::path& home, const fs::path& dir) {
             windows.clear();
             sandbox.reset();
         }
+        if (disk_view && outcome == "review" && !disk_view->finish()) {
+            outcome = "paused";
+            message = "Session disk has pending changes";
+        }
+        disk_view.reset();
         console.reset();
         if (started)
             doc["runtime"] = std::chrono::duration<double>(spent + (std::chrono::steady_clock::now() - began)).count();
@@ -362,6 +374,7 @@ json finish(const fs::path& home, const fs::path& dir) {
             json doc = load(dir / "session.json");
             require(doc.value("interactive", false) && (doc["state"] == "paused" || doc["state"] == "starting"),
                     "No agent session to finish");
+            require(!fs::exists(dir / "disk.json"), "Resume the session to synchronize the disk");
             try {
                 seal(dir, doc, policy(home));
             } catch (const std::exception& error) {

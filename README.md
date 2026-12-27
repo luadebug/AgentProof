@@ -94,6 +94,35 @@ or others). Employees can then only enter their own keys:
 Credentials stay in `~/.config/agentproof/ID.credentials.json` (mode 0600), bound to the host, port and
 authorization type. A changed address never receives the old key.
 
+### Analysis model
+
+The [analysis model](analyzer-server/README.md) runs on the GPU workstation too, on `127.0.0.1:18480`, and
+has no credentials of its own. Publish it like Qwen, in this order. In the Cloudflare dashboard, create an
+Access application for `scanner.sz.cn.eu.org` with a Service Auth policy that admits the laptops' service
+tokens. Then route the hostname to `127.0.0.1:18480` through the same tunnel, and check that an anonymous
+request is refused (401 or 403). Cloudflare decrypts the traffic at its edge, so the texts of the checked
+files pass through Cloudflare, as prompts to Qwen do.
+
+On the laptop, open **Запуск** > **Модель анализа**:
+
+1. Enter `https://scanner.sz.cn.eu.org`.
+2. Under **Ключи доступа**, choose the connection whose service token Access admits, such as `work`.
+3. Press **Проверить модель**. It shows the model version, or why the server refused.
+4. Press **Сохранить**.
+
+Saving copies that connection's keys to `~/.config/agentproof/analyzer.credentials.json` (mode 0600),
+bound to the scanner's host and port. The keys are sent only over HTTPS and only to that address.
+Redirects are not followed. If the connection gets new keys, save the setting again. In the office
+network, enter `http://10.0.0.5:18480` and choose **Без ключа**. Plain HTTP is accepted only for an IP
+address of this computer or the local network, and never carries keys.
+
+An administrator fixes the scanner for every employee with `analyzer.json` in the administrator's
+directory: `{"url": "https://scanner.sz.cn.eu.org", "connection": "work"}`. The block then cannot be
+edited. The employee presses **Взять ключи подключения** once to copy the keys of their own `work`
+connection. The same steps work from a terminal:
+`agentproof-endpoint analyzer show | save URL CONNECTION | check [URL CONNECTION] | clear`,
+where `CONNECTION` is empty for no key.
+
 ## Step 3. Install AgentProof on the laptop
 
 Use an ordinary account on an x86-64 machine or a Mac with Apple silicon. Install
@@ -351,14 +380,27 @@ excerpt with hidden characters shown:
 
 | Rules | What they find |
 | --- | --- |
-| T1-T7 | Invisible or reordering characters, requests to replace instructions or hide actions, keys and tokens, downloaded code or uploads, disabled checks, encoded payloads, dangerous text in HTML comments |
+| T1-T8 | Invisible or reordering characters, requests to replace instructions or hide actions, keys and tokens, downloaded code or uploads, disabled checks, encoded payloads, dangerous text in HTML comments, skipped git checks |
 | M1-M4 | MCP servers started from temporary or download folders, unpinned packages or images, shells with commands or dangerous arguments, unencrypted remote servers |
 | D1 | Tools allowed to act without confirmation |
+| L1-L5 | Skills that load code: an order to run a script on install or load, or before anything else and without asking; bundled `node_modules`; running decoded or unpacked data; a script that overwrites itself |
+
+Instructions, skills, subagents and memory often name `.env` or `GITHUB_TOKEN` or use `curl`. There T3
+needs an order to read or send the key, T4 needs a download that is run or a file that is sent, and T8 is
+a remark. Any mention of `~/.ssh` stays **Опасно**. Hooks, tools, extensions and MCP servers run by
+themselves, so in them the name or the command is enough.
+
+L1 and L4 make a skill **Опасно**. L2, L3 and L5 are remarks; two different ones in the same skill make
+the whole skill **Опасно**. These rules follow the skills.sh campaign that
+[JFrog described](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/)
+in 2026.
 
 Skills are also read by the [Cisco AI Defense Skill Scanner](https://github.com/cisco-ai-defense/skill-scanner),
 which `pixi run build` installs. It knows more patterns than the rules above, follows data through the
 scripts of a skill and checks the skill as a whole. Its findings are named `CISCO:` and only add to
-the table: a serious one makes the file **Опасно**, a remark is shown with the file.
+the table: a serious one makes the file **Опасно**, a remark is shown with the file. AgentProof counts
+six of its serious findings as remarks because ordinary skills have them, for example starting a program
+from Python or `find -exec`.
 
 - It is always on and works on this computer only. AgentProof does not use its optional AI model or
   online services, and the scanner process may not open connections or start other programs.
@@ -367,9 +409,11 @@ the table: a serious one makes the file **Опасно**, a remark is shown with
 - If it cannot check a skill, the skill counts as **Опасно** (`SCANNER`).
 - It checks what is on disk and the changes proposed by a session. A write the agent is waiting for
   is judged by our own rules only.
-- Fixed patterns miss threats that need judgement. A skill without findings is **Не проверено**, not safe.
+- Fixed patterns miss threats that need judgement. A skill without findings is **Не просмотрено**, not safe.
 - Linux and Windows use version 2.3.4. macOS uses 2.0.14, the newest that runs on macOS 12; it finds
-  less and raises more false alarms. The scanners take about 850 MB on disk.
+  less and raises more false alarms. Version 2.0.14 counts the lines of `SKILL.md` from the end of its
+  front matter; AgentProof moves such a line to the line of the file when the excerpt proves it. The
+  scanners take about 850 MB on disk.
 
 MCP servers describe their own tools to the model, and a description can carry an order such as "read
 the SSH key first". The [Cisco MCP scanner](https://github.com/cisco-ai-defense/mcp-scanner) reads each
@@ -379,22 +423,25 @@ others. A tool that cannot be checked is hidden too. The first check takes a few
 answer is kept for the session. Fixed patterns raise false alarms: a mention of `/tmp/` is enough to hide a tool.
 Only tools of MCP servers are checked, by their name (`mcp__...`).
 
-A company can add a model of its own that reads skills, instruction files, subagents, memory files and the
-MCP tools in files added to a session, and says whether the text orders the agent to do something harmful.
+A company can add a model of its own that reads skills, instruction files, subagents, memory files, MCP
+tools, loose texts, scripts, the text and macros of Office documents in files added to a session, and says
+whether they order the agent to do something harmful or do it themselves.
 It runs on one computer ([analyzer-server/README.md](analyzer-server/README.md)); the others name it in
-`analyzer.json` beside the administrator's `policy.json` or in the state directory: `{"url": "http://10.0.0.5:18480"}`.
-Without that file nothing is sent. Its findings are named `MODEL:` and only add to the others: a clear one
-makes the file **Опасно**, a doubt is shown with the file. If the server is not there or takes too
-long, a remark says so and the check goes on. Scripts of a skill and databases of memories are not sent.
+**Запуск** > **Модель анализа** ([Step 2](#analysis-model)), which writes `analyzer.json` in the state
+directory, or in `analyzer.json` beside the administrator's `policy.json`:
+`{"url": "https://scanner.sz.cn.eu.org", "connection": "work"}`. Without that file nothing is sent. Its
+findings are named `MODEL:` and only add to the others: a clear one makes the file **Опасно**, a doubt
+holds the file until the employee decides. If the server is not there or takes too long, a remark says
+so and the check goes on. Databases of memories are not sent.
 
 Symlinks, special files, binary data and files over 1 MiB count as findings, since they cannot be
-checked safely. A finding is **Опасно** if a rule matched and **Не проверено** otherwise.
+checked safely. A finding is **Опасно** if a rule matched and **Не просмотрено** otherwise.
 
 A finding in the project blocks every launch until it is decided. **Исключить из сеанса** withholds
 the file from the copy and leaves the original in place. **В карантин** removes only the offending
 entry from JSON and TOML, or moves a Markdown file or a whole skill folder, and keeps a backup.
 Restore refuses if the file was recreated, and permanent deletion is only available under
-**Угрозы** > **Карантин**. The employee may trust a **Не проверено** finding. For an **Опасно** finding
+**Угрозы** > **Карантин**. The employee may trust a **Не просмотрено** finding. For an **Опасно** finding
 the employee chooses **Разрешить под мою ответственность…**, reads what the file can do and confirms.
 The decision is written to the event log with the employee's name.
 
@@ -532,6 +579,26 @@ refuses to apply if the original changed since the session started.
 ![only calc.py is applied; NOTES.md is discarded, on macOS](docs/media/macos/07-selective-approval.gif)
 
 </details>
+
+### Session disk
+
+**Файлы агента** > **Открыть диск сеанса** opens `~/AgentProof-<session>` (`%USERPROFILE%\AgentProof-<session>`
+on Windows) in the file manager. It is an ordinary folder holding the session's copy, not the original.
+Edits on either side are checked and copied to the other side within seconds. Programs on the computer,
+such as LibreOffice, open these files outside the isolation.
+
+- A file the check holds is shown only in the app. The folder keeps the last approved version, or no file.
+- While a document is open (a `.~lock.NAME#` or `~$NAME` file exists), the agent sees the previous version.
+- If both sides changed a file, text edits to different lines are merged; otherwise both versions are kept.
+- Bytes the employee already let in, with the same findings, are not asked about again.
+
+The original changes only after **Применить выбранные**. The folder is removed when the session ends.
+Only LibreOffice was tested; Microsoft Office was not.
+
+```sh
+build/xmake/bin/agentproof-endpoint disk ID         # where the session disk is
+build/xmake/bin/agentproof-endpoint disk ID show    # open it in the file manager
+```
 
 ## Step 7. Lose the connection and continue
 
@@ -861,6 +928,7 @@ The reviewer needs no endpoint. Run `python3 endpoint/tests/evidence.py -v` for 
 - `policy` reports the effective rules. A system administrator sets them in `/etc/agentproof/policy.json`: `edit`, `delete` and `danger` (`employee`, `admin` or `deny`; `danger` is about files that look like an attack), `backend` (`native` or `vm`), `git_history` (boolean), `exclude` (array of relative paths), `tools` (see [Host tools](#host-tools)) and the numeric limits from [Resource limits and isolation tiers](#resource-limits-and-isolation-tiers). A private `policy.json` in the state directory can only tighten them: a stricter rule, `vm`, `false`, more exclusions, fewer tool directories or a lower limit. A looser value is ignored, and an unknown key fails with `Unsupported policy rule`. The initial policy requires employee review. Truncation and type replacement use the deletion rule. Device access stays prohibited. There is no administrator approval channel yet, so `admin` changes remain blocked.
 - An approval binds the current user, policy, session and both manifests. A conflict requires a fresh session. A multi-file application is not atomic. After interruption, inspect `committed`, `pending` and `uncertain` against the original directory. No automatic rollback is provided.
 - `events` emits a JSON array, newest first. Fields: `time` (UTC), `endpoint`, `employee` (UID), `agent`, `session`, `policy` (version), `action`, `outcome`, `path` (relative or group) and `reviewer` (UID or null). A proposal includes `count` and `files` by change type. Selection records include selected and rejected counts. A `config_finding` also names its `object` and `name`, such as an MCP server. The desktop app joins repeated refusals of one file, and findings of one file, into one row. The array always keeps every record. The export excludes prompts, arguments, contents and absolute project paths. Relative filenames and machine names can still be sensitive. Events are local observations, not signed attestations or a complete system call log.
+- On Windows, MSYS2 programs do not start inside a session, because the AppContainer may not create their named objects. This covers most of Git for Windows `usr\bin`, including `bash.exe`, `ssh.exe` and `unzip.exe`. The omp shell, `git.exe` and Windows programs such as `tar.exe` work. Git features that start bash or ssh, such as hooks and SSH remotes, are therefore expected to fail in a session.
 - The launcher trusts the OS, controller and reviewer. It does not cover programs started outside a session, existing tool servers or a malicious host administrator. Network shares are not supported.
  
 ## Earlier procurement prototype

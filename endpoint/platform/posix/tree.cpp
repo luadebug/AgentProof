@@ -514,6 +514,39 @@ json commit_one(ResolveParent resolve_parent, const std::string& leaf, int stage
 }
 } // namespace
 
+json version(const path& root, const std::string& name, const json* cached, const path& stage) {
+    check_relative(name);
+    auto dir = open_root(root);
+    auto file = open_path(dir.fd, name, O_PATH);
+    auto info = metadata(file.fd);
+    if (is_dir(info)) return info;
+    if (stage.empty() && cached && cached->contains("sha256")) {
+        info["sha256"] = cached->at("sha256");
+        if (info == *cached) return info;
+        info.erase("sha256");
+    }
+    Fd out;
+    if (!stage.empty()) {
+        auto target = open_root(stage);
+        out = open_path(target.fd, name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    }
+    auto sha = transfer(file.fd, info.at("size"), out.fd);
+    require_current(metadata(file.fd) == info);
+    info["sha256"] = std::move(sha);
+    return info;
+}
+
+void publish(const path& root, const std::string& name, const json* before, const path& stage, const json* after, bool) {
+    check_relative(name);
+    const auto parent = path(name).parent_path();
+    auto resolve = [&] {
+        auto dir = open_root(root);
+        return parent.empty() ? std::move(dir) : open_path(dir.fd, parent.string(), directory_flags);
+    };
+    const auto sealed = open_root(stage);
+    commit_one(resolve, path(name).filename().string(), sealed.fd, name, before, after);
+}
+
 json snapshot(const path& root, const path& destination, const json* copy_policy) {
     const auto source = open_root(root);
     auto root_info = metadata(source.fd);

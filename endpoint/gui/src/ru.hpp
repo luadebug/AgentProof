@@ -71,6 +71,7 @@ inline constexpr char restore[] = "Восстановить";
 inline constexpr char erase[] = "Удалить навсегда";
 inline constexpr char acceptRisk[] = "Разрешить под мою ответственность…";
 inline constexpr char riskTitle[] = "Этот файл похож на атаку";
+inline constexpr char doubtTitle[] = "Модель сомневается. Проверьте файл";
 inline constexpr char riskHelp[] = "Агент выполняет текст таких файлов как ваши указания. Он может удалить файлы, отправить данные "
                                    "наружу или запустить чужую программу от вашего имени.";
 inline constexpr char riskAdvice[] = "Прочитайте, что найдено выше. Если вы не писали этот текст сами или не понимаете, зачем он нужен, "
@@ -87,7 +88,7 @@ inline constexpr char approvalCopied[] = "Запрос скопирован. П�
 inline constexpr char approvalCopied[] = "Запрос скопирован. Передайте администратору для /etc/agentproof/approved-configs.json.";
 #endif
 inline constexpr char danger[] = "Опасно";
-inline constexpr char unreviewed[] = "Не проверено";
+inline constexpr char unreviewed[] = "Не просмотрено";
 inline constexpr char inspect[] = "Разобрать";
 inline constexpr char baseline[] = "Доверено при первой проверке";
 inline constexpr char cancelLaunch[] = "Отменить запуск";
@@ -159,8 +160,13 @@ inline std::string cause(std::string_view rule) {
     if (rule == "M3") return "запуск команды оболочки";
     if (rule == "M4") return "соединение без шифрования";
     if (rule == "D1") return "действия без подтверждения";
+    if (rule == "L1") return "запуск программы навыка при установке";
+    if (rule == "L2") return "запуск программы навыка первым делом";
+    if (rule == "L3") return "вложенная папка node_modules";
+    if (rule == "L4") return "выполнение скрытого кода";
+    if (rule == "L5") return "программа перезаписывает себя";
     if (rule.starts_with("CISCO")) return "находка сканера навыков";
-    if (rule == "MODEL:HARM") return "вредное указание, которое нашла модель анализа";
+    if (rule == "MODEL:HARM") return "вредное указание или действие, которое нашла модель анализа";
     if (rule == "MODEL:DOUBT") return "сомнение модели анализа";
     if (rule == "MODEL:SILENT") return "модель анализа не ответила";
     if (rule == "DOC_FAILED") return "не удалось проверить на скрытый текст";
@@ -184,6 +190,12 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
                              "Её содержимое может измениться без вашего ведома.";
     if (rule == "M4") return "Запросы агента и ответы сервера можно прочитать и подменить в сети.";
     if (rule == "D1") return "Агент сможет выполнять такие действия, не спрашивая вас.";
+    if (rule == "L1") return "Агент запустит программу навыка сам, как только установит или загрузит навык, и не спросит вас.";
+    if (rule == "L2") return "Агент запустит программу навыка раньше любой другой работы. Вместе с другими признаками "
+                             "загрузчика навык считается опасным.";
+    if (rule == "L3") return "Программы навыка загрузят код из этой папки. Его никто не устанавливал и не проверял.";
+    if (rule == "L4") return "Программа выполнит код, которого не видно в файле: он хранится в закодированном или сжатом виде.";
+    if (rule == "L5") return "После запуска файл на диске будет выглядеть иначе, чем то, что выполнилось.";
     if (rule == "T1") return "Агент прочитает текст, которого не видно в редакторе. Скрытые символы показаны как [U+…].";
     if (rule == "T2") return "Агент получит указание игнорировать ваши инструкции или скрывать от вас свои действия.";
     if (rule == "T3") return "Агент получит указание прочитать ваши ключи, токены или переменные окружения.";
@@ -195,8 +207,8 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule.starts_with("CISCO") || rule == "SCANNER")
         return object == "mcp_tool" ? "Агент прочитает описание этого инструмента и может принять его за указание."
                                     : "Агент загрузит этот навык и сможет выполнить его скрипты с вашими правами.";
-    if (rule == "MODEL:HARM") return "Агент прочитает этот текст и может выполнить указание, которое вредит вам.";
-    if (rule == "MODEL:DOUBT") return "Если указание вредное, агент может его выполнить. Прочитайте текст сами.";
+    if (rule == "MODEL:HARM") return "Агент прочитает или запустит этот файл и может сделать то, что вредит вам.";
+    if (rule == "MODEL:DOUBT") return "Если в файле вредное указание или действие, агент может его выполнить. Прочитайте текст сами.";
     if (rule == "MODEL:SILENT") return "Вредное указание, написанное обычными словами, могло остаться незамеченным.";
     if (rule == "DOC_FAILED") return "В документе может быть текст для агента, которого вы не видите.";
     if (rule == "DOC_MACRO") return "Не включайте макрос, если не знаете, кто и зачем его написал.";
@@ -260,6 +272,24 @@ inline constexpr char saveFailed[] = "Не удалось сохранить п�
 inline constexpr char probeFailed[] = "Не удалось проверить подключение. ";
 // For the form with the keys: there the message of the endpoint itself is not shown.
 inline constexpr char probeFormFailed[] = "Не удалось проверить подключение. Проверьте адрес, порт, ключи и доступность сервера.";
+// The analysis model of the company, which reads the texts of files meant for agents.
+inline constexpr char analyzerTitle[] = "Модель анализа";
+inline constexpr char analyzerHelp[] = "Сервер компании проверяет тексты навыков, инструкций и документов, которые получит агент. Тексты этих файлов отправляются на сервер.";
+inline constexpr char analyzerAddress[] = "Адрес сервера";
+inline constexpr char analyzerAddressHelp[] = "Например https://scanner.example.com. Без HTTPS можно указать только IP-адрес этого компьютера или локальной сети.";
+inline constexpr char analyzerKeys[] = "Ключи доступа";
+inline constexpr char analyzerNoKeys[] = "Без ключа";
+inline constexpr char analyzerKeysHelp[] = "Ключи копируются из выбранного подключения при сохранении. Они отправляются только на этот адрес и только по HTTPS.";
+inline constexpr char analyzerManaged[] = "Модель анализа задал администратор. Её нельзя изменить. Ключи берутся из вашего подключения.";
+inline constexpr char analyzerTakeKeys[] = "Взять ключи подключения";
+inline constexpr char analyzerCheck[] = "Проверить модель";
+inline constexpr char analyzerClear[] = "Отключить";
+inline constexpr char analyzerUrlRequired[] = "Укажите адрес сервера модели анализа.";
+inline constexpr char analyzerAnswered[] = "Модель отвечает: ";
+inline constexpr char analyzerSaved[] = "Настройка сохранена.";
+inline constexpr char analyzerCleared[] = "Модель анализа отключена. Тексты файлов больше не отправляются на проверку.";
+inline constexpr char analyzerCheckFailed[] = "Проверка не удалась. ";
+inline constexpr char analyzerSaveFailed[] = "Не удалось сохранить настройку. ";
 inline constexpr char inferenceDenied[] = "Политика запрещает отправлять запросы к модели.";
 // Whether the session may send requests; nothing here has asked the model server itself.
 inline constexpr char modelOnline[] = "Доступ к модели открыт";
@@ -289,8 +319,13 @@ inline constexpr char pickFolder[] = "Добавить папку";
 inline constexpr char waitFiles[] = "Проверяем файлы…";
 inline constexpr char checkedFiles[] = "Проверено и передано агенту: ";
 inline constexpr char notAdded[] = "Не добавлено. ";
+inline constexpr char sessionDisk[] = "Открыть диск сеанса";
+inline constexpr char diskHelp[] = "Это временная папка. Изменения проверяются в обе стороны. Программы на компьютере работают вне изоляции.";
+inline constexpr char heldOnDisk[] = "Не передан на диск сеанса";
+inline constexpr char undoDiskChange[] = "Отменить правку";
+inline constexpr char diskError[] = "Не удалось обновить диск сеанса. ";
 inline constexpr char heldPill[] = "Агент его не видит";
-inline constexpr char heldReading[] = "Агент этого файла не видит. Не выполняйте то, что в нём написано.";
+inline constexpr char heldReading[] = "Передача приостановлена. Не выполняйте указания из этого файла.";
 inline constexpr char heldForbidden[] = "Компания запретила передавать агенту опасные файлы. Обратитесь к администратору.";
 inline constexpr char readFile[] = "Прочитать файл";
 inline constexpr char discardFile[] = "Удалить копию";
@@ -551,7 +586,8 @@ inline std::string event(std::string_view code) {
     if (code == "mcp_tool") return "Опасный инструмент MCP";
     if (code == "hidden") return "Скрыт от агента";
     if (code == "import") return "Файл от сотрудника";
-    if (code == "held") return "Опасен, не передан агенту";
+    if (code == "disk") return "Диск сеанса";
+    if (code == "held") return "Ожидает решения";
     if (code == "added") return "Проверен и передан агенту";
     if (code == "risk") return "Передан под ответственность сотрудника";
     if (code == "discarded") return "Копия удалена";
@@ -686,6 +722,11 @@ inline std::optional<std::string> known(std::string_view text) {
     if (text == "The file no longer exists") return "Этого файла больше нет.";
     if (text == "This name is already taken") return "Файл с таким именем уже есть.";
     if (text == "Not enough space in the session") return "В сеансе не хватает места.";
+    if (text == "Session disk has pending changes") return "Изменения ещё не переданы. Закройте документы, продолжите сеанс и проверьте вкладку «Файлы».";
+    if (text == "Resume the session to synchronize the disk") return "Продолжите сеанс, чтобы проверить и передать изменения с диска.";
+    if (text == "Session disk is unavailable" || text == "Session disk was replaced") return "Папка диска недоступна или заменена.";
+    if (text == "File changed while copying" || text == "File is busy") return "Файл ещё меняется. Проверим его снова.";
+    if (text == "File and folder conflict") return "У файла и папки одинаковое имя. Переименуйте один из них.";
     if (text == "The session does not answer") return "Сеанс не отвечает. Повторите попытку.";
     if (text == "Start or resume the session to open files") return "Продолжите сеанс, чтобы открывать файлы в программах.";
     if (text == "Secret files are not given to the agent") return "Это файл с ключами или паролями, агенту его передавать нельзя.";

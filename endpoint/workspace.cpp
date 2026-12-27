@@ -2,6 +2,7 @@
 #include "agent.hpp"
 #include "configs.hpp"
 #include "state.hpp"
+#include "tree.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -228,6 +229,28 @@ std::size_t Policy::restore() {
     }
     recent.clear();
     return count;
+}
+
+void Filesystem::publish(const std::filesystem::path& root, const std::string& name, const json* before,
+                         const std::filesystem::path& stage, const json* after) {
+    auto cost = [](const json* entry) -> std::uint64_t {
+        if (!entry) return 0;
+        return entry_cost + (entry->at("size").is_null() ? 0 : entry->at("size").get<std::uint64_t>());
+    };
+    const auto old = cost(before), next = cost(after);
+    std::unique_lock mutation(impl->mutation, std::try_to_lock);
+    state::require(mutation.owns_lock(), "File is busy");
+    auto& quota = *impl->quota;
+    std::lock_guard accounting(quota.mutex);
+    if (next > old) state::require(quota.charge(next - old), "Not enough space in the session");
+    try {
+        tree::publish(root, name, before, stage, after);
+    } catch (...) {
+        if (next > old) quota.release(next - old);
+        throw;
+    }
+    if (old > next) quota.release(old - next);
+    impl->touch();
 }
 
 std::chrono::steady_clock::time_point Filesystem::active() const {

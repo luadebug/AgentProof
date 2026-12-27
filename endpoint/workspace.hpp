@@ -63,6 +63,9 @@ public:
     nlohmann::json drain();
     // Denies every waiting and later destructive operation.
     void close();
+    // Install a checked session-disk change under the same write and quota locks as the agent.
+    void publish(const std::filesystem::path& root, const std::string& name, const nlohmann::json* before,
+                 const std::filesystem::path& stage, const nlohmann::json* after);
     // When the agent last touched this file system.
     std::chrono::steady_clock::time_point active() const;
 

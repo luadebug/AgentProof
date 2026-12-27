@@ -229,11 +229,16 @@ def main():
             'tools': tools['mounts'], 'path': ':'.join([*tools['path'], '/usr/bin', '/bin'])}))
         (vm / 'initrd').write_bytes(initramfs(files, zstd))
         listeners = {}
-        for name in PORTS:
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-            listener.bind(str(sockets / name))
-            listener.listen(1)
-            listeners[name] = listener
+        # A socket path holds at most 107 bytes; a long home or state directory would exceed it.
+        directory = os.open(sockets, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for name in PORTS:
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+                listener.bind(f'/proc/self/fd/{directory}/{name}')
+                listener.listen(1)
+                listeners[name] = listener
+        finally:
+            os.close(directory)
         # (tag, host directory, read-only)
         shares = [('usr', '/usr', True), ('boot', boot, True), ('work', session / 'mnt', False),
                   ('home', session / 'home-mnt', False)]

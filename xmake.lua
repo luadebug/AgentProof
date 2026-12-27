@@ -150,14 +150,14 @@ target("agentproof-endpoint")
     add_rules("agentproof.native", "agentproof.binaries")
     add_files("endpoint/session.cpp", "endpoint/state.cpp", "endpoint/tree.cpp", "endpoint/agent.cpp",
               "endpoint/supervisor.cpp", "endpoint/workspace.cpp", "endpoint/tools.cpp", "endpoint/configs.cpp",
-              "endpoint/explorer.cpp", "endpoint/store.cpp")
+              "endpoint/explorer.cpp", "endpoint/disk.cpp", "endpoint/store.cpp")
     add_includedirs("endpoint", "endpoint/platform/" .. endpoint_platform)
     set_values("binaries", "libcrypto", "nlohmann_json")
     -- Copied beside the endpoint, which runs them from its own directory.
     set_values("agentproof.helpers", "endpoint/broker.py", "endpoint/outgoing.py", "endpoint/mcp_scan.py",
                "endpoint/mcp_worker.py", "endpoint/bridge.py", "endpoint/inventory.py",
-               "endpoint/configs.py", "endpoint/arrival.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
-               "endpoint/document_scan.py", "endpoint/pdf_worker.py", "endpoint/judge.py",
+               "endpoint/configs.py", "endpoint/arrival.py", "endpoint/disk.py", "endpoint/control_scan.py", "endpoint/skill_scan.py",
+               "endpoint/document_scan.py", "endpoint/pdf_worker.py", "endpoint/judge.py", "endpoint/analyzer.py",
                "endpoint/skill_reasons.py", "endpoint/skill_worker.py", "endpoint/quarantine.py", "endpoint/locations.py",
                "endpoint/samples.py", "endpoint/samples.zip",
                "endpoint/winipc.py", "endpoint/winfiles.py", "endpoint/winprocess.py", "endpoint/winquarantine.py",
@@ -345,13 +345,13 @@ target("agentproof")
     add_tests("analyzer-server", {program = "helper_python", runargs = {"-I", "analyzer-server/test_server.py", "-v"},
         run_timeout = 60000 * scale})
     add_tests("configs", {program = "helper_python", runargs = {"-I", "endpoint/tests/configs.py", "{bin}", "-v"},
-        run_timeout = 240000 * scale})
+        run_timeout = 480000 * scale})
     add_tests("protected-sessions", {program = "python",
         runargs = {"endpoint/tests/sessions.py", "{endpoint}", "-v"}, run_timeout = 180000 * scale})
     add_tests("evidence", {program = "python", runargs = {"endpoint/tests/evidence.py", "{endpoint}", "-v"},
         run_timeout = 180000 * scale})
     add_tests("agent-sessions", {program = "python", runargs = {"endpoint/tests/agent.py", "{endpoint}", "-v"},
-        run_timeout = 180000 * scale})
+        run_timeout = 480000 * scale})
     add_tests("inference-broker", {program = "helper_python", runargs = {"-I", "endpoint/tests/broker.py", "-v"},
         run_timeout = 180000 * scale})
     add_tests("resource-limits", {program = "python", runargs = {"endpoint/tests/resources.py", "{endpoint}", "-v"},

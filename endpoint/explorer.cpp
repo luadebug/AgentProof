@@ -1,6 +1,7 @@
 #include "explorer.hpp"
 #include "agent.hpp"
 #include "configs.hpp"
+#include "disk.hpp"
 #include "store.hpp"
 #include "tree.hpp"
 #include <algorithm>
@@ -41,7 +42,8 @@ json held(const fs::path& dir) {
     json items = json::array();
     if (fs::is_directory(dir / "arrivals"))
         for (const auto& entry : fs::directory_iterator(dir / "arrivals"))
-            if (fs::exists(entry.path() / "item.json")) items.push_back(load(entry.path() / "item.json"));
+            if (fs::exists(entry.path() / "item.json") && !fs::exists(entry.path() / "decision"))
+                items.push_back(load(entry.path() / "item.json"));
     std::sort(items.begin(), items.end(), [](const json& a, const json& b) { return a.at("time") < b.at("time"); });
     return items;
 }
@@ -52,15 +54,18 @@ bool open_for_files(const json& doc) {
            (state == "starting" || state == "running" || state == "intervention" || state == "paused");
 }
 
-string level(const json& findings) {
-    if (configs::dangerous(findings)) return "danger";
-    return findings.empty() ? "clean" : "unreviewed";
+bool withheld(const json& item) {
+    return item.at("level") == "danger" || item.at("level") == "doubt";
 }
 
 // One request, by whoever controls the session now. QUOTA is null while nothing runs: a resumed session counts again.
 json carry_out(const fs::path& dir, json& doc, const json& request, workspace::Quota* quota,
                const std::function<void(const string&)>& open) {
     const auto& what = request.at("do").get_ref<const string&>();
+    if (what == "disk") {
+        require(quota != nullptr, "Start or resume the session to open files");
+        return disk::enable(dir, doc);
+    }
     if (what == "open") {
         require(static_cast<bool>(open), "Start or resume the session to open files");
         open(request.at("path").get<string>());
@@ -70,7 +75,13 @@ json carry_out(const fs::path& dir, json& doc, const json& request, workspace::Q
     const auto place = arrival(dir, request.at("key").get<string>());
     const auto item = load(place / "item.json");
     const auto& name = item.at("path").get_ref<const string&>();
-    const bool danger = item.at("level") == "danger";
+    const bool danger = withheld(item);
+    if (item.contains("disk")) {
+        require((what == "discard" || what == "admit") && !fs::exists(place / "decision"), "Unknown added file");
+        save(place / "decision", what);
+        event(doc, "disk", what == "discard" ? "discarded" : "accept", name, true);
+        return json::object();
+    }
     if (what == "held") {
         event(doc, "import", "held", name, true);
     } else if (what == "discard") {
@@ -167,8 +178,11 @@ json list(const fs::path& home, const fs::path& dir, const string& folder) {
         const bool first = a.at("type") == "directory", second = b.at("type") == "directory";
         return first != second ? first : a.at("name") < b.at("name");
     });
-    return {{"path", folder}, {"entries", entries}, {"more", more}, {"held", held(dir)},
-            {"danger", policy(home).at("danger")}};
+    json listing{{"path", folder}, {"entries", entries}, {"more", more}, {"held", held(dir)},
+                 {"danger", policy(home).at("danger")}};
+    if (fs::exists(dir / "disk.json")) listing["disk"] = true;
+    if (fs::exists(dir / "disk-error")) listing["disk_error"] = load(dir / "disk-error").at("error");
+    return listing;
 }
 
 // A free name beside what is there: "note.txt", "note (2).txt".
@@ -230,7 +244,7 @@ json add(const fs::path& home, const fs::path& dir, const json& doc, const strin
                   {"type", fs::is_directory(status) ? "directory" : "file"}, {"entries", entries.size() + 1},
                   {"bytes", bytes}, {"findings", findings}, {"level", level(findings)}, {"time", now()}};
         save(place / "item.json", item);
-        ask(dir, {{"do", item.at("level") == "danger" ? "held" : "admit"}, {"key", key}});
+        ask(dir, {{"do", withheld(item) ? "held" : "admit"}, {"key", key}});
         return item;
     } catch (...) {
         fs::remove_all(place);
@@ -239,10 +253,24 @@ json add(const fs::path& home, const fs::path& dir, const json& doc, const strin
 }
 } // namespace
 
+string level(const json& findings) {
+    if (configs::dangerous(findings)) return "danger";
+    for (const auto& hit : findings) {
+        const auto& rules = hit.at("rules");
+        if (std::find(rules.begin(), rules.end(), "MODEL:DOUBT") != rules.end()) return "doubt";
+    }
+    return findings.empty() ? "clean" : "unreviewed";
+}
+
 json command(const fs::path& home, const fs::path& dir, const Args& args) {
     const auto& cmd = args.front();
     const json doc = load(dir / "session.json");
     require(open_for_files(doc), "This session has no files");
+    if (cmd == "disk") {
+        require(args.size() == 2 || (args.size() == 3 && args[2] == "show"), "Expected disk ID [show]");
+        ask(dir, {{"do", "disk"}});
+        return disk::location(dir, args.size() == 3);
+    }
     if (cmd == "files") {
         require(args.size() == 2 || args.size() == 3, "Expected files ID [FOLDER]");
         return list(home, dir, args.size() == 3 ? args[2] : "");
@@ -266,9 +294,9 @@ json command(const fs::path& home, const fs::path& dir, const Args& args) {
         const auto place = arrival(dir, args[2]);
         if (cmd == "admit") {
             const auto item = load(place / "item.json");
-            require(item.at("level") != "danger" || policy(home).at("danger") == "employee",
+            require(!withheld(item) || policy(home).at("danger") == "employee",
                     "Operation requires a stronger policy decision");
-            configs::command(home, {"admit", (place / "item.json").string()});
+            if (!item.contains("disk")) configs::command(home, {"admit", (place / "item.json").string()});
         }
         ask(dir, {{"do", cmd}, {"key", args[2]}});
         return list(home, dir, "");

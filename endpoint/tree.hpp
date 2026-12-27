@@ -27,6 +27,12 @@ struct Limits {
 // Fingerprints ROOT and, unless DESTINATION is empty, copies it there. COPY_POLICY withholds files and bounds the size.
 json snapshot(const path& root, const path& destination, const json* copy_policy = nullptr);
 json changes(const json& baseline, const json& proposed);
+// Pin one existing entry without following links. Reuse a hash only while identity and timestamps match.
+// With a staging directory, copy the same bytes we hash into a new private file of the same name.
+json version(const path& root, const std::string& name, const json* cached = nullptr, const path& stage = {});
+// Compare and replace one entry on the session disk or in the private workspace, never the original.
+void publish(const path& root, const std::string& name, const json* before, const path& stage, const json* after,
+             bool from_agent = false);
 json preview(const path& original, const path& proposed, const std::string& relative);
 void apply(const path& root, const path& staged, const json& baseline, const json& proposed,
            const std::vector<std::string>& selected,

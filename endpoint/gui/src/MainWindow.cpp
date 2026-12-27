@@ -71,7 +71,7 @@ bool active(const Json& doc) {
 // While the agent can still work, the employee may look into its copy and add files.
 bool holdsFiles(const Json& doc) {
     const auto& state = doc.at("state");
-    return doc.at("agent") == "omp" && (active(doc) || state == "intervention" || state == "paused");
+    return doc.value("interactive", false) && (active(doc) || state == "intervention" || state == "paused");
 }
 
 // The files of a drag. A desktop on X11 sends percent-encoded URLs, the other systems plain paths.
@@ -362,6 +362,8 @@ public:
         main->setCustomStyle({Expanding{}, BackgroundSolid{surface}, Padding{18_dp, 24_dp}, LayoutSpacing{10_dp}});
         // Pages scroll vertically only, so text wraps to the window width.
         viewport->setCustomStyle({ScrollbarAppearance(ScrollbarAppearance::ON_DEMAND, ScrollbarAppearance::NEVER)});
+        // The bar keeps a gap from the page; it takes the gap only while it is shown, so short pages keep their width.
+        viewport->verticalScrollbar()->setCustomStyle({Margin{0, 0, 0, 12_dp}});
         setContents(container<AHorizontalLayout>({sidebar, main}));
         allowDragNDrop();
         connect(closed, this, [this] { removeDemo(); });
@@ -440,6 +442,13 @@ private:
     Json models;
     string profileId;
     Editor editor;
+    // The analysis model: the endpoint keeps its keys, the window only names the connection they come from.
+    Json analyzer;
+    string analyzerKey;
+    _<ATextField> analyzerUrl = named(input(), "#analyzer-url");
+    string analyzerStatus;
+    AColor analyzerColor = muted;
+    bool analyzerAsked = false; // the running command is the block's own: its failure is shown there
     _<ATextField> agentProject = named(input(), "#project");
     string launchedId;
     bool dirty = true;
@@ -529,7 +538,7 @@ private:
                 request({"inventory"}, [this](Json found) { inventory = std::move(found); dirty = true; });
             });
         } else if (page == Page::launch && launchTab == Launch::agent) {
-            connections = models = nullptr;
+            connections = models = analyzer = nullptr;
             dirty = true;
             request({"connections"}, [this](Json value) {
                 connections = std::move(value);
@@ -538,6 +547,13 @@ private:
                     profileId = profiles.empty() ? string{} : field(profiles.front(), "id");
                 }
                 dirty = true;
+                request({"analyzer", "show"}, [this](Json setting) {
+                    analyzer = std::move(setting);
+                    analyzerKey = field(analyzer, "connection");
+                    analyzerUrl->setText(field(analyzer, "url"));
+                    analyzerStatus.clear();
+                    dirty = true;
+                });
             });
         }
     }
@@ -551,6 +567,7 @@ private:
             auto receive = std::move(onResult);
             const string message = failureText;
             const bool hidden = privateInput;
+            const bool scanner = std::exchange(analyzerAsked, false);
             try {
                 receive(operation.get());
             } catch (const std::exception& e) {
@@ -559,7 +576,11 @@ private:
                 failure = hidden ? message : known ? *known : message + e.what();
                 if (const auto* refusal = dynamic_cast<const Refusal*>(&e); refusal && !hidden && !refusal->fix.empty())
                     failure += string("\n") + ru::hostFix + refusal->fix;
-                if (configOpen) {
+                if (scanner) {
+                    analyzerStatus = std::exchange(failure, {});
+                    analyzerColor = red;
+                    dirty = true;
+                } else if (configOpen) {
                     configMessage = failure;
                     failure.clear();
                     renderConfigs();
@@ -1139,6 +1160,8 @@ private:
     void confirmConfig(string action, const Json& hit);
     void configDialog(const char* title);
     void agentPage(const Box& body);
+    void analyzerCard(const Box& body);
+    void askAnalyzer(Command command, const char* failText, std::function<void(Json)> receive);
     void openEditor(const Json& profile);
     void connectionPage(const Box& body);
     std::optional<Json> editedProfile(bool needModel);
@@ -1517,6 +1540,7 @@ void Window::agentPage(const Box& body) {
                      picker(agentProject, true), label(ru::connection, 14_dp, ink, true)});
     body->addView(box);
     body->addView(text(ru::notChat, muted, 13_dp));
+    analyzerCard(body);
     if (connections.is_null()) {
         box->addView(text(ru::loading, muted));
         return;
@@ -1568,6 +1592,98 @@ void Window::agentPage(const Box& body) {
         if (profileId.empty()) return fail(ru::profileRequired);
         terminalCommand({"launch", project, profileId});
     }, Tone::primary), space()}));
+}
+
+void Window::askAnalyzer(Command command, const char* failText, std::function<void(Json)> receive) {
+    if (operation.valid()) return;
+    request(std::move(command), [this, receive = std::move(receive)](Json value) {
+        receive(std::move(value));
+        analyzerColor = green;
+        dirty = true;
+    }, {}, failText);
+    analyzerAsked = true;
+}
+
+void Window::analyzerCard(const Box& body) {
+    auto box = card({heading(ru::analyzerTitle), text(ru::analyzerHelp, muted)});
+    body->addView(box);
+    if (analyzer.is_null() || connections.is_null()) {
+        box->addView(text(ru::loading, muted));
+        return;
+    }
+    const bool managed = analyzer.at("managed");
+    const auto& profiles = connections.at("profiles");
+    auto answered = [this](Json result) { analyzerStatus = ru::analyzerAnswered + field(result, "model"); };
+    auto saved = [this](Json setting) {
+        analyzer = std::move(setting);
+        analyzerKey = field(analyzer, "connection");
+        analyzerStatus = ru::analyzerSaved;
+    };
+    auto actions = row({});
+    if (managed) {
+        box->addView(text(ru::analyzerManaged, muted, 13_dp));
+        const auto url = field(analyzer, "url"), key = field(analyzer, "connection");
+        string keys = key.empty() ? ru::analyzerNoKeys : key;
+        for (const auto& p : profiles) if (field(p, "id") == key) keys = field(p, "name");
+        for (const auto& [caption, content] : {std::pair{ru::analyzerAddress, url}, std::pair{ru::analyzerKeys, keys}})
+            box->addView(row({cell(label(caption, 13_dp, muted), 150_dp), detail(content)}));
+        actions->addView(button(ru::analyzerCheck, [this, answered] {
+            askAnalyzer({"analyzer", "check"}, ru::analyzerCheckFailed, answered);
+        }));
+        actions->addView(space());
+        if (!key.empty()) actions->addView(button(ru::analyzerTakeKeys, [this, url, key, saved] {
+            askAnalyzer({"analyzer", "save", url, key}, ru::analyzerSaveFailed, saved);
+        }, Tone::primary));
+    } else {
+        box->addView(label(ru::analyzerAddress, 14_dp, ink, true));
+        box->addView(analyzerUrl);
+        box->addView(text(ru::analyzerAddressHelp, muted, 13_dp));
+        // The keys of a connection to a model server; a connection without keys has none to give.
+        auto keys = row({}, 8_dp);
+        bool known = false;
+        for (const auto& p : profiles) known = known || (p.at("auth") != "local" && field(p, "id") == analyzerKey);
+        if (!known) analyzerKey.clear();
+        auto choice = [&](const string& id, const string& caption) {
+            auto view = button(caption, [this, id] {
+                analyzerKey = id;
+                dirty = true;
+            }, id == analyzerKey ? Tone::active : Tone::tab);
+            view->addAssName("#analyzer-key-" + id);
+            keys->addView(view);
+        };
+        choice({}, ru::analyzerNoKeys);
+        for (const auto& p : profiles) if (p.at("auth") != "local") choice(field(p, "id"), field(p, "name"));
+        keys->addView(space());
+        box->addView(label(ru::analyzerKeys, 14_dp, ink, true));
+        box->addView(keys);
+        box->addView(text(ru::analyzerKeysHelp, muted, 13_dp));
+        // Typed, not saved: the form is checked as it is, with the keys of the chosen connection.
+        auto form = [this](const char* command) -> std::optional<Command> {
+            const auto url = trimmed(analyzerUrl);
+            if (!url.empty()) return Command{"analyzer", command, url, analyzerKey};
+            analyzerStatus = ru::analyzerUrlRequired;
+            analyzerColor = red;
+            dirty = true;
+            return std::nullopt;
+        };
+        actions->addView(button(ru::analyzerCheck, [this, form, answered] {
+            if (auto command = form("check")) askAnalyzer(std::move(*command), ru::analyzerCheckFailed, answered);
+        }));
+        actions->addView(space());
+        if (!field(analyzer, "url").empty()) actions->addView(button(ru::analyzerClear, [this] {
+            askAnalyzer({"analyzer", "clear"}, ru::analyzerSaveFailed, [this](Json setting) {
+                analyzer = std::move(setting);
+                analyzerKey.clear();
+                analyzerUrl->setText("");
+                analyzerStatus = ru::analyzerCleared;
+            });
+        }));
+        actions->addView(button(ru::saveConnection, [this, form, saved] {
+            if (auto command = form("save")) askAnalyzer(std::move(*command), ru::analyzerSaveFailed, saved);
+        }, Tone::primary));
+    }
+    if (!analyzerStatus.empty()) box->addView(text(analyzerStatus, analyzerColor, 13_dp));
+    box->addView(actions);
 }
 
 void Window::openEditor(const Json& profile) {
@@ -1790,6 +1906,11 @@ void Window::showKeyProbes(const Json& s) {
     present(ru::keysTitle, amber, info, row({space(), button(ru::understood, [this] { alert->close(); }, Tone::primary)}));
 }
 
+bool needsDecision(const Json& hit) {
+    const auto& rules = hit.at("rules");
+    return hit.at("level") == "danger" || std::find(rules.begin(), rules.end(), "MODEL:DOUBT") != rules.end();
+}
+
 // The employee decides alone about a dangerous file, so the window first says what was found and what it can do.
 void Window::showRisk(const string& path, std::size_t index) {
     const auto* s = current();
@@ -1809,7 +1930,7 @@ void Window::presentRisk(const string& path, const Json& hits, std::function<voi
     auto info = column({detail(path, ink, true, 15_dp)}, 9_dp);
     std::size_t shown = 0;
     for (const auto& hit : hits) {
-        if (hit.at("level") != "danger") continue;
+        if (!needsDecision(hit)) continue;
         info->addView(evidence(hit));
         if (++shown == 2) break;
     }
@@ -1819,7 +1940,9 @@ void Window::presentRisk(const string& path, const Json& hits, std::function<voi
         alert->close();
         allow();
     }, Tone::danger);
-    present(ru::riskTitle, red, info, row({space(), accept, button(ru::riskDeny, [this] { alert->close(); }, Tone::primary)}));
+    const bool danger = std::any_of(hits.begin(), hits.end(), [](const auto& hit) { return hit.at("level") == "danger"; });
+    present(danger ? ru::riskTitle : ru::doubtTitle, danger ? red : amber, info,
+            row({space(), accept, button(ru::riskDeny, [this] { alert->close(); }, Tone::primary)}));
 }
 
 // The files the agent works with, as in a file manager. Everything added passes the scanners first.
@@ -1854,7 +1977,7 @@ void Window::addFiles(std::vector<string> paths) {
         for (const auto& item : found.at("items")) {
             if (item.contains("error")) {
                 files.refused.push_back(field(item, "name") + ": " + ru::message(field(item, "error")));
-            } else if (item.at("level") != "danger") {
+            } else if (item.at("level") != "danger" && item.at("level") != "doubt") {
                 ++files.added;
                 if (item.at("level") == "unreviewed") files.notes.push_back(item);
             }
@@ -1922,11 +2045,15 @@ void Window::heldFile(const Box& body, const Json& item) {
     const auto& path = field(item, "path");
     const auto key = field(item, "key");
     const auto& hits = item.at("findings");
-    auto box = card({row({detail(path, ink, true, 15_dp), pill(ru::heldPill, red, redTint)})}, redTint);
+    const bool doubt = item.at("level") == "doubt";
+    const bool outgoing = item.value("outgoing", false);
+    auto box = card({row({detail(path, ink, true, 15_dp),
+                          pill(outgoing ? ru::heldOnDisk : ru::heldPill, doubt ? amber : red, doubt ? amberTint : redTint)})},
+                    doubt ? amberTint : redTint);
     std::size_t shown = 0;
     string suspect;  // in a folder, the first of its dangerous files
     for (const auto& hit : hits) {
-        if (hit.at("level") != "danger") continue;
+        if (!needsDecision(hit)) continue;
         if (++shown <= 2) box->addView(evidence(hit));
         if (suspect.empty()) suspect = field(hit, "relative");
     }
@@ -1948,7 +2075,8 @@ void Window::heldFile(const Box& body, const Json& item) {
     } else {
         box->addView(text(ru::heldForbidden, muted));
     }
-    actions->addView(button(ru::discardFile, [decide, key] { decide("discard", key); }, Tone::primary));
+    actions->addView(button(item.contains("disk") && !item.value("isolated", false) ? ru::undoDiskChange : ru::discardFile,
+                            [decide, key] { decide("discard", key); }, Tone::primary));
     box->addView(actions);
     body->addView(box);
 }
@@ -1962,7 +2090,7 @@ Box Window::fileRow(const Json& entry) {
     }, Tone::link);
     auto line = tableRow({middle(icon(folder ? "folder.svg" : "file.svg", 17_dp)), name, space()});
     if (const auto level = entry.value("added", string{}); level == "danger") line->addView(pill(ru::addedRisk, red, redTint));
-    else if (level == "unreviewed") line->addView(pill(ru::addedNote, amber, amberTint));
+    else if (level == "unreviewed" || level == "doubt") line->addView(pill(ru::addedNote, amber, amberTint));
     else if (!level.empty()) line->addView(pill(ru::addedClean, green, greenTint));
     else if (entry.contains("new")) line->addView(pill(ru::madeByAgent, link, blueTint));
     if (entry.contains("changed")) line->addView(pill(ru::changedByAgent, link, blueTint));
@@ -2033,11 +2161,19 @@ void Window::filesPage(const Box& body, const Json& s) {
     if (!files.opened.empty()) return filePage(body);
     body->addView(row({button(ru::back, [this] { openSession(review.id); }, Tone::link), detail(projectLabel(s)),
                        dot(stateColor(files.state)), heading(statusText(s))}));
+    if (files.state == "running" || files.state == "intervention") {
+        body->addView(row({button(ru::sessionDisk, [this] {
+            request({"disk", review.id, "show"}, [](Json) {});
+            busy->setText(ru::waitFiles);
+        }, Tone::primary), text(ru::diskHelp, muted)}));
+    }
     dropZone(body);
     if (files.listing.is_null()) {
         body->addView(text(ru::loading, muted));
         return;
     }
+    if (files.listing.contains("disk_error"))
+        body->addView(detail(ru::diskError + ru::message(field(files.listing, "disk_error")), red));
     for (const auto& line : files.refused) body->addView(detail(ru::notAdded + line, red));
     if (files.added) body->addView(text(ru::checkedFiles + ru::count(files.added), green));
     for (const auto& note : files.notes) {
@@ -2186,7 +2322,7 @@ void Window::sessionPage(const Box& body, const Json& s) {
     if (active(s)) {
         summary->addView(text(omp ? ru::terminalActive : ru::persist, muted));
         auto actions = row({});
-        if (omp && state == "running") {
+        if (holdsFiles(s) && state == "running") {
             actions->addView(button(ru::finish, [this] { sessionCommand({"finish", review.id}); }, Tone::primary));
             actions->addView(openCopy);
         }

@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "agent.hpp"
 #include "configs.hpp"
+#include "disk.hpp"
 #include "store.hpp"
 #include "tools.hpp"
 #include "tree.hpp"
@@ -258,6 +259,7 @@ void withheld(json& doc, const json& baseline, const json& rules) {
 }
 
 void discard_data(const fs::path& dir) {
+    disk::remove_folder(dir);
     for (const char* name : {"staged", "workspace", "home", "mnt", "home-mnt", "lower", "memory", "vm",
                              "runtime", "arrivals"})
         fs::remove_all(dir / name);
