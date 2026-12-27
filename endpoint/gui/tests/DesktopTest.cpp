@@ -305,6 +305,14 @@ protected:
 };
 } // namespace
 
+TEST(RuleTextTest, EveryRuleIsExplainedInItsOwnWords) {
+    for (const char* rule : {"T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "M1", "M2", "M3", "M4", "D1", "L1", "L2",
+                             "L3", "L4", "L5"}) {
+        EXPECT_NE(ru::cause(rule), ru::cause("UNKNOWN")) << rule;
+        EXPECT_NE(ru::consequence(rule, "skill", "release"), ru::consequence("UNKNOWN", "skill", "release")) << rule;
+    }
+}
+
 TEST_F(DesktopTest, OverviewShowsProtectionComponents) {
     open(Json::array());
     showOverview();
