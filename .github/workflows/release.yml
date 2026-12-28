@@ -139,7 +139,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: package-${{ startsWith(matrix.system, 'macos') && 'macos' || matrix.system }}
-      - run: case $RUNNER_OS in Windows) unzip -q AgentProof-*.zip ;; *) tar -xzf AgentProof-*.tar.gz ;; esac
+      - run: case $RUNNER_OS in Windows) /c/Windows/System32/tar.exe -xf AgentProof-*.zip ;; *) tar -xzf AgentProof-*.tar.gz ;; esac
       - name: Libraries and signatures
         if: runner.os != 'Windows'
         run: |
@@ -149,25 +149,54 @@ jobs:
             exit
           fi
           for file in agentproof-* alacritty ./*.dylib; do
-            codesign --verify --strict "$file"
+            codesign --verify --strict "$file" || bad=1
             kinds=$(lipo -archs "$file")
             system=$(otool -arch all -l "$file" | awk '$1 == "minos" {print $2}' | sort -V | tail -1)
             echo "$file: $kinds, macOS ${system:-older}"
-            case "$file $kinds" in agentproof-vz-arm64*|*x86_64*arm64*) ;; *) exit 1 ;; esac
-            [ "$(printf '%s\n' "${system:-0}" 12.0 | sort -V | tail -1)" = 12.0 ]
+            case "$file $kinds" in agentproof-vz-arm64*|*x86_64*arm64*) ;; *) bad=1 ;; esac
+            [ "$(printf '%s\n' "${system:-0}" 12.0 | sort -V | tail -1)" = 12.0 ] || bad=1
           done
+          test -z "$bad"
       - name: Start the programs
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: |
           cd AgentProof-*/
           test "$(./agentproof-endpoint list | tr -d '\r\n')" = '[]'
-          case $RUNNER_OS in
-            Linux) ./omp --version; Xvfb :99 & export DISPLAY=:99 ;;
-            Windows) ./omp.exe --version ;;
-          esac
+          if [ "$RUNNER_OS" = Linux ]; then ./omp --version; Xvfb :99 & export DISPLAY=:99; fi
           ./agentproof-desktop & window=$!
           sleep 15
           kill $window  # fails when the window has already closed
+      # They refuse an administrator, which the account of the runner is.
+      - name: Start the programs as an ordinary user
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $package = (Resolve-Path AgentProof-*-x86_64).Path
+          $output = 'C:\Users\Public\agentproof.txt'
+          $password = ConvertTo-SecureString "$(New-Guid)aA1!" -AsPlainText
+          New-LocalUser tester -Password $password | Add-LocalGroupMember -Group Users
+          icacls $package /grant 'tester:(OI)(CI)RX' /q
+          $profile_ = 'C:\Users\tester'
+          $user = @{
+            Credential = [pscredential]::new('.\tester', $password)
+            LoadUserProfile = $true
+            WorkingDirectory = $package
+            PassThru = $true
+            Environment = @{ USERPROFILE = $profile_; APPDATA = "$profile_\AppData\Roaming"; LOCALAPPDATA = "$profile_\AppData\Local"
+                             TEMP = "$profile_\AppData\Local\Temp"; TMP = "$profile_\AppData\Local\Temp" }
+          }
+          $commands = Start-Process cmd "/c (agentproof-endpoint.exe list & omp.exe --version) > $output 2>&1" @user
+          if (!$commands.WaitForExit(120000)) { throw 'the commands do not end' }
+          $lines = @(Get-Content $output)
+          $lines
+          if ($lines[0] -ne '[]' -or $lines.Count -lt 2) { exit 1 }
+          $window = Start-Process "$package\agentproof-desktop.exe" @user
+          Start-Sleep 15
+          if ($window.HasExited) { throw "the window has closed with $($window.ExitCode)" }
+          "window $((Get-Process -Id $window.Id).MainWindowTitle)"
+          Stop-Process $window
       - name: Start the scanners
+        if: ${{ !cancelled() }}
         run: |
           cd AgentProof-*/
           python=$(sed 's/.*"python": "\([^"]*\)".*/\1/' skill-scanner.json)
