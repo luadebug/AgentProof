@@ -2,7 +2,6 @@ name: Release
 on:
   push:
     tags: ['v*']
-    branches: [ci/release]
   workflow_dispatch:
     inputs:
       system:
@@ -17,7 +16,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ github.run_id }}
+  group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 jobs:
   build:
@@ -198,7 +197,7 @@ jobs:
           Start-Sleep 15
           if ($window.HasExited) { throw "the window has closed with $($window.ExitCode)" }
           "window $((Get-Process -Id $window.Id).MainWindowTitle)"
-          Stop-Process -Id $window.Id
+          taskkill /F /PID $window.Id  # Stop-Process cannot end a program of another account
       - name: Start the scanners
         if: ${{ !cancelled() }}
         run: |
@@ -214,7 +213,7 @@ jobs:
 
   release:
     needs: try
-    if: github.ref_type == 'tag' && github.event_name == 'push' || inputs.draft && inputs.system == 'all'
+    if: github.event_name == 'push' || inputs.draft && inputs.system == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
