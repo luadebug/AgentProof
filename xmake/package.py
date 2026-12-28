@@ -1,12 +1,15 @@
 """Assembles the package people download from a finished build: `pixi run --locked package`.
 
-build/AgentProof-<system>-x86_64 gets the programs, the libraries they load from the pixi environment, omp and the
-scanners with their own Python. An archive is made beside it. Nothing in it needs pixi or the build folder.
+build/AgentProof-<system>-<processor> gets the programs, the libraries they load from the pixi environment, omp and
+the scanners with their own Python. An archive is made beside it. Nothing in it needs pixi or the build folder.
+
+`package.py join INTEL ARM` makes build/AgentProof-macos-universal from the folders two Macs made.
 """
 from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -19,7 +22,9 @@ SYSTEM = {'linux': 'linux', 'win32': 'windows', 'darwin': 'macos'}[sys.platform]
 BIN = ROOT / 'build/xmake/bin'
 ENV = ROOT / '.pixi/envs/default'
 SCANNERS = ROOT / '.pixi/envs' / ('skills-macos' if SYSTEM == 'macos' else 'skills')
-PACKAGE = ROOT / 'build' / f'AgentProof-{SYSTEM}-x86_64'
+JOINED = sys.argv[1:2] == ['join']
+PROCESSOR = platform.machine() if SYSTEM == 'macos' else 'x86_64'
+PACKAGE = ROOT / 'build' / f'AgentProof-{SYSTEM}-{"universal" if JOINED else PROCESSOR}'
 
 # (file of the omp release, its SHA-256, name in the package). On macOS sessions run in a Linux machine and its omp
 # comes with the build (endpoint/platform/macos/vm).
@@ -55,7 +60,7 @@ def run(*command):
 
 def programs():
     """The native programs and libraries at the top of the package."""
-    magic = {'linux': (b'\x7fELF',), 'windows': (b'MZ',), 'macos': (b'\xcf\xfa\xed\xfe',)}[SYSTEM]
+    magic = {'linux': b'\x7fELF', 'windows': b'MZ', 'macos': (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')}[SYSTEM]
     for path in sorted(PACKAGE.iterdir()):
         if path.is_file():
             with path.open('rb') as file:
@@ -107,6 +112,12 @@ def macos():
                 run('install_name_tool', '-delete_rpath', folder, path)
         if '@loader_path' not in folders and '@rpath/' in run('otool', '-L', path):
             run('install_name_tool', '-add_rpath', '@loader_path', path)
+    sign()
+
+
+def sign():
+    """Every change breaks the signature, and Apple silicon runs only signed programs."""
+    for path in programs():
         rights = ['--entitlements', PACKAGE / 'vm/vz.entitlements'] if path.name.startswith('agentproof-vz') else []
         run('codesign', '--force', '--sign', '-', *rights, path)
 
@@ -115,10 +126,25 @@ def scanners():
     def skipped(folder, names):
         inside = Path(folder).relative_to(SCANNERS)
         return [name for name in names if NOT_SCANNED.fullmatch((inside / name).as_posix())]
-    shutil.copytree(SCANNERS, PACKAGE / 'scanner', symlinks=True, ignore=skipped)
+    # The two kinds of Mac have different versions of some packages, so each gets its own copy.
+    folder = PACKAGE / 'scanner' / (PROCESSOR if SYSTEM == 'macos' else '')
+    shutil.copytree(SCANNERS, folder, symlinks=True, ignore=skipped)
     settings = json.loads((BIN / 'skill-scanner.json').read_bytes())
-    settings['python'] = 'scanner/python.exe' if SYSTEM == 'windows' else 'scanner/bin/python'
+    settings['python'] = {'linux': 'scanner/bin/python', 'windows': 'scanner/python.exe', 'macos': 'scanner/python'}[SYSTEM]
+    if SYSTEM == 'macos':
+        python = PACKAGE / settings['python']
+        python.write_text('#!/bin/sh\nexec "${0%/*}/$(uname -m)/bin/python" "$@"\n', encoding='ascii')
+        python.chmod(0o755)
     (PACKAGE / 'skill-scanner.json').write_text(json.dumps(settings), encoding='ascii')
+
+
+def join(intel, arm):
+    shutil.copytree(intel, PACKAGE, symlinks=True)
+    shutil.copytree(arm / 'scanner/arm64', PACKAGE / 'scanner/arm64', symlinks=True)
+    for path in programs():
+        if run('lipo', '-archs', path) != run('lipo', '-archs', arm / path.name):
+            run('lipo', '-create', path, arm / path.name, '-output', path)
+    sign()
 
 
 def omp():
@@ -147,14 +173,21 @@ def archive():
     return path
 
 
-if __name__ == '__main__':
-    if PACKAGE.exists():
-        shutil.rmtree(PACKAGE)
+def assemble():
     shutil.copytree(BIN, PACKAGE, symlinks=True,
                     ignore=lambda folder, names: [name for name in names if NOT_SHIPPED.fullmatch(name)])
     shutil.copy(ROOT / 'LICENSE', PACKAGE)
     {'linux': linux, 'windows': windows, 'macos': macos}[SYSTEM]()
     scanners()
     omp()
+
+
+if __name__ == '__main__':
+    if PACKAGE.exists():
+        shutil.rmtree(PACKAGE)
+    if JOINED:
+        join(*map(Path, sys.argv[2:]))
+    else:
+        assemble()
     path = archive()
     print(path, os.path.getsize(path) >> 20, 'MiB')
