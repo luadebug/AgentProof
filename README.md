@@ -44,6 +44,26 @@ Every GIF is a real recording of the real desktop app. Wherever omp works on a t
 Qwen on the workstation. The console tour and the agent settings tests use the built-in demos, and
 the blocked launch starts a real omp. [How the GIFs are made](#record-the-gifs).
 
+## Download
+
+[Releases](https://github.com/luadebug/AgentProof/releases) has a ready-made package for each system, and
+`SHA256SUMS` to check the files against. A package holds the programs, the terminal, omp and the scanners;
+agent sessions also need a model server (Step 1). The Linux and Windows programs are x86-64; the macOS
+package runs natively on Intel and on Apple silicon. Install first:
+
+| System | Install first | Start |
+| --- | --- | --- |
+| Linux 6.10 or newer | FUSE 3 (`fusermount3`), Python in `/usr/bin/python3`, X11 or XWayland. Ubuntu 24.04 and later also need [permission for sandboxes](#resource-limits-and-isolation-tiers) | `agentproof-desktop` |
+| Windows 11 | [WinFsp](https://winfsp.dev) (`winget install -e --id WinFsp.WinFsp`) and Python 3.13 or newer in `C:\Program Files\Python314`. Then run `agentproof-prepare.exe install` once as an administrator | `agentproof-desktop.exe`, as an ordinary user |
+| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), Python 3.13 or newer from [python.org](https://www.python.org) (`/usr/local/bin/python3`) | `agentproof-desktop` |
+
+The programs carry no developer signature. On macOS, allow them once with
+`xattr -dr com.apple.quarantine AgentProof-macos-universal`; Windows may ask before the first start.
+
+To make a release, push a tag that starts with `v`, such as `v0.1.0`. GitHub Actions
+(`.github/workflows/release.yml`) builds and tries the three packages and publishes them. The same package for
+your own system comes from `pixi run --locked package`, in `build`.
+
 ## Step 1. Prepare the GPU workstation
 
 Follow [qwen-server/README.md](qwen-server/README.md): fetch the pinned model, start the guarded server
@@ -134,6 +154,8 @@ where `CONNECTION` is empty for no key.
 
 ## Step 3. Install AgentProof on the laptop
 
+[Download](#download) a ready-made package, or build AgentProof as follows.
+
 Use an ordinary account on an x86-64 machine or a Mac with Apple silicon. Install
 [Pixi](https://pixi.sh) 0.85 or newer and what the system needs. On Linux and Windows, also install
 [omp](https://github.com/can1357/oh-my-pi) for that account; a ready-made package brings its own. On
@@ -144,7 +166,7 @@ Apple silicon (374 and 357 MB) and the Mac needs none:
 | --- | --- |
 | Linux | Landlock ABI 5 or newer (Linux 6.10), unprivileged user namespaces, FUSE 3 (`fusermount3`), X11 or XWayland |
 | Windows 11 | [WinFsp](https://winfsp.dev) with its developer files, Python 3.13 or newer in `C:\Program Files\Python314`, and Visual Studio Build Tools with the C++ workload |
-| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework; on Apple silicon also Rosetta |
+| macOS 12 or newer | [FUSE-T](https://www.fuse-t.org), the Command Line Tools and a processor that supports Virtualization.framework; on Apple silicon also Rosetta, which runs xmake (`softwareupdate --install-rosetta`) |
 
 Pixi provides the rest as prebuilt packages: the toolchain, the libraries and the terminal that sessions
 open in (a VTE window on Linux, Windows Terminal on Windows, Alacritty on macOS):
@@ -178,10 +200,9 @@ registers a task that grants it again after each start of the computer.
 
 The review, the policy, the interventions and the event log are the same everywhere.
 
-On a Mac with Apple silicon, Pixi builds the Intel program and Rosetta runs it (`softwareupdate
---install-rosetta`). Rosetta cannot run an Intel virtual machine there, so the build also makes the native
-machine helper, `agentproof-vz-arm64`, and an arm64 guest in `vm/arm64`; the program picks the pair for the
-processor. The arm64 guest passed the real-omp tests in an emulator; nothing was tested on a real Mac with
+Pixi builds for the processor of the Mac, and the ready-made package joins both builds. The machine helper
+and its guest come in both kinds, for Apple silicon as `agentproof-vz-arm64` and `vm/arm64`, because even
+under Rosetta a machine must match the processor; the program picks the pair. The arm64 guest passed the real-omp tests in an emulator; nothing was tested on a real Mac with
 Apple silicon.
 
 ### Files and directories
