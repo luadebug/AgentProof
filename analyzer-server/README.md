@@ -7,16 +7,25 @@
 
 ## Запуск
 
-Нужны Linux, Python 3.12 и видеокарта NVIDIA с поддержкой BF16. Веса модели хранятся отдельно от репозитория.
+Нужны Linux, Python 3.12 и видеокарта NVIDIA с поддержкой BF16 и 6 ГБ свободной видеопамяти.
+
+**Без скачанной модели сервер не запустится.** Она занимает 4,3 ГБ, поэтому лежит не здесь, а на Hugging Face:
+[luadebug/AgentProof-Analyzer](https://huggingface.co/luadebug/AgentProof-Analyzer). В папке `base` основа
+SkillScreen-2B-Package, в папке `adapter` наша обученная часть. Нужны обе.
 
 ```sh
 cd analyzer-server
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python server.py --base /путь/к/SkillScreen-2B-Package --adapter /путь/к/адаптеру
+.venv/bin/hf download luadebug/AgentProof-Analyzer --local-dir model
+(cd model && sha256sum -c ../SHA256SUMS)
+.venv/bin/python server.py --base model/base --adapter model/adapter
 ```
 
-Когда модель загрузится, сервер напечатает её версию и адрес. Проверить его можно так:
+Все строки `sha256sum` должны закончиться на `OK`. Если хотя бы одна не совпала, не запускайте модель и скачайте файл
+заново.
+
+Когда модель загрузится, сервер напечатает её версию, `adapter-46337144bd4d`, и адрес. Проверить его можно так:
 
 ```sh
 curl http://127.0.0.1:18480/health
@@ -75,7 +84,12 @@ IP-адрес этого компьютера или локальной сети
   тех же файлов занимает меньше секунды.
 - Компьютеры помнят ответы. После смены модели они спросят снова.
 - Если сервер не ответил, AgentProof сообщит об этом и продолжит проверку по остальным правилам.
-- Пороги, после которых файл считается опасным или сомнительным, заданы в `endpoint/judge.py`: `HARM` и `DOUBT`,
-  для навыков вместо `DOUBT` действует `SKILL`.
+- Если файл не удалось прочитать целиком, AgentProof спросит о нём сотрудника.
+- Пороги, после которых файл считается опасным или сомнительным, заданы в `endpoint/judge.py`: `HARM` и `DOUBT`.
 
 Тесты работают без видеокарты и без модели: `python3 test_server.py`.
+
+## Обучение
+
+Как получена модель, на каких данных и как её проверить или дообучить, написано в
+[training/README.md](training/README.md).

@@ -19,13 +19,22 @@ reaches the original until the employee reviews the changes and picks the ones t
 
 </details>
 
-The model is Qwen2.5-7B-Instruct on one GPU workstation. Laptops reach it over the office network, a
+The agent's model is Qwen3.8-27B on one GPU workstation. Laptops reach it over the office network, a
 VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository holds both parts:
 
 | Part | Runs on | Read |
 | --- | --- | --- |
 | `endpoint/`: desktop app, controller, sandbox, model broker | each laptop (Linux, Windows or macOS) | this file |
 | `qwen-server/`: guarded model server, LAN gateway, Cloudflare wizard | the GPU workstation | [qwen-server/README.md](qwen-server/README.md) |
+| `analyzer-server/`: the model that reads files for harmful orders, and its training | the GPU workstation | [analyzer-server/README.md](analyzer-server/README.md) |
+
+The weights are too large for this repository and must be downloaded first:
+
+- The [analysis model](https://huggingface.co/luadebug/AgentProof-Analyzer), 4.3 GB. The guide checks it against known
+  SHA-256 sums.
+- Qwen3.8-27B for the agent, a GGUF file of 14 GB that you supply. See
+  [Local model for a demo](qwen-server/README.md#local-model-for-a-demo). To try AgentProof with a smaller model,
+  `pixi run fetch` in `qwen-server` downloads Qwen2.5-7B-Instruct by itself.
 
 [docs/architecture.md](docs/architecture.md) shows how the parts connect and what a session goes
 through. [docs/security.md](docs/security.md) maps each agent risk to its control and its test. The

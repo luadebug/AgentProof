@@ -29,6 +29,9 @@ aui.boot-build-*/
 *.key
 *.credentials.json
 *.gguf
+/analyzer-server/model/
+/analyzer-server/data/
+/analyzer-server/trained/
 .env.*
 .env
 
