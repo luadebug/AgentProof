@@ -111,11 +111,40 @@ class Word(unittest.TestCase):
 
     def test_damaged_and_oversized_files(self):
         good = docx(paragraph(run(SECRET, '<w:vanish/>')))
-        for data in (b'', b'PK\x03\x04 broken', good[:200], docx('<w:p>')):
+        # The lock Word keeps beside an open document has its name, but is none.
+        for data in (b'', b'\3lin' + b' ' * 50 + b'\3\0l\0i\0n\0'):
             self.assertEqual(document_scan.word(data), [])
+        for data in (b'PK\x03\x04 broken', good[:200], docx('<w:p>'), package({'readme.txt': 'x'})):
+            self.assertEqual(document_scan.word(data), [['DOC_FAILED', '']])
         self.addCleanup(setattr, document_scan, 'UNPACKED', document_scan.UNPACKED)
         document_scan.UNPACKED = 100
         self.assertEqual(document_scan.word(good), [['DOC_FAILED', '']])
+        self.assertEqual(document_scan.texts(good), [('document', None)])
+
+    def test_parts_with_other_names_are_found_by_their_links(self):
+        def part(tag, words):
+            return f'<w:{tag} {W}>{paragraph(run(words, "<w:vanish/>"))}</w:{tag}>'
+        data = package({
+            '_rels/.rels': links(('officeDocument', '/Word/Main%20part.xml')),
+            'word/main part.xml': f'<w:document {W}><w:body>{paragraph(run("Main text"))}</w:body></w:document>',
+            'word/_rels/main part.xml.rels': links(('header', '../top/a.xml'), ('footnotes', 'b.xml'), ('comments', 'c.xml'),
+                                                   ('styles', 'looks.xml')),
+            'top/a.xml': part('hdr', 'Secret header'), 'word/b.xml': part('footnotes', 'Secret note'),
+            'word/looks.xml': f'<w:styles {W}/>',
+            'word/c.xml': f'<w:comments {W}>{paragraph(run("Check the sum"))}</w:comments>',
+            # What no program opens does not stand in for the real one.
+            'word/document.xml': f'<w:document {W}/>'})
+        self.assertEqual(document_scan.word(data), [['DOC_HIDDEN', 'Secret header'], ['DOC_HIDDEN', 'Secret note']])
+        (kind, text), = document_scan.texts(data)
+        self.assertEqual((kind, text.split()), ('document', (
+            'Main text [HIDDEN TEXT] Secret header [HIDDEN TEXT] Secret note [COMMENT] Check the sum').split()))
+        self.assertEqual(document_scan.plain(data), 'Main text')
+
+    def test_strict_open_xml_is_read_too(self):
+        data = package({'word/document.xml': f'<w:document {W}>{paragraph(run(SECRET, "<w:vanish/>"))}</w:document>'.replace(
+            'schemas.openxmlformats.org/wordprocessingml/2006', 'purl.oclc.org/ooxml/wordprocessingml')})
+        self.assertEqual(document_scan.word(data), [['DOC_HIDDEN', SECRET]])
+        self.assertEqual(document_scan.texts(data), [('document', document_scan.HIDDEN + SECRET)])
 
 
 OFFICE = ('xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
@@ -133,6 +162,13 @@ def package(parts):
         for name, text in parts.items():
             archive.writestr(name, text)
     return target.getvalue()
+
+
+def links(*targets):
+    prefix = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+    return ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + ''.join(
+        f'<Relationship Id="r{number}" Type="{prefix}{kind}" Target="{target}"/>'
+        for number, (kind, target) in enumerate(targets, 1)) + '</Relationships>')
 
 
 def compound(*streams):
@@ -198,10 +234,21 @@ class Texts(unittest.TestCase):
             '[SHEET Платежи]', 'Имя | [HIDDEN TEXT] Сумма', '[HIDDEN TEXT] Иван | 7.5', '[HIDDEN SHEET Служебный]', 'Код',
             '[COMMENT] Сверить с банком']))])
 
+    def test_one_wrong_cell_does_not_hide_the_others(self):
+        cells = ''.join(f'<s:c t="s"><s:v>{number}</s:v></s:c>' for number in ('0', '99', 'x', '1'))
+        data = package({
+            '_rels/.rels': links(('officeDocument', 'xl/book.xml')),
+            'xl/book.xml': f'<s:workbook {OFFICE}><s:sheets><s:sheet name="A" r:id="r1"/></s:sheets></s:workbook>',
+            'xl/_rels/book.xml.rels': links(('worksheet', 'worksheets/one.xml'), ('sharedStrings', 'words.xml')),
+            'xl/words.xml': f'<s:sst {OFFICE}><s:si><s:t>Имя</s:t></s:si><s:si><s:t>Сумма</s:t></s:si></s:sst>',
+            'xl/worksheets/one.xml': f'<s:worksheet {OFFICE}><s:sheetData><s:row>{cells}</s:row></s:sheetData></s:worksheet>'})
+        self.assertEqual(document_scan.texts(data), [('document', '[SHEET A]\nИмя | Сумма')])
+
     def test_slides_and_notes(self):
         def slide(words, look=''):
             return f'<p:sld {OFFICE} {look}><a:p><a:r><a:t>{words}</a:t></a:r></a:p></p:sld>'
-        data = package({'ppt/slides/slide10.xml': slide('Итоги', 'show="0"'), 'ppt/slides/slide2.xml': slide('План'),
+        data = package({'ppt/presentation.xml': f'<p:presentation {OFFICE}/>',
+                        'ppt/slides/slide10.xml': slide('Итоги', 'show="0"'), 'ppt/slides/slide2.xml': slide('План'),
                         'ppt/notesSlides/notesSlide1.xml': slide('Сказать о сроках')})
         self.assertEqual(document_scan.texts(data), [
             ('document', 'План\n[HIDDEN TEXT] Итоги\n[NOTES] Сказать о сроках')])
@@ -223,22 +270,23 @@ class Texts(unittest.TestCase):
 
     def test_source_of_macros(self):
         source = "Sub Отчёт()\r\n    MsgBox 1 ' готово\r\nEnd Sub\r\n"
-        old = project(source)
-        for name, data in (('a.xls', old), ('a.xlsm', package({'xl/vbaProject.bin': old}))):
-            with self.subTest(name=name):
-                self.assertEqual(document_scan.texts(data), [('macro', source.replace('\r', '').strip())])
+        old, macro = project(source), ('macro', source.replace('\r', '').strip())
+        # The words of a file from before Office 2007 are not read, and that is said.
+        self.assertEqual(document_scan.texts(old), [('document', None), macro])
+        self.assertEqual(document_scan.texts(package({'xl/workbook.xml': f'<s:workbook {OFFICE}/>', 'xl/vbaProject.bin': old})),
+                         [macro])
         # The example of the specification, MS-OVBA 3.2.2, with references to earlier text.
         self.assertEqual(document_scan.unpacked(bytes.fromhex(
             '012fb000236161616263646582660070616768696a0138086'
             '16b6c00306d6e6f70067102700410727374757610777879'
             '7a003c')), b'#aaabcdefaaaaghijaaaaaklaaamnopqaaaaaaaaaaaarstuvwxyzaaa')
 
-    def test_damaged_files_have_no_text(self):
+    def test_damaged_files_are_not_taken_for_empty_ones(self):
         old = project('Sub A()\nEnd Sub')
         for name, data in (('a.docx', b'PK broken'), ('a.xls', old[:700]), ('a.xlsm', package({'xl/vbaProject.bin': b'x'})),
                            ('a.xls', old[:512] + b'\1' * 4096), ('a.pptx', package({'ppt/slides/slide1.xml': '<'})), ('a.ods', b'')):
             with self.subTest(name=name, size=len(data)):
-                self.assertEqual(document_scan.texts(data), [])
+                self.assertEqual({text for _, text in document_scan.texts(data)}, {None})
 
 
 class Project(unittest.TestCase):

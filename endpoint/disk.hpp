@@ -24,7 +24,7 @@ private:
     using Entries = std::map<std::string, json>;
     fs::path dir, folder, copy, base, stage, home;
     std::string project;
-    json rules;
+    json rules, original; // ORIGINAL: the entries of the project the session began with
     workspace::Filesystem& workspace;
     Entries employee, agent, common;
     std::map<std::string, std::string> pending;

@@ -103,10 +103,11 @@ public:
                 }
                 if (hit != found.end() && (command.at(1) == "quarantine" || command.at(1) == "exclude" || command.at(1) == "accept"))
                     found.erase(hit);
-                return Json{{"watched", Json::array()}, {"new", Json::array()}, {"findings", threats},
+                return Json{{"watched", watched}, {"new", Json::array()}, {"findings", threats},
                             {"quarantine", vault}, {"baseline", Json::array()}};
             }
             if (name == "connections") return connections;
+            if (name == "probe" && !probeFailure.empty()) throw std::runtime_error(probeFailure);
             if (name == "probe") return Json{{"models", {"qwen3-coder", "qwen3-small"}}};
             if (name == "analyzer") {
                 if (command.at(1) == "check" && !analyzerFailure.empty()) throw std::runtime_error(analyzerFailure);
@@ -153,6 +154,10 @@ public:
             if (name == "read") return Json{{"text", contents}};
             if (name == "open") return Json::object();
             if (name == "demo" || name == "start") return session("running");
+            if (name == "decide" && !partial.is_null()) {
+                sessions = std::exchange(partial, nullptr);
+                throw std::runtime_error("Original changed: src/b.txt");
+            }
             if (name == "decide") return session("rejected");
             throw std::runtime_error("unexpected command " + name);
         };
@@ -163,10 +168,12 @@ public:
         sessions = std::move(value);
     }
 
-    std::ptrdiff_t polls() {
+    std::ptrdiff_t times(const Command& command) {
         std::lock_guard lock(mutex);
-        return std::count(commands.begin(), commands.end(), Command{"list"});
+        return std::count(commands.begin(), commands.end(), command);
     }
+
+    std::ptrdiff_t polls() { return times({"list"}); }
 
     bool receivedAny(const std::string& name) {
         std::lock_guard lock(mutex);
@@ -196,6 +203,9 @@ public:
     Json demo = Json::array();
     std::string demoProject = "/tmp/demo";
     Json threats = Json::array();
+    Json watched = Json::array();
+    std::string probeFailure; // what `probe` fails with, if set
+    Json partial; // the sessions after a decision that fails halfway, if set
     Json vault = Json::array();
     std::pair<std::string, std::string> refusal; // the reason and the fix `launch` answers with, if set
     Json connections = {{"managed", false}, {"profiles", Json::array({gpu})}};
@@ -262,6 +272,21 @@ protected:
     }
 
     static bool absent(const AString& caption) { return By::text(caption).toSet().empty(); }
+
+    // Not on the page, or on it and hidden.
+    static bool hidden(const AString& caption) {
+        for (const auto& found : By::text(caption).toSet()) {
+            bool gone = false;
+            for (AView* view = found.get(); view && !gone; view = view->getParent()) gone = view->getVisibility() == Visibility::GONE;
+            if (!gone) return false;
+        }
+        return true;
+    }
+
+    // Lets the timer of the window run while nothing is expected to change.
+    void pause(int frames = 40) {
+        until([&] { return frames-- <= 0; });
+    }
 
     static _<ATextField> field(const AString& name) { return _cast<ATextField>(By::name(name).one()); }
 
@@ -365,13 +390,21 @@ TEST(ChangeTreeTest, SelectionIsAlwaysOneTheEndpointAccepts) {
     const auto at = [&](std::string_view path) {
         return std::size_t(std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.path == path; }) - rows.begin());
     };
-    std::set<std::string> selected;
-    const auto select = [&](std::string_view path, bool on) { tree::select(rows, changes, at(path), on, selected); };
+    std::set<std::string> selected, implied;
+    const auto select = [&](std::string_view path, bool on) { tree::select(rows, changes, at(path), on, selected, implied); };
     using Paths = std::set<std::string>;
     select("new/in/a", true);
     EXPECT_EQ(selected, (Paths{"new", "new/in", "new/in/a"}));
     select("new/in/a", false);
-    EXPECT_EQ(selected, (Paths{"new", "new/in"})) << "an empty new folder is a change of its own";
+    EXPECT_TRUE(selected.empty()) << "the folders came only for the file";
+    select("new/in/a", true);
+    select("new/b", true);
+    select("new/in/a", false);
+    EXPECT_EQ(selected, (Paths{"new", "new/b"}));
+    select("new", true);
+    select("new/in/a", false);
+    select("new/b", false);
+    EXPECT_EQ(selected, (Paths{"new", "new/in"})) << "a folder that was ticked itself is a change of its own";
     select("new", false);
     EXPECT_TRUE(selected.empty());
     select("old", true);
@@ -387,8 +420,8 @@ TEST(ChangeTreeTest, FolderLeavesOutWhatTheEmployeeMayNotAllow) {
     const std::vector<tree::Change> changes = {{"new", "add", true, false}, {"new/a", "add"}, {"old", "delete", true},
                                                {"old/b", "delete"}, {"old/key", "delete", false, false}};
     const auto rows = tree::rows("shop", changes);
-    std::set<std::string> selected;
-    tree::select(rows, changes, 0, true, selected);
+    std::set<std::string> selected, implied;
+    tree::select(rows, changes, 0, true, selected, implied);
     EXPECT_EQ(selected, (std::set<std::string>{"old/b"}));
 }
 
@@ -770,6 +803,113 @@ TEST_F(DesktopTest, AgentLaunchNeedsProjectAndOpensTerminal) {
     saveScreenshot("session");
 }
 
+TEST_F(DesktopTest, RefreshDuringACheckKeepsThePage) {
+    open(Json::array());
+    openAgentTab();
+    await("Модель анализа");
+    idle();
+    By::name("#analyzer-url").perform(type("https://a.example.com"));
+    press("Проверить модель");
+    await("Модель отвечает: scanner-7");
+    idle();
+    endpoint->stalled = true;
+    press("Проверить подключение");
+    By::text("Обновить").perform(click());
+    pause();
+    EXPECT_TRUE(absent(ru::loading));
+    By::text("Модель отвечает: scanner-7").check(visible());
+    By::text("GPU-сервер").check(visible());
+    endpoint->stalled = false;
+    await("Доступные модели");
+    By::text("qwen3-small").check(visible());
+
+    // The list of an earlier check does not stay above the reason the next one failed.
+    endpoint->probeFailure = "no route";
+    press("Проверить подключение");
+    until([] { return !By::name("#failure").toSet().empty(); });
+    By::name("#failure").check(visible());
+    EXPECT_TRUE(absent("Доступные модели"));
+}
+
+TEST_F(DesktopTest, AnswerOfAnOldAddressIsNotShownForANewOne) {
+    open(Json::array());
+    openAgentTab();
+    await("Модель анализа");
+    idle();
+    By::name("#analyzer-url").perform(type("https://a.example.com"));
+    press("Проверить модель");
+    await("Модель отвечает: scanner-7");
+    idle();
+    By::name("#analyzer-url").perform(type("x"));
+    EXPECT_TRUE(hidden("Модель отвечает: scanner-7"));
+    press("Проверить модель");
+    until([] { return !hidden("Модель отвечает: scanner-7"); });
+    idle();
+    press(By::name("#analyzer-key-gpu").one());
+    until([] { return absent("Модель отвечает: scanner-7"); });
+    EXPECT_TRUE(absent("Модель отвечает: scanner-7"));
+
+    press("Настроить");
+    await("Хост или IP-адрес");
+    press("Проверить подключение");
+    await("Доступные модели");
+    idle();
+    By::name("#host").perform(type("x"));
+    EXPECT_TRUE(hidden("Доступные модели"));
+}
+
+TEST_F(DesktopTest, UnsavedInputSurvivesARefresh) {
+    open(Json::array({session("applied")}));
+    openAgentTab();
+    await("Модель анализа");
+    idle();
+    By::name("#analyzer-url").perform(type("https://a.example.com"));
+    By::text("Обновить").perform(click());
+    until([&] { return endpoint->times({"analyzer", "show"}) >= 2; });
+    idle();
+    EXPECT_EQ(field("#analyzer-url")->getText().toStdString(), "https://a.example.com");
+
+    press("Своя программа");
+    uitest::frame();
+    By::name("#program-project").perform(type(launchProject));
+    const auto arguments = [] { return _cast<ATextArea>(By::type<ATextArea>().one()); };
+    arguments()->setText("--version");
+    By::text("Обзор").perform(click());
+    idle();
+    By::text("Запуск").perform(click());
+    until([] { return !By::name("#program-project").toSet().empty(); });
+    EXPECT_EQ(field("#program-project")->getText().toStdString(), launchProject);
+    EXPECT_EQ(arguments()->getText().toStdString(), "--version");
+
+    By::text("Сеансы").perform(click());
+    await("Место для сеанса, МБ");
+    idle();
+    field("#session-size")->setText("");
+    By::name("#session-size").perform(type("81"));
+    // The page is drawn again under the typing; the keyboard stays with the field.
+    update(Json::array({session("review")}));
+    window.lock()->onCharEntered('9');
+    EXPECT_EQ(field("#session-size")->getText().toStdString(), "819");
+    const auto asked = endpoint->times({"storage"});
+    By::text("Обновить").perform(click());
+    until([&] { return endpoint->times({"storage"}) > asked; });
+    idle();
+    EXPECT_EQ(field("#session-size")->getText().toStdString(), "819");
+}
+
+// What changed in a directory between the first scan and its watch would otherwise be found only by chance.
+TEST_F(DesktopTest, NewlyWatchedDirectoriesAreReadOnceMore) {
+    const auto directory = std::filesystem::temp_directory_path() / "agentproof-watch-test";
+    std::filesystem::create_directory(directory);
+    open(Json::array());
+    endpoint->watched = Json::array({directory.string()});
+    showOverview();
+    until([&] { return endpoint->times({"configs", "host"}) == 2; });
+    pause(80);
+    EXPECT_EQ(endpoint->times({"configs", "host"}), 2);
+    std::filesystem::remove(directory);
+}
+
 TEST_F(DesktopTest, ConnectionEditorSendsSecretsOnlyOnStdin) {
     open(Json::array());
     endpoint->connections = {{"managed", false}, {"profiles", Json::array()}};
@@ -1045,7 +1185,7 @@ protected:
     static Json item(const char* name, Json findings) {
         const auto level = findings.empty() ? "clean" : findings.at(0).at("level");
         return {{"key", "00112233445566aa"}, {"path", name}, {"name", name}, {"type", "file"}, {"entries", 1},
-                {"bytes", 2048}, {"findings", std::move(findings)}, {"level", level}, {"time", "2026-12-24T21:24:00.000000Z"}};
+                {"bytes", 2048}, {"revision", "v1"}, {"findings", std::move(findings)}, {"level", level}, {"time", "2026-12-24T21:24:00.000000Z"}};
     }
 
     static Json bad() {
@@ -1132,7 +1272,7 @@ TEST_F(FilesTest, DroppedFilesAreCheckedAndDangerousOnesWait) {
     update(Json::array({working}));
     By::text("Этот файл похож на атаку").check(visible());
     press("Понимаю риск, разрешить");
-    awaitCommand({"admit", sessionId, "00112233445566aa"});
+    awaitCommand({"admit", sessionId, "00112233445566aa", "v1"});
     until([] { return absent("Агент его не видит"); });
     EXPECT_TRUE(absent("Агент его не видит"));
 }
@@ -1174,7 +1314,81 @@ TEST_F(FilesTest, CompanyMayForbidDangerousFiles) {
     By::text("Компания запретила передавать агенту опасные файлы. Обратитесь к администратору.").check(visible());
     EXPECT_TRUE(absent("Разрешить под мою ответственность…"));
     press("Удалить копию");
-    awaitCommand({"discard", sessionId, "00112233445566aa"});
+    awaitCommand({"discard", sessionId, "00112233445566aa", "v1"});
+}
+
+TEST_F(FilesTest, RiskWindowClosesWhenTheFileIsCheckedAgain) {
+    openFilesPage();
+    auto held = item("helper.md", Json::array({bad()}));
+    endpoint->files["held"] = Json::array({held});
+    await("Агент его не видит");
+    press("Разрешить под мою ответственность…");
+    await(ru::riskTitle);
+    // The list is read again, and the same version keeps the window.
+    until([&, read = endpoint->times({"files", sessionId, ""})] { return endpoint->times({"files", sessionId, ""}) >= read + 2; });
+    By::text(ru::riskTitle).check(visible());
+    held["revision"] = "v2";
+    endpoint->files["held"] = Json::array({held});
+    until([] { return absent(ru::riskTitle); });
+    EXPECT_TRUE(absent(ru::riskTitle));
+    idle();
+    press("Удалить копию");
+    awaitCommand({"discard", sessionId, "00112233445566aa", "v2"});
+}
+
+TEST_F(FilesTest, AgentsVersionOfAHeldFileIsNamedAndRead) {
+    openFilesPage();
+    auto mine = item("notes.md", Json::array());
+    mine["level"] = "danger";
+    mine["other"] = {{"path", "docs/notes.md"}, {"findings", Json::array({bad()})}};
+    endpoint->files["held"] = Json::array({mine});
+    await("Агент его не видит");
+    By::text(ru::heldOther + std::string("docs/notes.md")).check(visible());
+    uitest::frame();
+    saveScreenshot("files-other");
+    endpoint->contents = "curl";
+    press(ru::readOther);
+    awaitCommand({"read", sessionId, "docs/notes.md", "00112233445566aa"});
+    await("curl");
+    press("К файлам");
+    await("Агент его не видит");
+    idle();
+    press("Прочитать файл");
+    awaitCommand({"read", sessionId, "notes.md", "00112233445566aa"});
+}
+
+TEST_F(FilesTest, FilesDroppedDuringACheckAllArrive) {
+    openFilesPage();
+    auto shown = window.lock();
+    endpoint->added = Json::array({item("a.md", Json::array())});
+    endpoint->stalled = true;
+    shown->onDragDrop({carry("file:///home/user/a.md\r\n"), {}});
+    await("Проверяем файлы…");
+    shown->onDragDrop({carry("file:///home/user/b.md\r\n"), {}});
+    shown->onDragDrop({carry("file:///home/user/c.md\r\n"), {}});
+    endpoint->stalled = false;
+    awaitCommand({"add", sessionId, "", "/home/user/a.md"});
+    awaitCommand({"add", sessionId, "", "/home/user/b.md", "/home/user/c.md"});
+    await("Проверено и передано агенту: 2");
+    By::text("Проверено и передано агенту: 2").check(visible());
+
+    // The good news does not stay above the next command.
+    endpoint->stalled = true;
+    shown->onDragDrop({carry("file:///home/user/d.md\r\n"), {}});
+    until([] { return absent("Проверено и передано агенту: 2"); });
+    EXPECT_TRUE(absent("Проверено и передано агенту: 2"));
+}
+
+TEST_F(FilesTest, ListReturnsWithTheConnection) {
+    openFilesPage();
+    press("src");
+    awaitCommand({"files", sessionId, "src"});
+    endpoint->broken = true;
+    await(ru::lost);
+    endpoint->broken = false;
+    await("main.py");
+    By::text("main.py").check(visible());
+    EXPECT_TRUE(absent(ru::lost));
 }
 
 TEST_F(DesktopTest, SecretsThatWereNotGivenAreNoAlarm) {
@@ -1383,6 +1597,7 @@ TEST(EndpointMessages, RefusalsReadInRussian) {
          "Linux с KVM."},
         {"Windows cannot atomically change an entry between a file and a directory. Change its type outside AgentProof",
          "Windows не может атомарно заменить файл каталогом или каталог файлом. Измените тип вне AgentProof."},
+        {"This file was checked again. Decide once more", "Файл проверен заново. Посмотрите его и решите ещё раз."},
         {"omp is not installed on PATH", "Программа omp не найдена в PATH."},
         {"Run as an ordinary user", "Запустите AgentProof от имени обычного пользователя, без прав администратора."},
         {"Protected process exited with status 3", "Процесс агента завершился с кодом 3."},
@@ -1409,8 +1624,10 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     };
     auto denied = event("original_delete", "denied");
     denied["path"] = "release/rollback.txt";
+    denied["employee"] = "S-1-5-21-7-1001", denied["reviewer"] = nullptr; // an account of Windows
     auto allowed = event("intervention", "allowed");
     allowed["count"] = 1000;
+    allowed["employee"] = 1000, allowed["reviewer"] = nullptr;
     // A denied mass rewrite puts the copy's files back.
     auto restored = event("workspace", "restored");
     restored["count"] = 20;
@@ -1423,6 +1640,9 @@ TEST_F(DesktopTest, EventLogShowsAgentEvents) {
     By::text("Опасная операция агента").check(visible());
     By::text("Разрешено в копии").check(visible());
     By::text("Файлов: 1\u00A0000").check(visible());
+    const auto who = "omp   /   " + sessionId.substr(0, 8) + "   /   " + ru::employee;
+    By::text(who + "S-1-5-21-7-1001").check(visible());
+    By::text(who + "1000").check(visible());
     By::text("Подключение к модели").check(visible());
     By::text("Доступ закрыт").check(visible());
     By::text("Возобновлён").check(visible());
@@ -1689,6 +1909,47 @@ TEST_F(DesktopTest, SelectingAChangeEnablesTheBlueApplyButton) {
     }
     ASSERT_TRUE(apply);
     By::value(apply).check(pixelColorAt({0.03f, 0.5f}, 0x2563eb_rgb, 0.01f));
+}
+
+TEST_F(DesktopTest, DecisionCarriedOutInPartOffersTheRest) {
+    const auto changes = Json::array({change("edit", "a.txt"), change("edit", "src/b.txt"), change("edit", "src/c.txt")});
+    open(Json::array({session("review", changes)}));
+    show();
+    await("Разрешить изменения в проекте?");
+    By::text("Разрешить…").perform(click());
+    await(ru::apply + std::string("  0"));
+    idle();
+    press(box("a.txt"));
+    await(ru::apply + std::string("  1"));
+    press(box("src/b.txt"));
+    await(ru::apply + std::string("  2"));
+    press(ru::apply + std::string("  2"));
+    await(ru::confirmApply + std::string(": 2"));
+    auto rest = session("review", Json::array({changes[1], changes[2]}));
+    rest["committed"] = {"a.txt"};
+    rest["applied"] = Json::array({{{"path", "a.txt"}, {"kind", "edit"}, {"type", "file"}}});
+    endpoint->partial = Json::array({rest});
+    press(ru::confirmApply);
+    awaitCommand({"decide", sessionId, "r1", "a.txt", "src/b.txt"});
+    const auto line = std::string("Уже перенесено в оригинал: 1 (a.txt). Остальное ждёт вашего решения.");
+    await(line);
+    idle();
+    By::text(line).check(visible());
+    By::text(ru::message("Original changed: src/b.txt")).check(visible());
+    By::text(ru::apply + std::string("  0")).check(visible());
+    EXPECT_TRUE(By::name("#tick:a.txt").toSet().empty());
+    EXPECT_FALSE(*box("src/b.txt")->checked());
+    uitest::frame();
+    saveScreenshot("review-rest");
+
+    press(ru::reject);
+    await(ru::confirmRejectRest);
+    auto done = rest;
+    done["state"] = "applied", done["changes"] = Json::array(), done["declined"] = 2;
+    update(Json::array({done}));
+    await("Перенесено в оригинал: 1");
+    By::text("Отклонено и не перенесено: 2").check(visible());
+    saveScreenshot("review-rest-declined");
 }
 
 static Json shopChanges() {

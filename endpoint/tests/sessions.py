@@ -133,6 +133,7 @@ class SessionTests(unittest.TestCase):
         self.cli(*decide, 'AGENTS.md', ok=False)
         accept = ('accept', result['id'], result['revision'])
         self.cli(*accept, 'CLAUDE.md', ok=False)
+        (self.project / 'unrelated.txt').write_text('the employee keeps working')
         self.cli('preview', result['id'], 'CLAUDE.md')
         self.cli(*decide, 'CLAUDE.md', ok=False)
         self.cli(*accept, 'AGENTS.md', ok=False)
@@ -642,12 +643,21 @@ class SessionTests(unittest.TestCase):
             Path('source.txt').write_bytes(b'first\n')
             Path('z-locked/file').write_bytes(b'last\n')
         '''))
-        result = self.cli('decide', r['id'], r['revision'], 'source.txt', 'z-locked/file', ok=False)
-        self.assertEqual(result['state'], 'interrupted')
-        self.assertEqual(result['committed'], ['source.txt'])
-        self.assertEqual(result['uncertain'], 'z-locked/file')
+        # What could not be written waits. Nothing of the agent's work is lost.
+        self.cli('decide', r['id'], r['revision'], 'z-locked/file', ok=False)
+        kept = self.cli('show', r['id'])
+        self.assertEqual((kept['state'], kept['revision'], len(kept['changes'])), ('review', r['revision'], 2))
+        self.cli('decide', r['id'], r['revision'], 'source.txt', 'z-locked/file', ok=False)
+        left = self.cli('show', r['id'])
+        self.assertEqual((left['state'], left['committed'], left['uncertain']), ('review', ['source.txt'], ''))
+        self.assertEqual([change['path'] for change in left['changes']], ['z-locked/file'])
+        self.assertEqual([change['path'] for change in left['applied']], ['source.txt'])
         self.assertEqual(self.src.read_text(), 'first\n')
         self.assertEqual(last.read_text(), 'not changed')
+        # Without the rest the session ends as applied.
+        done = self.cli('decide', left['id'], left['revision'])
+        self.assertEqual((done['state'], done['committed']), ('applied', ['source.txt']))
+        self.assertEqual([change['path'] for change in done['applied']], ['source.txt'])
 
     def disk_image(self, mount):
         image = self.home / 'fixture.dmg'

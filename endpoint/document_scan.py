@@ -3,25 +3,30 @@
 A person sees an ordinary letter, the agent reads one more paragraph addressed to it. Such a document is shown before the
 session starts and is left out unless the employee allows this version of it. The original is never changed.
 
-Word files are read here. A PDF is drawn by pdf_worker.py, in the interpreter of the Cisco scanners. A document that
-is damaged, protected with a password or larger than LARGEST is not checked: neither does the agent get text from it.
+Word files are read here. A PDF is drawn by pdf_worker.py, in the interpreter of the Cisco scanners. A Word file that is
+damaged is shown too. One that is protected with a password or larger than LARGEST is not checked here.
 
-`texts` gives the words of an Office document and the source of its macros to the analysis model (judge.py).
+`texts` gives the words of an Office document and the source of its macros to the analysis model (judge.py), and says
+what it could not read.
 
 Run as a program, it prints the text of a document in the original project and in the copy, for the employee to compare.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import cached_property
 import hashlib
 import io
+from itertools import chain
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
 import struct
 import sys
 import tempfile
+from urllib.parse import unquote
 import xml.etree.ElementTree as ElementTree
 import zipfile
 
@@ -32,17 +37,18 @@ import skill_scan
 SUFFIXES = ('.docx', '.pdf')
 LARGEST = 64 * 1024 * 1024
 UNPACKED = 64 * 1024 * 1024
-VERSION = '1'  # of the rules, for the remembered results
+VERSION = '2'  # of the rules, for the remembered results
 WORKER = Path(__file__).resolve().with_name('pdf_worker.py')
 LETTERS = 8  # shorter runs are leftovers of formatting
-WORDS = 400_000  # characters of a document for the model
+WORDS = 400_000  # characters of a document for the model, which reads less and says so
 SOURCE = 4 * 1024 * 1024  # bytes of a macro
 HIDDEN, COMMENT, NOTES = '[HIDDEN TEXT] ', '[COMMENT] ', '[NOTES] '  # the model learned these marks
 
 _W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
-_PART = re.compile(r'word/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml')
+_PART = r'word/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml'
+_OLD = b'\xd0\xcf\x11\xe0'  # before Office 2007, or protected with a password
 _DAMAGED = (zipfile.BadZipFile, ElementTree.ParseError, NotImplementedError, RuntimeError, EOFError, OSError, ValueError,
-            LookupError, RecursionError, struct.error, zipfile.zlib.error)
+            LookupError, TypeError, RecursionError, struct.error, zipfile.zlib.error)
 
 
 def readable(name):
@@ -120,42 +126,40 @@ def _finding(root, relative, digest, hidden):
     return finding
 
 
+def packed(data):
+    """Whether this is an Office file. Another file with such a name, for example the lock Word keeps beside an open
+    document or a table saved as HTML, is read as what it is."""
+    return data.startswith((_OLD, b'PK\3\4')) or zipfile.is_zipfile(io.BytesIO(data))
+
+
 def word(data):
     """[rule, text] for every run of hidden text in a .docx file."""
+    if data.startswith(_OLD) or not packed(data):
+        return []
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = [name for name in archive.namelist() if _PART.fullmatch(name)]
-            left = UNPACKED
-            parts = {}
-            for name in [*names, 'word/styles.xml']:
-                if name in archive.NameToInfo:
-                    with archive.open(name) as part:
-                        parts[name] = part.read(left + 1)
-                    left -= len(parts[name])
-                    if left < 0:
-                        return [['DOC_FAILED', '']]
-        styles = _Styles(ElementTree.fromstring(parts.pop('word/styles.xml', b'<none/>')))
-        found = []
-        for text in parts.values():
-            _Reader(styles, found).read(ElementTree.fromstring(text))
+        archive, found = _Archive(data), []
+        names = _letters(archive)
+        styles = _Styles(archive.xml(archive.linked_one('styles', 'word/styles.xml')))
+        for name in names:
+            _Reader(styles, found).read(archive.xml(name))
         return found
     except _DAMAGED:
-        return []
+        return [['DOC_FAILED', '']]
 
 
 def plain(data):
     """The words of a .docx file, a line for each paragraph, with the hidden ones."""
-    with zipfile.ZipFile(io.BytesIO(data)) as archive, archive.open('word/document.xml') as part:
-        content = part.read(UNPACKED + 1)
-    if len(content) > UNPACKED:
-        raise ValueError('large')
+    archive = _Archive(data)
+    mains = archive.mains()
+    if not mains:
+        raise ValueError('kind')
     return '\n'.join(''.join(run.text or '' for run in paragraph.iter(_W + 't'))
-                     for paragraph in ElementTree.fromstring(content).iter(_W + 'p'))
+                     for name in mains for paragraph in archive.xml(name).iter(_W + 'p'))
 
 
 def macros(data):
     """Whether an Office document carries a program."""
-    if data.startswith(b'\xd0\xcf\x11\xe0'):  # before Office 2007
+    if data.startswith(_OLD):
         return '_VBA_PROJECT'.encode('utf-16-le') in data
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -167,18 +171,23 @@ def macros(data):
 _BASIC = re.compile(r'(?:Basic/.+/(?!script-l[bc]\.xml)[^/]+\.xml|Scripts/.+\.(?:py|js|bsh))')
 _S = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 _A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+_P = '{http://schemas.openxmlformats.org/presentationml/2006/main}'
 _RELATION = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+# "Strict Open XML" of Word and Excel is the same format with other names.
+_STRICT = re.compile(rb'http://purl\.oclc\.org/ooxml/(\w+)/(main|relationships)\b')
+_USUAL = rb'http://schemas.openxmlformats.org/\1/2006/\2'
 
 
 def texts(data):
-    """('document', words) and ('macro', source) of an Office document, for the analysis model."""
+    """('document', words) and ('macro', source) of an Office document, for the analysis model. None is what cannot be
+    read: damaged, too large, in a format from before Office 2007 or protected with a password."""
     found = []
     for kind, read in (('document', _words), ('macro', _programs)):
         try:
             text = read(data).strip()
         except _DAMAGED:
-            continue
-        if text:
+            text = None
+        if text != '':
             found.append((kind, text))
     return found
 
@@ -189,7 +198,7 @@ def shown(path):
         found = texts(scanner.read_file(path, LARGEST))
     except (OSError, ValueError):
         return None
-    return '\n\n'.join(f'[MACRO]\n{text}' if kind == 'macro' else text for kind, text in found) or None
+    return '\n\n'.join(f'[MACRO]\n{text}' if kind == 'macro' else text for kind, text in found if text) or None
 
 
 class _Archive:
@@ -197,6 +206,7 @@ class _Archive:
     def __init__(self, data):
         self.zip, self.left = zipfile.ZipFile(io.BytesIO(data)), UNPACKED
         self.names = self.zip.namelist()
+        self.places = {name.lower(): name for name in self.names}  # links do not tell large letters from small ones
 
     def read(self, name):
         with self.zip.open(name) as part:
@@ -207,22 +217,68 @@ class _Archive:
         return data
 
     def xml(self, name):
-        return ElementTree.fromstring(self.read(name)) if name in self.zip.NameToInfo else ElementTree.Element('none')
+        if name not in self.zip.NameToInfo:
+            return ElementTree.Element('none')
+        return ElementTree.fromstring(_STRICT.sub(_USUAL, self.read(name)))
+
+    def kind(self, name):
+        """The first tag of a part, without unpacking the rest."""
+        with self.zip.open(name) as part:
+            _, root = next(ElementTree.iterparse(part, ('start',)))
+        return _STRICT.sub(_USUAL, root.tag.encode()).decode()
+
+    def links(self, name):
+        """(id, kind, part) of what a part points to in this document. '' is the document itself."""
+        folder, _, leaf = name.rpartition('/')
+        links = self.places.get(f'{folder}/_rels/{leaf}.rels'.lstrip('/').lower(), '')
+        for link in self.xml(links):
+            target = posixpath.normpath(posixpath.join('/' + folder, unquote(link.get('Target', '')))).lstrip('/')
+            if link.get('TargetMode') != 'External' and target.lower() in self.places:
+                yield link.get('Id'), link.get('Type', '').rpartition('/')[2], self.places[target.lower()]
+
+    @cached_property
+    def linked(self):
+        """{kind: parts}. Office programs find the parts by these links, whatever their names are."""
+        found, seen, todo = {}, set(), ['']
+        for name in todo:
+            for _, kind, part in self.links(name):
+                if (kind, part) not in seen:
+                    seen.add((kind, part))
+                    found.setdefault(kind, []).append(part)
+                    todo.append(part)
+        return found
+
+    def linked_one(self, kind, usual):
+        return self.linked.get(kind, [usual])[0]
+
+    def mains(self):
+        """The parts a program opens first."""
+        return self.linked.get('officeDocument') or [name for name in (
+            'word/document.xml', 'xl/workbook.xml', 'ppt/presentation.xml') if name in self.names]
 
     def like(self, pattern):
         """Numbered parts in the order of their numbers."""
         found = [(int(match[1] or 0), name) for name in self.names if (match := re.fullmatch(pattern, name))]
         return [name for _, name in sorted(found)]
 
+    def every(self, names, *kinds):
+        """The parts with the usual names, and those linked to as one of these kinds."""
+        return list(dict.fromkeys([*names, *(part for kind in kinds for part in self.linked.get(kind, ()))]))
+
 
 def _words(data):
-    if data.startswith(b'\xd0\xcf\x11\xe0'):
-        return ''  # before Office 2007, or protected with a password
+    if data.startswith(_OLD):
+        raise ValueError('old')
     archive = _Archive(data)
-    read = (_open_document if 'content.xml' in archive.names else _sheets if 'xl/workbook.xml' in archive.names else
-            _slides if any(part.startswith('ppt/') for part in archive.names) else _letter)
+    mains = archive.mains()
+    readers = {_W + 'document': _letter, _S + 'workbook': _sheets, _P + 'presentation': _slides}
+    reads = [readers[kind](archive) for kind in dict.fromkeys(map(archive.kind, mains))]
+    if 'content.xml' in archive.names:
+        reads.append(_open_document(archive))
+    if not reads:
+        raise ValueError('kind')
     lines, size = [], 0
-    for line in read(archive):
+    for line in chain.from_iterable(reads):
         lines.append(line)
         size += len(line)
         if size > WORDS:
@@ -230,17 +286,27 @@ def _words(data):
     return '\n'.join(lines)[:WORDS]
 
 
+def _letters(archive):
+    """The parts of a Word file with its text."""
+    mains = archive.mains()
+    if _W + 'document' not in map(archive.kind, mains):
+        raise ValueError('kind')
+    return archive.every(filter(re.compile(_PART).fullmatch, archive.names),
+                         'officeDocument', 'header', 'footer', 'footnotes', 'endnotes')
+
+
 def _letter(archive):
-    styles = _Styles(archive.xml('word/styles.xml'))
-    for name in filter(_PART.fullmatch, archive.names):
+    styles = _Styles(archive.xml(archive.linked_one('styles', 'word/styles.xml')))
+    for name in _letters(archive):
         root, hidden = archive.xml(name), []
         _Reader(styles, hidden).read(root)
         text = '\n'.join(_paragraphs(root, _W))
         for _, words in hidden:
             text = text.replace(words, HIDDEN + words, 1) if words in text else f'{text}\n{HIDDEN}{words}'
         yield text
-    for line in _paragraphs(archive.xml('word/comments.xml'), _W):
-        yield COMMENT + line
+    for name in archive.every(['word/comments.xml'], 'comments'):
+        for line in _paragraphs(archive.xml(name), _W):
+            yield COMMENT + line
 
 
 def _paragraphs(root, space):
@@ -252,22 +318,29 @@ def _paragraphs(root, space):
 
 
 def _slides(archive):
-    for name in archive.like(r'ppt/slides/slide(\d+)\.xml'):
+    for name in archive.every(archive.like(r'ppt/slides/slide(\d+)\.xml'), 'slide'):
         root = archive.xml(name)
         mark = HIDDEN if root.get('show') in ('0', 'false') else ''
         yield from (mark + line for line in _paragraphs(root, _A))
-    for name in archive.like(r'ppt/notesSlides/notesSlide(\d+)\.xml'):
+    for name in archive.every(archive.like(r'ppt/notesSlides/notesSlide(\d+)\.xml'), 'notesSlide'):
         yield from (NOTES + line for line in _paragraphs(archive.xml(name), _A))
 
 
 def _sheets(archive):
     def words(element):
         return ''.join(part.text or '' for part in element.iter(_S + 't'))
-    shared = [words(item) for item in archive.xml('xl/sharedStrings.xml').iter(_S + 'si')]
-    targets = {link.get('Id'): link.get('Target', '') for link in archive.xml('xl/_rels/workbook.xml.rels')}
-    for sheet in archive.xml('xl/workbook.xml').iter(_S + 'sheet'):
-        target = targets.get(sheet.get(_RELATION), '')
-        root = archive.xml(target[1:] if target.startswith('/') else 'xl/' + target)
+    shared = [words(item) for item in
+              archive.xml(archive.linked_one('sharedStrings', 'xl/sharedStrings.xml')).iter(_S + 'si')]
+
+    def common(number):
+        try:
+            return shared[int(number)]
+        except (ValueError, IndexError):
+            return ''  # one wrong cell does not hide the others
+    main = next(name for name in archive.mains() if archive.kind(name) == _S + 'workbook')
+    targets = {key: part for key, _, part in archive.links(main)}
+    for sheet in archive.xml(main).iter(_S + 'sheet'):
+        root = archive.xml(targets.get(sheet.get(_RELATION), ''))
         secret = [range(int(column.get('min')), int(column.get('max')) + 1) for column in root.iter(_S + 'col')
                   if column.get('hidden') in ('1', 'true')]
         yield f'[{"SHEET" if sheet.get("state", "visible") == "visible" else "HIDDEN SHEET"} {sheet.get("name")}]'
@@ -275,7 +348,7 @@ def _sheets(archive):
             cells = []
             for number, cell in enumerate(row.iter(_S + 'c'), 1):
                 value = cell.findtext(_S + 'v') or ''
-                text = shared[int(value)] if cell.get('t') == 's' and value else words(cell) or value
+                text = common(value) if cell.get('t') == 's' and value else words(cell) or value
                 if letters := re.match('[A-Z]+', cell.get('r', '')):
                     number = 0
                     for letter in letters[0]:
@@ -284,7 +357,7 @@ def _sheets(archive):
                     cells.append((HIDDEN if any(number in columns for columns in secret) else '') + text.strip())
             if cells:
                 yield (HIDDEN if row.get('hidden') in ('1', 'true') else '') + ' | '.join(cells)
-    for name in archive.like(r'xl/comments/?(?:comment)?(\d*)\.xml'):
+    for name in archive.every(archive.like(r'xl/comments/?(?:comment)?(\d*)\.xml'), 'comments'):
         yield from (COMMENT + words(comment) for comment in archive.xml(name).iter(_S + 'comment'))
 
 
@@ -333,7 +406,7 @@ def _open_document(archive):
 
 
 def _programs(data):
-    if data.startswith(b'\xd0\xcf\x11\xe0'):
+    if data.startswith(_OLD):
         return _visual_basic(data)
     archive = _Archive(data)
     found = []

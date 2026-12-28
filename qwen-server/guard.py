@@ -194,7 +194,8 @@ class Guard:
     def unload(self):
         if self.process is not None:
             self.process.kill()
-            self.process.wait(timeout=2)
+            # The driver may need several seconds to let a killed worker go, above all after the computer slept.
+            self.process.wait(timeout=30)
             self.process = None
             self.path.unlink(missing_ok=True)
             self.samples = 0

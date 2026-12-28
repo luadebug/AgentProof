@@ -44,6 +44,7 @@ json held(const fs::path& dir) {
         for (const auto& entry : fs::directory_iterator(dir / "arrivals"))
             if (fs::exists(entry.path() / "item.json") && !fs::exists(entry.path() / "decision"))
                 items.push_back(load(entry.path() / "item.json"));
+    for (auto& item : items) item["revision"] = revision(item);
     std::sort(items.begin(), items.end(), [](const json& a, const json& b) { return a.at("time") < b.at("time"); });
     return items;
 }
@@ -76,9 +77,10 @@ json carry_out(const fs::path& dir, json& doc, const json& request, workspace::Q
     const auto item = load(place / "item.json");
     const auto& name = item.at("path").get_ref<const string&>();
     const bool danger = withheld(item);
+    require(request.at("revision") == revision(item), "This file was checked again. Decide once more");
     if (item.contains("disk")) {
         require((what == "discard" || what == "admit") && !fs::exists(place / "decision"), "Unknown added file");
-        save(place / "decision", what);
+        save(place / "decision", {{"do", what}, {"revision", request.at("revision")}});
         event(doc, "disk", what == "discard" ? "discarded" : "accept", name, true);
         return json::object();
     }
@@ -244,7 +246,7 @@ json add(const fs::path& home, const fs::path& dir, const json& doc, const strin
                   {"type", fs::is_directory(status) ? "directory" : "file"}, {"entries", entries.size() + 1},
                   {"bytes", bytes}, {"findings", findings}, {"level", level(findings)}, {"time", now()}};
         save(place / "item.json", item);
-        ask(dir, {{"do", withheld(item) ? "held" : "admit"}, {"key", key}});
+        ask(dir, {{"do", withheld(item) ? "held" : "admit"}, {"key", key}, {"revision", revision(item)}});
         return item;
     } catch (...) {
         fs::remove_all(place);
@@ -252,6 +254,10 @@ json add(const fs::path& home, const fs::path& dir, const json& doc, const strin
     }
 }
 } // namespace
+
+string revision(const json& item) {
+    return digest(item.dump());
+}
 
 bool unanswered(const json& findings) {
     return std::any_of(findings.begin(), findings.end(), [](const json& hit) {
@@ -298,15 +304,18 @@ json command(const fs::path& home, const fs::path& dir, const Args& args) {
         return result;
     }
     if (cmd == "admit" || cmd == "discard") {
-        require(args.size() == 3, "Expected admit|discard ID KEY");
-        const auto place = arrival(dir, args[2]);
-        if (cmd == "admit") {
-            const auto item = load(place / "item.json");
-            require(!withheld(item) || policy(home).at("danger") == "employee",
-                    "Operation requires a stronger policy decision");
-            if (!item.contains("disk")) configs::command(home, {"admit", (place / "item.json").string()});
+        require(args.size() == 4, "Expected admit|discard ID KEY REVISION");
+        const auto item = load(arrival(dir, args[2]) / "item.json");
+        require(cmd == "discard" || !withheld(item) || policy(home).at("danger") == "employee",
+                "Operation requires a stronger policy decision");
+        ask(dir, {{"do", cmd}, {"key", args[2]}, {"revision", args[3]}});
+        // Only a file that really got in is remembered. The disk remembers its own files.
+        if (cmd == "admit" && !item.contains("disk")) {
+            const auto admitted = dir / ("admitted-" + args[2]);
+            save(admitted, item);
+            configs::command(home, {"admit", admitted.string()});
+            fs::remove(admitted);
         }
-        ask(dir, {{"do", cmd}, {"key", args[2]}});
         return list(home, dir, "");
     }
     if (cmd == "read") {

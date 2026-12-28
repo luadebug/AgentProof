@@ -545,7 +545,7 @@ class BrokerTest(unittest.TestCase):
     def test_strict_request_shape_and_caps(self):
         self.ok('configure', stdin=self.local())
         path = self.serve('lab')
-        body_cap = 256 * 1024
+        body_cap = 1024 * 1024
         rejected = [
             post(chat(), path=b'/v1/completions'),
             post(chat(), path=b'/v1/chat/completions?x=1'),

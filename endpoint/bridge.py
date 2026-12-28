@@ -106,7 +106,7 @@ class Relay(socketserver.BaseRequestHandler):
         if len(lengths) > 1 or (lengths and (not lengths[0].isdigit() or len(lengths[0]) > 8)):
             return
         size = int(lengths[0]) if lengths else 0
-        if size > 256 * 1024:
+        if size > 1024 * 1024:
             return
         broker.sendall(initial)
         remaining = max(0, size - len(body))

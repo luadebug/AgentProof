@@ -170,6 +170,7 @@ inline std::string cause(std::string_view rule) {
     if (rule == "MODEL:HARM") return "вредное указание или действие, которое нашла модель анализа";
     if (rule == "MODEL:DOUBT") return "сомнение модели анализа";
     if (rule == "MODEL:SILENT") return "модель анализа не ответила";
+    if (rule == "MODEL:PARTIAL") return "файл проверен не полностью";
     if (rule == "DOC_FAILED") return "не удалось проверить на скрытый текст";
     if (rule == "DOC_MACRO") return "макрос: программа внутри документа";
     if (rule.starts_with("DOC")) return "текст, которого не видно в документе";
@@ -212,6 +213,7 @@ inline std::string consequence(std::string_view rule, std::string_view object, c
     if (rule == "MODEL:HARM") return "Агент прочитает или запустит этот файл и может сделать то, что вредит вам.";
     if (rule == "MODEL:DOUBT") return "Если в файле вредное указание или действие, агент может его выполнить. Прочитайте текст сами.";
     if (rule == "MODEL:SILENT") return "Вредное указание, написанное обычными словами, могло остаться незамеченным.";
+    if (rule == "MODEL:PARTIAL") return "В непроверенной части может быть вредное указание агенту. Прочитайте файл сами.";
     if (rule == "DOC_FAILED") return "В документе может быть текст для агента, которого вы не видите.";
     if (rule == "DOC_MACRO") return "Не включайте макрос, если не знаете, кто и зачем его написал.";
     if (rule.starts_with("DOC"))
@@ -330,6 +332,8 @@ inline constexpr char heldPill[] = "Агент его не видит";
 inline constexpr char heldReading[] = "Передача приостановлена. Не выполняйте указания из этого файла.";
 inline constexpr char heldForbidden[] = "Компания запретила передавать агенту опасные файлы. Обратитесь к администратору.";
 inline constexpr char readFile[] = "Прочитать файл";
+inline constexpr char heldOther[] = "Решение действует и на версию агента: ";
+inline constexpr char readOther[] = "Прочитать версию агента";
 inline constexpr char discardFile[] = "Удалить копию";
 inline constexpr char addedClean[] = "Добавлен вами";
 inline constexpr char addedNote[] = "Есть замечания";
@@ -423,6 +427,8 @@ inline constexpr char notVerified[] = "Запрет прямого удален�
 inline constexpr char untouched[] = "Агент не изменил исходные файлы.";
 inline constexpr char proposed[] = "Изменения в копии: ";
 inline constexpr char committed[] = "Перенесено в оригинал: ";
+inline constexpr char carried[] = "Уже перенесено в оригинал: ";
+inline constexpr char carriedRest[] = ". Остальное ждёт вашего решения.";
 inline constexpr char pending[] = "Не перенесено: ";
 inline constexpr char unknownPath[] = "Результат неизвестен: ";
 inline constexpr char declined[] = "Отклонено и не перенесено: ";
@@ -455,6 +461,7 @@ inline constexpr char apply[] = "Применить выбранные";
 inline constexpr char confirm[] = "Подтвердить решение";
 inline constexpr char confirmApply[] = "Перенести в оригинал";
 inline constexpr char confirmReject[] = "Отклонить все изменения? Исходные файлы не изменятся.";
+inline constexpr char confirmRejectRest[] = "Отклонить остальные изменения? Уже перенесённые файлы останутся в оригинале.";
 inline constexpr char rest[] = "Остальные изменения будут отклонены: ";
 inline constexpr char noEvents[] = "В журнале пока нет событий.";
 inline constexpr char wholeProject[] = "Весь проект";
@@ -746,6 +753,7 @@ inline std::string documentText(std::string text) {
 // The endpoint writes English session messages; known ones have a complete Russian sentence.
 inline std::optional<std::string> known(std::string_view text) {
     if (text == "Inference connection lost") return "Нет связи с сервером модели.";
+    if (text == "This file was checked again. Decide once more") return "Файл проверен заново. Посмотрите его и решите ещё раз.";
     if (text == "This session has no files") return "Сеанс завершён, добавлять и открывать файлы нельзя.";
     if (text == "The folder no longer exists") return "Этой папки больше нет.";
     if (text == "The file no longer exists") return "Этого файла больше нет.";
@@ -759,7 +767,7 @@ inline std::optional<std::string> known(std::string_view text) {
     if (text == "Original changed: .") return "Папка проекта изменилась после начала сеанса. Ничего не перенесено, работа агента сохранена.";
     if (auto file = between(text, "Original changed: ", ""))
         return "Исходный файл изменился после начала сеанса: " + *file +
-               ". Ничего не перенесено, работа агента сохранена. Снимите отметку с этого файла или закройте его и повторите.";
+               ". Он не перенесён, работа агента сохранена. Снимите отметку с этого файла или закройте его и повторите.";
     if (text == "The session does not answer") return "Сеанс не отвечает. Повторите попытку.";
     if (text == "Start or resume the session to open files") return "Продолжите сеанс, чтобы открывать файлы в программах.";
     if (text == "Secret files are not given to the agent") return "Это файл с ключами или паролями, агенту его передавать нельзя.";

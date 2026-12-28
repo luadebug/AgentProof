@@ -293,7 +293,8 @@ struct WinFsp final : Policy {
             if (!parent) return error();
             auto previous = s.open(target, GENERIC_READ); FSP_FSCTL_FILE_INFO old{}; const bool existed = previous && info(previous, &old) >= 0; previous.reset();
             win::rename(c.file, parent, win::wide(slash == std::string::npos ? target : target.substr(slash + 1)), replace);
-            if (existed) { std::lock_guard accounting(s.quota->mutex); s.quota->release(entry_cost + ((old.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 0 : old.FileSize)); }
+            // A new letter case finds the moved file itself under the target name.
+            if (existed && folded(source) != folded(target)) { std::lock_guard accounting(s.quota->mutex); s.quota->release(entry_cost + ((old.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 0 : old.FileSize)); }
             c.rel = target; s.forget(s.key(source)); s.forget(s.key(target)); return STATUS_SUCCESS;
         });
     }

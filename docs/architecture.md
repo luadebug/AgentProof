@@ -83,7 +83,7 @@ Employees store profiles in `$XDG_CONFIG_HOME/agentproof/connections.json` and s
 enter credentials but not hosts.
 
 The broker answers `GET /v1/models` itself with the profile's model. It forwards only
-`POST /v1/chat/completions` with a fixed set of fields, 256 KiB per request and 4 MiB per
+`POST /v1/chat/completions` with a fixed set of fields, 1 MiB per request and 4 MiB per
 response. It follows no redirects. On a timeout, an authentication failure or an unreachable server
 it writes an offline marker, the supervisor pauses the session, and nothing is retried
 automatically.

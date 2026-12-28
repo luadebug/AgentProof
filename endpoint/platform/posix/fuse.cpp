@@ -713,9 +713,12 @@ struct Fuse final : Policy {
         if (int e = s.parent(target, b, nb)) return e;
         {
             std::lock_guard accounting(s.quota->mutex);
-            struct stat replaced{};
+            struct stat moved{}, replaced{};
+            // A new letter case finds the moved file itself under the target name.
             const bool overwrite = !(flags & RENAME_EXCHANGE) &&
-                                   ::fstatat(b.fd, nb.c_str(), &replaced, AT_SYMLINK_NOFOLLOW) == 0;
+                                   ::fstatat(b.fd, nb.c_str(), &replaced, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                   !(::fstatat(a.fd, na.c_str(), &moved, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                     moved.st_ino == replaced.st_ino && moved.st_dev == replaced.st_dev);
             if (::renameat2(a.fd, na.c_str(), b.fd, nb.c_str(), flags)) return -errno;
             if (overwrite) s.quota->release(cost(replaced));
         }

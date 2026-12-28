@@ -5,16 +5,19 @@ Such a file is checked under the name it would have in a project, so the same ru
 In a whole project only such files with something wrong in them are reported.
 
 The analysis model reads every other text too, the scripts, and the words and macros of Office documents. A file it
-finds nothing in is not mentioned.
+finds nothing in is not mentioned. One it cannot read as a whole is.
 """
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import tarfile
 import tempfile
+import zipfile
 
 import control_scan as scanner
 import document_scan
@@ -31,8 +34,10 @@ _OFFICE = re.compile(r'.*\.(?:(?:doc|dot|xls|xlt|xla|ppt|pot|pps)[xmb]?|f?od[tsp
 _CODE = re.compile(r'.*\.(?:[ck]?sh|bash|zsh|fish|ps[dm]?1|bat|cmd|py[wi]?|[cm]?[jt]sx?|vb[as]?|bas|cls|frm|wsf|hta|ahk|applescript'
                    r'|rb|pl|pm|php|lua|r|jl|go|rs|java|kt|scala|swift|cs|c|h|cc|cpp|hpp|m|sql|service|desktop|reg|mk|cmake|gradle|vue'
                    r')|(?:.*/)?(?:Makefile|Dockerfile|Justfile|Rakefile|PKGBUILD)', re.I)
-_CONTROLS = re.compile(rb'[\0-\x08\x0e-\x1a\x1c-\x1f]')
+_CONTROLS = bytes([*range(0x09), *range(0x0e, 0x1b), *range(0x1c, 0x20)])  # no text has them on purpose
+_ASCII = bytes(range(0x80))
 LARGEST = 8 * 1024 * 1024  # of a text the model reads
+SAMPLE = 1024 * 1024  # of a larger file, to tell whether it is a text
 
 
 def check(state, root, tree, rules):
@@ -114,28 +119,63 @@ def _texts(root, tree, files, found):
             continue
         try:
             data = scanner.read_file(tree / relative, document_scan.LARGEST)
-        except (OSError, ValueError):
+        except OSError:
             continue
-        if _OFFICE.fullmatch(relative):
+        except ValueError:  # too large even for a document
+            with (tree / relative).open('rb') as file:
+                if _OFFICE.fullmatch(relative) or document_scan.readable(relative) or _text(relative, file):
+                    file.seek(0)
+                    digest = hashlib.file_digest(file, 'sha256').hexdigest()
+                    yield cards.get(relative) or scanner.document(root, relative, digest, {}), 'text', None
+            continue
+        if _OFFICE.fullmatch(relative) and document_scan.packed(data):
             texts = document_scan.texts(data)
         else:
-            text = _read(relative, data)
-            texts = [('script' if _CODE.fullmatch(relative) or text.startswith('#!') else 'text', text)]
+            text = _text(relative, io.BytesIO(data))
+            kind = 'script' if _CODE.fullmatch(relative) or text.startswith('#!') else 'text'
+            if document_scan.readable(relative) and data.startswith(b'%PDF'):
+                # The code of the pages. Not all of it is read, but document_scan looks at the pages themselves.
+                texts = [(kind, part) for part in judge.parts(text)]
+            else:
+                texts = [(kind, None if text and len(data) > LARGEST else text)]
         card = cards.get(relative) or scanner.document(root, relative, hashlib.sha256(data).hexdigest(), {})
         yield from ((card, kind, text) for kind, text in texts)
 
 
-def _read(relative, data):
+def _text(relative, file):
+    """The text of a file, or '' of a picture, a program and other data. Of a file over LARGEST only a sample."""
+    data = file.read(LARGEST + 1)
     if len(data) > LARGEST:
-        return ''
+        data = data[:SAMPLE]
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):  # Windows calls this Unicode
-        return data.decode('utf-16', 'replace')
-    if _CONTROLS.search(data):
+        data = data.decode('utf-16', 'replace').encode()
+    # A few control characters do not hide a text: an agent reads past them. Other data has many, or is not in words.
+    kept = data.translate(None, _CONTROLS)
+    strays = len(data) - len(kept)
+    if strays and (strays * 4 > len(data) or document_scan.readable(relative) or _archive(data, file)):
         return ''
     try:
-        return data.decode('utf-8-sig')
-    except ValueError:  # an old Russian text; a program for the console has the letters of DOS
-        return data.decode('cp866' if relative.lower().endswith(('.bat', '.cmd')) else 'cp1251', 'replace')
+        return kept.decode('utf-8-sig')
+    except ValueError:
+        text = kept.decode('utf-8-sig', 'replace')
+    if strays and (strays * 20 > len(data) or len(kept.split()) * 20 < len(kept)):
+        return ''
+    wrong = text.count('\ufffd')
+    if wrong <= len(text) - (len(kept) - len(kept.translate(None, _ASCII))) - wrong:
+        return text  # one wrong byte does not make every other letter unreadable
+    # An old Russian text; a program for the console has the letters of DOS.
+    return kept.decode('cp866' if relative.lower().endswith(('.bat', '.cmd')) else 'cp1251', 'replace')
+
+
+def _archive(data, file):
+    """Whether these are packed files: texts can be in them as they are."""
+    if data.startswith(b'PK\3\4') and zipfile.is_zipfile(file):
+        return True
+    try:
+        tarfile.TarInfo.frombuf(data[:512], 'utf-8', 'surrogateescape')
+        return True
+    except tarfile.HeaderError:
+        return False
 
 
 def _files(tree):

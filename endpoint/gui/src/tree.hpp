@@ -84,10 +84,12 @@ inline Tally tally(const Rows& rows, const std::vector<Change>& changes, std::si
 
 // Selects a row with everything under it, or clears it, and keeps the selection one the endpoint accepts:
 // a file comes with the new folders above it, and a folder goes only together with all of its contents.
+// `implied` are the folders that came only for their files: they leave with the last of them.
 inline void select(const Rows& rows, const std::vector<Change>& changes, std::size_t row, bool on,
-                   std::set<std::string>& selected) {
+                   std::set<std::string>& selected, std::set<std::string>& implied) {
     for (auto i = row; i < rows[row].end; ++i) {
         if (rows[i].change == none) continue;
+        implied.erase(rows[i].path);
         if (!on) selected.erase(rows[i].path);
         else if (changes[rows[i].change].open) selected.insert(rows[i].path);
     }
@@ -102,9 +104,12 @@ inline void select(const Rows& rows, const std::vector<Change>& changes, std::si
             comes |= !gone && chosen;
         }
         if (stays && (folder.kind == "delete" || folder.kind == "replace")) selected.erase(rows[i].path);
+        if (!comes && implied.erase(rows[i].path)) selected.erase(rows[i].path);
         if (!comes || folder.kind == "delete" || folder.kind == "edit" || selected.contains(rows[i].path)) continue;
-        if (folder.open && !stays) selected.insert(rows[i].path);
-        else for (auto k = i + 1; k < rows[i].end; ++k)
+        if (folder.open && !stays) {
+            selected.insert(rows[i].path);
+            implied.insert(rows[i].path);
+        } else for (auto k = i + 1; k < rows[i].end; ++k)
             if (rows[k].change != none && changes[rows[k].change].kind != "delete") selected.erase(rows[k].path);
     }
 }

@@ -12,7 +12,11 @@ std::string level(const state::json& findings);
 // Whether the analysis model did not answer about these files.
 bool unanswered(const state::json& findings);
 
-// files ID [FOLDER], add ID FOLDER ABSOLUTE_PATH..., admit ID KEY, discard ID KEY, read ID PATH [KEY], open ID PATH
+// What the employee decides about: a decision made for an earlier verdict of ITEM does not count.
+std::string revision(const state::json& item);
+
+// files ID [FOLDER], add ID FOLDER ABSOLUTE_PATH..., admit ID KEY REVISION, discard ID KEY REVISION,
+// read ID PATH [KEY], open ID PATH
 state::json command(const state::fs::path& home, const state::fs::path& dir, const state::Args& args);
 
 // Carries out the request another process left for the controller of the session, if there is one. QUOTA counts what

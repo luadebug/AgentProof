@@ -29,6 +29,18 @@ string hash(const json* file) {
     return file ? file->value("sha256", "directory") : "absent";
 }
 
+// Windows and macOS also find "Report.txt" as "report.txt". Only the exact name counts, or a rename never finishes.
+bool present(fs::path folder, const fs::path& name) {
+    if (!fs::exists(fs::symlink_status(folder / name))) return false;
+    for (const auto& part : name) {
+        const fs::directory_iterator entries(folder);
+        if (std::none_of(begin(entries), end(entries), [&](const auto& entry) { return entry.path().filename() == part; }))
+            return false;
+        folder /= part;
+    }
+    return true;
+}
+
 bool locked(const fs::path& file) {
     const auto name = file.filename().string();
     return fs::exists(file.parent_path() / (".~lock." + name + "#")) || fs::exists(file.parent_path() / ("~$" + name));
@@ -87,7 +99,8 @@ void remove_folder(const fs::path& dir) {
 
 Mirror::Mirror(const fs::path& dir, const json& doc, const json& rules, workspace::Filesystem& workspace)
     : dir(dir), folder(path_for(dir)), copy(dir / "workspace"), base(dir / "disk-base"), stage(dir / "disk-check"),
-      home(platform::state_root()), project(doc.at("project")), rules(rules), workspace(workspace) {
+      home(platform::state_root()), project(doc.at("project")), rules(rules),
+      original(load(dir / "baseline.json").at("entries")), workspace(workspace) {
     this->rules["git_history"] = false;
 }
 
@@ -150,10 +163,23 @@ bool Mirror::sync(bool final) {
             string name, signature;
             bool to_agent, to_employee;
             string conflict;
+            bool own = false; // the employee's untouched original, on its way to the employee
         };
         std::vector<Change> changes;
         std::map<string, fs::path> held;
         bool complete = busy.empty();
+        const auto initially = [&](const string& name) -> const json* {
+            const auto found = original.find(name);
+            return found == original.end() ? nullptr : &*found;
+        };
+        // "admit", "discard" or nothing yet. A decision about an earlier verdict does not count.
+        const auto choice = [](const fs::path& place) -> string {
+            if (!fs::exists(place / "decision")) return {};
+            const auto given = load(place / "decision");
+            if (given.at("revision") == explorer::revision(load(place / "item.json"))) return given.at("do");
+            fs::remove(place / "decision");
+            return {};
+        };
         if (fs::is_directory(dir / "arrivals")) for (const auto& place : fs::directory_iterator(dir / "arrivals")) {
             if (!fs::exists(place.path() / "item.json")) continue;
             const auto item = load(place.path() / "item.json");
@@ -178,8 +204,9 @@ bool Mirror::sync(bool final) {
                 const auto item = load(place / "item.json");
                 if (item.value("isolated", false)) {
                     // The unapproved version exists only in arrivals. Do not overwrite a newer edit on either side.
-                    if (!fs::exists(place / "decision")) { complete = false; continue; }
-                    if (load(place / "decision") == "discard") {
+                    const auto chosen = choice(place);
+                    if (chosen.empty()) { complete = false; continue; }
+                    if (chosen == "discard") {
                         fs::remove_all(place);
                         continue;
                     }
@@ -214,7 +241,7 @@ bool Mirror::sync(bool final) {
                 complete = false;
                 continue;
             }
-            if (held.contains(name) && !fs::exists(held.at(name) / "decision")) {
+            if (held.contains(name) && choice(held.at(name)).empty()) {
                 const auto item = load(held.at(name) / "item.json");
                 const auto due = retry.find(name);
                 // The model may be back. Its answer lets the file through without the employee.
@@ -225,27 +252,38 @@ bool Mirror::sync(bool final) {
                 }
             }
             const bool concurrent = a != b && a != c && b != c;
-            // A deletion concurrent with an edit never wins over saved work.
-            const bool use_mine = concurrent ? mine != nullptr : a != c;
+            // A deletion concurrent with an edit never wins over saved work. A folder keeps its name beside a file.
+            const bool use_mine = concurrent ? mine && (!theirs || theirs->contains("sha256")) : a != c;
             const auto* source = use_mine ? mine : theirs;
             Change change{name, signature, use_mine && a != b, !use_mine && a != b, {}};
+            change.own = !change.to_agent && theirs && hash(theirs) == hash(initially(name));
             if (source) {
                 stage_file(use_mine ? folder : copy, name, *source, check);
-                inspect |= source->contains("sha256");
+                inspect |= source->contains("sha256") && !change.own;
             }
             if (concurrent && mine && theirs) {
-                require(mine->contains("sha256") && theirs->contains("sha256"), "File and folder conflict");
-                stage_file(copy, name, *theirs, stage / "agent");
-                if (old && old->contains("sha256") && agent::helper("disk.py", {"merge", (base / name).string(),
-                        (check / name).string(), (stage / "agent" / name).string()}).at("merged").get<bool>()) {
+                const auto other = use_mine ? b : a;
+                stage_file(use_mine ? copy : folder, name, use_mine ? *theirs : *mine, stage / "other");
+                if (source->contains("sha256") && old && old->contains("sha256") &&
+                    agent::helper("disk.py", {"merge", (base / name).string(), (check / name).string(),
+                                              (stage / "other" / name).string()}).at("merged").get<bool>()) {
                     change.to_employee = true;
                 } else {
+                    inspect = true;
                     const fs::path file(name);
-                    const auto sibling = file.parent_path() / (file.stem().string() + " (AgentProof " + b.substr(0, 8) + ")" + file.extension().string());
-                    change.conflict = sibling.generic_string();
-                    require(!paths.contains(change.conflict) || (hash(lookup(agent, change.conflict)) == b &&
-                            hash(lookup(employee, change.conflict)) == b), "This name is already taken");
-                    fs::rename(stage / "agent" / name, check / sibling);
+                    auto stem = file.stem().string(), extension = file.extension().string();
+                    if (extension.size() > 32) { stem += extension; extension.clear(); } // "Annex 1. A long title"
+                    for (int number = 1; change.conflict.empty(); ++number) {
+                        const auto tail = " (AgentProof " + other.substr(0, 8) + (number > 1 ? " " + std::to_string(number) : "") +
+                                          ")" + extension;
+                        // A name has at most 255 bytes, and a letter is never cut in half.
+                        auto room = std::min(stem.size(), 255 - tail.size());
+                        while (room < stem.size() && (stem[room] & 0xC0) == 0x80) --room;
+                        const auto sibling = (file.parent_path() / (stem.substr(0, room) + tail)).generic_string();
+                        if (!paths.contains(sibling) ||
+                            (hash(lookup(agent, sibling)) == other && hash(lookup(employee, sibling)) == other)) change.conflict = sibling;
+                    }
+                    fs::rename(stage / "other" / name, check / change.conflict);
                 }
             }
             changes.push_back(std::move(change));
@@ -257,15 +295,28 @@ bool Mirror::sync(bool final) {
         }
         // The paths are already sorted. Remove children before directories, then create parents first.
         const auto additions = std::stable_partition(changes.begin(), changes.end(),
-            [&](const auto& change) { return !fs::exists(check / change.name); });
+            [&](const auto& change) { return !present(check, change.name); });
         std::reverse(changes.begin(), additions);
-        for (const auto& change : changes) {
+        string problem;
+        for (const auto& change : changes) try {
             const auto& name = change.name;
             if (locked(folder / name) || locked(copy / name)) { complete = false; continue; }
-            auto hits = findings.contains(name) ? std::move(findings.at(name)) : json::array();
-            if (findings.contains(change.conflict)) for (auto hit : findings.at(change.conflict)) {
-                hit["relative"] = name;
-                hits.push_back(std::move(hit));
+            const auto stops = [](const json& hits) {
+                const auto level = explorer::level(hits);
+                return level == "danger" || level == "doubt";
+            };
+            auto hits = findings.contains(name) && !change.own ? std::move(findings.at(name)) : json::array();
+            // Of two versions only the one the finding is about is given up.
+            const bool drop_mine = change.to_agent == (change.conflict.empty() || stops(hits));
+            json other;
+            if (findings.contains(change.conflict)) {
+                other = {{"path", change.conflict}, {"findings", findings.at(change.conflict)}};
+                for (auto hit : findings.at(change.conflict)) {
+                    hit["relative"] = name;
+                    hits.push_back(std::move(hit));
+                }
+            } else if (!change.conflict.empty()) {
+                other = {{"path", change.conflict}, {"findings", json::array()}};
             }
             const auto level = explorer::level(hits);
             const auto* mine = lookup(employee, name);
@@ -273,18 +324,19 @@ bool Mirror::sync(bool final) {
             const auto* old = lookup(common, name);
             // A long model request must not publish a version an editor has already replaced.
             auto current = [&](const fs::path& root, const json* entry) {
-                if (!entry) return !fs::exists(fs::symlink_status(root / name));
+                if (!entry) return !present(root, name);
                 const auto latest = tree::version(root, name, entry);
                 return hash(&latest) == hash(entry);
             };
             if (!current(folder, mine) || !current(copy, theirs)) { complete = false; continue; }
-            const bool exists = fs::exists(check / name);
+            const bool exists = present(check, name);
             const auto candidate = exists ? tree::version(check, name) : json();
             const auto* after = exists ? &candidate : nullptr;
-            const bool withheld = level == "danger" || level == "doubt";
+            const bool withheld = stops(hits);
             if (withheld) retry[name] = std::chrono::steady_clock::now() + 20s;
             else retry.erase(name);
-            if (held.contains(name) && !fs::exists(held.at(name) / "decision")) {
+            const auto chosen = held.contains(name) ? choice(held.at(name)) : string();
+            if (held.contains(name) && chosen.empty()) {
                 if (withheld) {
                     const auto file = held.at(name) / "item.json";
                     auto item = load(file);
@@ -298,10 +350,12 @@ bool Mirror::sync(bool final) {
                 }
             } else if (held.contains(name)) {
                 const auto place = held.at(name);
-                if (load(place / "decision") == "discard") {
+                if (chosen == "discard") {
                     // Rejecting a transfer restores the last common version on the side that changed.
-                    if (change.to_agent) tree::publish(folder, name, mine, base, old);
-                    else workspace.publish(copy, name, theirs, base, old);
+                    if (drop_mine) tree::publish(folder, name, mine, base, old);
+                    // Before the first exchange that is the original. Without it the agent would seem to delete the file.
+                    else if (old || !initially(name)) workspace.publish(copy, name, theirs, base, old);
+                    else workspace.publish(copy, name, theirs, project, initially(name));
                     fs::remove_all(place);
                     continue;
                 }
@@ -317,11 +371,12 @@ bool Mirror::sync(bool final) {
                     complete = false;
                     continue;
                 }
-                configs::command(home, {"admit", (place / "item.json").string()});
             } else if (withheld) {
                 const auto key = random_id();
                 const auto place = dir / "arrivals" / key;
                 stage_file(check, name, candidate, place / "tree");
+                if (!other.is_null())
+                    stage_file(check, change.conflict, tree::version(check, change.conflict), place / "tree");
                 // A file that only waits for the model stays with the employee.
                 const bool isolate = (level == "danger" || !explorer::unanswered(hits)) &&
                                      change.to_agent && !change.to_employee && change.conflict.empty() &&
@@ -330,9 +385,11 @@ bool Mirror::sync(bool final) {
                     // Restore the checked revision, or remove a new drop, only if the source still matches.
                     tree::publish(folder, name, mine, base, old, true);
                 }
-                save(place / "item.json", {{"path", name}, {"key", key}, {"level", level}, {"findings", hits},
-                    {"disk", change.signature}, {"checked", hash(after)}, {"outgoing", !change.to_agent},
-                    {"isolated", isolate}, {"time", now()}});
+                json item{{"path", name}, {"key", key}, {"level", level}, {"findings", hits},
+                    {"disk", change.signature}, {"checked", hash(after)}, {"outgoing", !drop_mine},
+                    {"isolated", isolate}, {"time", now()}};
+                if (!other.is_null()) item["other"] = other;
+                save(place / "item.json", item);
                 complete = false;
                 continue;
             }
@@ -350,10 +407,18 @@ bool Mirror::sync(bool final) {
                 if (after) common[name] = tree::version(base, name);
                 else common.erase(name);
             }
+            // Only a file that really got in is remembered.
+            if (!chosen.empty()) configs::command(home, {"admit", (held.at(name) / "item.json").string()});
             if (held.contains(name)) fs::remove_all(held.at(name));
             pending.erase(name);
+        } catch (const std::exception& error) {
+            // One file that cannot be passed on does not stop the others, and its question comes back.
+            if (held.contains(change.name)) fs::remove(held.at(change.name) / "decision");
+            problem = error.what();
+            complete = false;
         }
         fs::remove_all(stage);
+        require(problem.empty(), problem);
         if (final && complete) {
             scan(folder, employee, busy);
             scan(copy, agent, busy);

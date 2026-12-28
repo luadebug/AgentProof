@@ -234,6 +234,13 @@ int detached(const fs::path& home, const fs::path& dir) {
     }
 }
 
+void note_applied(json& doc, const std::set<string>& paths) {
+    auto& applied = doc["applied"];
+    for (const auto& item : doc["changes"])
+        if (paths.contains(item.at("path").get_ref<const string&>()))
+            applied.push_back({{"path", item.at("path")}, {"kind", item.at("kind")}, {"type", item.at("type")}});
+}
+
 // Documents whose text document_scan.py reads.
 bool office(std::string_view path) {
     constexpr std::string_view suffixes[] = {".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"};
@@ -277,10 +284,13 @@ json review(const fs::path& dir, const Args& args) {
                 result["document"] = true;
             }
         }
+        // Where "Plan.txt" is also found as "plan.txt", a rename must not show the new file as the old one.
+        if (change.at("kind") == "add") result["before"] = "";
+        if (change.at("kind") == "delete") result["after"] = "";
         if (change.value("control", false)) {
             const auto seal = sealed();
-            require(tree::snapshot(root, {}) == seal.at("original") &&
-                    tree::snapshot(dir / "staged", {}) == seal.at("staged"), "Stale configuration preview");
+            tree::unchanged(seal.at("original"), tree::snapshot(root, {}), {args[2]});
+            require(tree::snapshot(dir / "staged", {}) == seal.at("staged"), "Stale configuration preview");
             doc["previews"][args[2]] = doc.at("revision");
             save(file, doc);
         }
@@ -301,7 +311,7 @@ json review(const fs::path& dir, const Args& args) {
     }
     const Args selected(args.begin() + 3, args.end());
     if (selected.empty()) {
-        doc["state"] = "rejected";
+        doc["state"] = doc["committed"].empty() ? "rejected" : "applied";
         event(doc, "review", "rejected", ".", true);
         doc["history"].back()["rejected"] = changes.size();
     } else {
@@ -329,6 +339,7 @@ json review(const fs::path& dir, const Args& args) {
                 require(inspected.at("findings") == item.at("findings"), "Configuration review is stale");
             }
         }
+        const auto earlier = doc["committed"].size();
         doc["pending"] = selected;
         doc["state"] = "applying";
         event(doc, "review", "selected", ".", true);
@@ -354,27 +365,47 @@ json review(const fs::path& dir, const Args& args) {
                 });
             doc["state"] = "applied";
         } catch (const std::exception& error) {
-            if (doc["committed"].empty() && doc["uncertain"] == "") {
-                // The original was not touched. The proposal waits for another selection or a refusal.
-                doc["pending"] = json::array();
-                doc["state"] = "review";
-                event(doc, "session", "conflict", "", true);
-                save(file, doc);
+            // Every original is either as it was or replaced in full: what is left waits for another selection or a refusal.
+            auto left = doc;
+            try {
+                auto original = seal.at("original");
+                const auto current = tree::snapshot(root, {});
+                const auto& staged = seal.at("staged").at("entries");
+                std::set<string> done;
+                for (auto i = earlier; i < doc["committed"].size(); ++i) {
+                    const auto path = doc["committed"][i].get<string>();
+                    const auto now = current.at("entries").find(path);
+                    const auto wanted = staged.find(path);
+                    const bool gone = now == current.at("entries").end();
+                    require(gone == (wanted == staged.end()) &&
+                            (gone || now->value("sha256", "") == wanted->value("sha256", "")), "Original changed: " + path);
+                    if (gone) original["entries"].erase(path);
+                    else original["entries"][path] = *now;
+                    done.insert(path);
+                }
+                if (const auto path = doc["uncertain"].get<string>(); !path.empty()) tree::unchanged(original, current, {path});
+                left["pending"] = json::array();
+                left["uncertain"] = "";
+                left["state"] = "review";
+                event(left, "session", "conflict", "", true);
+                if (!done.empty()) {
+                    note_applied(left, done);
+                    propose(dir, left, std::move(original), seal.at("staged"), rules);
+                }
+            } catch (const std::exception&) {
+                doc["message"] = error.what();
+                doc["state"] = "interrupted";
+            }
+            if (doc["state"] != "interrupted") {
+                save(file, left);
                 throw;
             }
-            doc["message"] = error.what();
-            doc["state"] = "interrupted";
         }
     }
     // Retain the outcome and affected paths, not a second full tree of discarded changes.
     if (const auto& committed = doc["committed"]; !committed.empty()) {
-        const std::set<string> done(committed.begin(), committed.end());
-        auto applied = json::array();
-        for (const auto& item : changes)
-            if (done.contains(item.at("path").get_ref<const string&>()))
-                applied.push_back({{"path", item.at("path")}, {"kind", item.at("kind")}, {"type", item.at("type")}});
+        note_applied(doc, {committed.begin(), committed.end()});
         doc["declined"] = changes.size() - selected.size();
-        doc["applied"] = std::move(applied);
     }
     changes.clear();
     doc.erase("previews");
