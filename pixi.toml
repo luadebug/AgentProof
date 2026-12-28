@@ -32,6 +32,10 @@ protobuf = ">=5.29,<7"
 yara-python = ">=4.5"
 pypdfium2 = "*"
 
+# Otherwise numpy brings MKL, several hundred megabytes of the packaged scanners.
+[feature.skills.target.win-64.dependencies]
+libblas = { version = "*", build = "*openblas" }
+
 [feature.skills.pypi-dependencies]
 cisco-ai-skill-scanner = "==2.3.4"
 cisco-ai-mcp-scanner = "==4.8.9"
@@ -77,6 +81,8 @@ build = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure"], env
 test = { cmd = "xmake test -y -j1 --output-on-failure 'agentproof/*'", depends-on = ["build"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 desktop = { cmd = "xmake run -y agentproof-desktop", depends-on = ["build"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
 build-dev = { cmd = "xmake build -y -j8 agentproof", depends-on = ["configure-dev"], env = { XMAKE_GLOBALDIR = "$PIXI_PROJECT_ROOT/build/xmake/global", XMAKE_CONFIGDIR = "$PIXI_PROJECT_ROOT/build/xmake" } }
+# The archive people download, build/AgentProof-<system>-x86_64.*, from the finished build.
+package = { cmd = "python -I xmake/package.py", depends-on = ["build"] }
 # Destructive agent tests run only in the disposable Terraform sandbox under build/sandbox, never in `test`.
 sandbox = 'terraform -chdir=terraform/sandbox init -input=false && terraform -chdir=terraform/sandbox apply -auto-approve -input=false'
 sandbox-destroy = "terraform -chdir=terraform/sandbox destroy -auto-approve -input=false"
@@ -152,6 +158,9 @@ zstd = ">=1.6.0,<2"
 # Alacritty cannot open a window on X11, Ghostty cannot use the host's OpenGL driver, and kitty opens host files the
 # program inside it names.
 vte = "0.84.*"
+
+# Makes the packaged programs look for their libraries beside themselves (xmake/package.py).
+patchelf = ">=0.18"
 
 [target.linux-64.tasks]
 deps = { cmd = 'conan install conan --profile:all=conan/linux-64 --lockfile=conan/conan.lock --build=never --output-folder=build/xmake/conan', env = { CONAN_HOME = "$PIXI_PROJECT_ROOT/build/conan" } }
