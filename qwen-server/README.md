@@ -61,6 +61,13 @@ there is no idle unload, burst limit or rate limit, and a second session waits f
 getting 429. The files are not fetched: `guard.py` names them and the CUDA build of llama.cpp in
 `~/.local/lib/llama.cpp`. `demo` needs 15.5 GB of free GPU memory, `demo-fast` 14 GB.
 
+The official [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) weights are not in the GGUF format that llama.cpp
+reads. Convert and quantize them with llama.cpp, or take a ready file of up to about 14 GB, such as `UD-IQ4_XS` from
+[unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), and save it as
+`~/.local/share/pi-qwen3.8-27b.gguf`. Our recordings used a community fine-tune of Qwen3.8-27B, so the answers of the
+official model can differ. We have not run the official one here. `demo` also expects the draft (MTP) layer inside the
+file. If the file has none, remove the `--spec-*` options of `DEMO` in `guard.py`.
+
 Connect AgentProof to `127.0.0.1`, port `18471`, model `qwen3.8-27b` (or `qwen3.5-35b`), without
 authorization:
 

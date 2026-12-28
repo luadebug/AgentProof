@@ -32,7 +32,7 @@ The weights are too large for this repository and must be downloaded first:
 
 - The [analysis model](https://huggingface.co/LinEvelynn/AgentProof-Analyzer), 4.3 GB. The guide checks it against known
   SHA-256 sums.
-- Qwen3.8-27B for the agent, a GGUF file of 14 GB that you supply. See
+- [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for the agent, as a GGUF file of about 14 GB. See
   [Local model for a demo](qwen-server/README.md#local-model-for-a-demo). To try AgentProof with a smaller model,
   `pixi run fetch` in `qwen-server` downloads Qwen2.5-7B-Instruct by itself.
 
@@ -998,3 +998,8 @@ The default is off. No model is required or downloaded during setup, verificatio
 Run `uv run pytest -q` on a fresh, dedicated lab with default policies, empty extra grants and no scheduled checks. Tests create signed reports and replace pending lab plans. The CI workflow uses the same commands in a separate environment. A remote CI run cannot test the state of your local machine.
 
 Stop the web process and scheduler, then run `docker compose down`. This keeps the Terraform-managed volumes, reports and credentials. Start again with `uv run agentproof init`. The shared host, local signing keys and simulated business clock are for development. They do not establish isolation against a host administrator or certify an actual company's controls.
+
+## License
+
+AgentProof is licensed under the [Apache License 2.0](LICENSE). The projects in `third_party`, the downloaded models
+and the training data keep their own licenses.
