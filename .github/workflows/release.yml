@@ -162,7 +162,11 @@ jobs:
         run: |
           cd AgentProof-*/
           test "$(./agentproof-endpoint list | tr -d '\r\n')" = '[]'
-          if [ "$RUNNER_OS" = Linux ]; then ./omp --version; Xvfb :99 & export DISPLAY=:99; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            ./omp --version
+            Xvfb :99 & export DISPLAY=:99
+            until [ -S /tmp/.X11-unix/X99 ]; do sleep 1; done
+          fi
           ./agentproof-desktop & window=$!
           sleep 15
           kill $window  # fails when the window has already closed
@@ -194,7 +198,7 @@ jobs:
           Start-Sleep 15
           if ($window.HasExited) { throw "the window has closed with $($window.ExitCode)" }
           "window $((Get-Process -Id $window.Id).MainWindowTitle)"
-          Stop-Process $window
+          Stop-Process -Id $window.Id
       - name: Start the scanners
         if: ${{ !cancelled() }}
         run: |
