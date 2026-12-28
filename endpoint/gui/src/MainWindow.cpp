@@ -1017,6 +1017,11 @@ private:
         const bool stays = (page == Page::files || page == Page::session || page == Page::launch) && !resetScroll;
         const auto place = stays ? viewport->scroll() : glm::uvec2{0, 0};
         resetScroll = false;
+        if (!viewport->enabled()) {
+            // A field that is kept for the next page must not leave this one disabled: nothing would enable it again.
+            viewport->setEnabled(true);
+            viewport->AView::setEnabled(false);
+        }
         viewport->setContents(body);
         viewport->setScroll(place);
         updateFocusChain(); // a field that is drawn again keeps the keyboard

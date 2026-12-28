@@ -881,6 +881,19 @@ TEST_F(DesktopTest, UnsavedInputSurvivesARefresh) {
     EXPECT_EQ(field("#program-project")->getText().toStdString(), launchProject);
     EXPECT_EQ(arguments()->getText().toStdString(), "--version");
 
+    // The page changes while the command that left it still runs; its fields work again afterwards.
+    By::name("#program").perform(type(launchProject));
+    press("Запустить в изоляции");
+    until([] { return By::name("#program-project").toSet().empty(); });
+    idle();
+    press("Обзор");
+    idle();
+    press("Запуск");
+    until([] { return !By::name("#program-project").toSet().empty(); });
+    idle();
+    EXPECT_TRUE(field("#program-project")->enabled());
+    EXPECT_TRUE(arguments()->enabled());
+
     By::text("Сеансы").perform(click());
     await("Место для сеанса, МБ");
     idle();
