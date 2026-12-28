@@ -30,7 +30,7 @@ VPN such as Cisco AnyConnect, or the internet through Cloudflare. One repository
 
 The weights are too large for this repository and must be downloaded first:
 
-- The [analysis model](https://huggingface.co/luadebug/AgentProof-Analyzer), 4.3 GB. The guide checks it against known
+- The [analysis model](https://huggingface.co/LinEvelynn/AgentProof-Analyzer), 4.3 GB. The guide checks it against known
   SHA-256 sums.
 - Qwen3.8-27B for the agent, a GGUF file of 14 GB that you supply. See
   [Local model for a demo](qwen-server/README.md#local-model-for-a-demo). To try AgentProof with a smaller model,

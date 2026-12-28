@@ -10,14 +10,14 @@
 Нужны Linux, Python 3.12 и видеокарта NVIDIA с поддержкой BF16 и 6 ГБ свободной видеопамяти.
 
 **Без скачанной модели сервер не запустится.** Она занимает 4,3 ГБ, поэтому лежит не здесь, а на Hugging Face:
-[luadebug/AgentProof-Analyzer](https://huggingface.co/luadebug/AgentProof-Analyzer). В папке `base` основа
+[LinEvelynn/AgentProof-Analyzer](https://huggingface.co/LinEvelynn/AgentProof-Analyzer). В папке `base` основа
 SkillScreen-2B-Package, в папке `adapter` наша обученная часть. Нужны обе.
 
 ```sh
 cd analyzer-server
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/hf download luadebug/AgentProof-Analyzer --local-dir model
+.venv/bin/hf download LinEvelynn/AgentProof-Analyzer --local-dir model
 (cd model && sha256sum -c ../SHA256SUMS)
 .venv/bin/python server.py --base model/base --adapter model/adapter
 ```

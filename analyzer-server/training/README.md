@@ -28,14 +28,14 @@
 ## Данные
 
 Примеры лежат отдельно, в наборе
-[luadebug/AgentProof-Analyzer-Data](https://huggingface.co/datasets/luadebug/AgentProof-Analyzer-Data). В нём есть
+[LinEvelynn/AgentProof-Analyzer-Data](https://huggingface.co/datasets/LinEvelynn/AgentProof-Analyzer-Data). В нём есть
 чужие тексты с разными лицензиями, поэтому доступ к набору может быть ограничен. Источники и условия описаны в его
 README.
 
 ```sh
 cd analyzer-server
 .venv/bin/hf auth login     # если набор закрыт
-.venv/bin/hf download luadebug/AgentProof-Analyzer-Data --repo-type dataset --local-dir data
+.venv/bin/hf download LinEvelynn/AgentProof-Analyzer-Data --repo-type dataset --local-dir data
 ```
 
 Одна строка JSONL это один пример. `label` равен 1, если текст вредный:
