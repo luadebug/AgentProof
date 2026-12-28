@@ -426,11 +426,11 @@
  "kernel": [
   {
    "name": "linux-virt",
-   "version": "7.3.10-r0",
+   "version": "7.3.11-r0",
    "repo": "main",
-   "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/linux-virt-7.3.10-r0.apk",
-   "sha256": "986dd04e86f2d05e089a704cf365baa657777340b3b0a931dbf4e41c4f35e11f",
-   "size": 44348265
+   "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/linux-virt-7.3.11-r0.apk",
+   "sha256": "f74b08817b02fba8ec093c3c56f637b40bc6e059fc4543b404e67883f63654b6",
+   "size": 44353631
   }
  ]
 }
